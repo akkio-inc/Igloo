@@ -169,17 +169,26 @@ func (s *sealer) open(value string) (token, error) {
 	return t, nil
 }
 
-// fingerprint identifies a password verifier without revealing it.
-func (s *sealer) fingerprint(verifier string) string {
+// userCredentials is what a password session's Password fingerprints: the
+// user's verifier, epoch and creation time, so changing the password,
+// disabling and re-enabling the user, or dropping and recreating them under
+// the same name ends every bearer token issued before.
+func userCredentials(u auth.User) string {
+	return u.Verifier + "\x00epoch:" + strconv.FormatInt(u.Epoch, 10) + "\x00created:" + strconv.FormatInt(u.CreatedAt.UnixMicro(), 10)
+}
+
+// fingerprint identifies a user's verifier, epoch and creation time without
+// revealing the verifier.
+func (s *sealer) fingerprint(user auth.User) string {
 	m := hmac.New(sha256.New, s.mac)
-	m.Write([]byte(verifier))
+	m.Write([]byte(userCredentials(user)))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:16])
 }
 
 // current reports whether t was issued for user as they are now: same
-// password.
+// password, epoch and creation time.
 func (s *sealer) current(t token, user auth.User) bool {
-	return subtle.ConstantTimeCompare([]byte(s.fingerprint(user.Verifier)), []byte(t.Password)) == 1
+	return subtle.ConstantTimeCompare([]byte(s.fingerprint(user)), []byte(t.Password)) == 1
 }
 
 func newSession() string {
@@ -229,7 +238,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	t := token{User: in.user.Name, Session: in.session, Expires: in.expires.Unix(), TokenID: in.tokenID}
 	if in.tokenID == "" {
-		t.Password = s.tokens.fingerprint(in.user.Verifier)
+		t.Password = s.tokens.fingerprint(in.user)
 	}
 	value, err := s.tokens.seal(t)
 	if err != nil {

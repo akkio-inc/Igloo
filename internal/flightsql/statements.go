@@ -143,17 +143,24 @@ func (h *handler) ClosePreparedStatement(ctx context.Context, req fsql.ActionClo
 	return nil
 }
 
+// Limits on bound parameters stored on a prepared statement query via
+// DoPutPreparedStatementQuery, bounding per-statement memory.
+var (
+	maxBoundParamRows  int64 = 10_000
+	maxBoundParamBytes int64 = 16 << 20
+)
+
 func (h *handler) GetFlightInfoPreparedStatement(ctx context.Context, cmd fsql.PreparedStatementQuery, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
 	sess := sessionFrom(ctx)
+	if err := sess.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer sess.release()
 	st, params, ok := sess.lookup(cmd.GetPreparedStatementHandle())
 	if !ok {
 		return nil, errNoStatement
 	}
 	if st.schema.NumFields() == 0 {
-		if err := sess.acquire(ctx); err != nil {
-			return nil, err
-		}
-		defer sess.release()
 		return sess.runNow(ctx, st, params, desc)
 	}
 	// The command itself is the ticket: DoGet runs the statement.
@@ -195,19 +202,28 @@ func (h *handler) DoGetPreparedStatement(ctx context.Context, cmd fsql.PreparedS
 // DoPutPreparedStatementQuery binds the parameters a query runs with when
 // it is next fetched.
 func (h *handler) DoPutPreparedStatementQuery(ctx context.Context, cmd fsql.PreparedStatementQuery, rdr flight.MessageReader, _ flight.MetadataWriter) ([]byte, error) {
-	var params [][]any
+	handle := cmd.GetPreparedStatementHandle()
+	sess := sessionFrom(ctx)
+	if _, _, ok := sess.lookup(handle); !ok {
+		return nil, errNoStatement
+	}
+	var (
+		params     [][]any
+		totalBytes int64
+	)
 	for rdr.Next() {
-		rows, err := paramRows(rdr.RecordBatch())
+		rec := rdr.RecordBatch()
+		rows, used, err := paramRowsBounded(rec, maxBoundParamRows-int64(len(params)), maxBoundParamBytes-totalBytes)
 		if err != nil {
 			return nil, err
 		}
 		params = append(params, rows...)
+		totalBytes += used
 	}
 	if err := rdr.Err(); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "read parameters: %v", err)
 	}
-	handle := cmd.GetPreparedStatementHandle()
-	if !sessionFrom(ctx).bind(handle, params) {
+	if !sess.bind(handle, params) {
 		return nil, errNoStatement
 	}
 	return handle, nil

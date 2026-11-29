@@ -102,6 +102,9 @@ func serveIceberg(ctx context.Context, ln net.Listener, cfg config.Config, deps 
 		Protected: func(ctx context.Context, user auth.User, o auth.Object) (bool, error) {
 			return deps.sql.ProtectedFor(ctx, user, o.Schema, o.Table)
 		},
+		ProtectedWrite: func(ctx context.Context, user auth.User, o auth.Object) (bool, error) {
+			return deps.sql.ProtectedWriteFor(ctx, user, o.Schema, o.Table)
+		},
 		Classified: func(ctx context.Context, o auth.Object) ([]string, bool, error) {
 			columns, classified := deps.sql.Classified(ctx, o.Schema, o.Table)
 			return columns, classified, nil

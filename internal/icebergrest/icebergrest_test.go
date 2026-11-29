@@ -651,7 +651,7 @@ func walt(h *harness) auth.User {
 // tokenOf is the token the endpoint would issue to user.
 func tokenOf(user auth.User, session string, expires time.Time) token {
 	s, _ := newSealer(bytes.Repeat([]byte("k"), 32))
-	return token{User: user.Name, Session: session, Expires: expires.Unix(), Password: s.fingerprint(user.Verifier)}
+	return token{User: user.Name, Session: session, Expires: expires.Unix(), Password: s.fingerprint(user)}
 }
 
 func TestPrivateNetworksOnlyWithoutTLS(t *testing.T) {

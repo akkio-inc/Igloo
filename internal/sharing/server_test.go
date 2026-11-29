@@ -568,3 +568,205 @@ func TestClient(t *testing.T) {
 		t.Errorf("a bad token: %v", err)
 	}
 }
+
+// Per-IP failed-authentication rate limiting blocks flooding before hitting the
+// metadata database or audit log across Delta Sharing, Clean Rooms Recipient
+// auth and activation redemption, applies exponential backoff on failures, and
+// bounds tracked IP memory.
+func TestAuthRateLimitAndBackoff(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	history := audit.New(audit.NewMemoryStore(500, 500), audit.Options{}, slog.New(slog.DiscardHandler))
+	goodTok, err := newToken(tokenPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bearerCalls, activateCalls int
+	s := &Server{
+		audit:   history,
+		log:     slog.New(slog.DiscardHandler),
+		tokens:  map[string]cachedToken{},
+		access:  map[string]cachedAccess{},
+		now:     func() time.Time { return now },
+		delayed: make(chan struct{}, authMaxDelayed),
+		lookupBearer: func(_ context.Context, id string) (bearerToken, error) {
+			bearerCalls++
+			if id == goodTok.ID {
+				return bearerToken{ID: goodTok.ID, Recipient: "acme", Hash: goodTok.Hash, Valid: true, Expires: now.Add(time.Hour)}, nil
+			}
+			return bearerToken{}, ErrNotFound
+		},
+		redeemCode: func(_ context.Context, _ string, _ []byte, _ secretToken) (activated, error) {
+			activateCalls++
+			return activated{}, ErrNotFound
+		},
+	}
+	s.authLimit = newIPAuthLimiter(func() time.Time { return s.now() }, 15*time.Minute, 5, 100, 0, 0)
+	s.routes()
+
+	sendShareReq := func(remoteAddr, authHeader string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://localhost:8444"+Prefix+"/shares", nil)
+		r.RemoteAddr = remoteAddr
+		if authHeader != "" {
+			r.Header.Set("Authorization", authHeader)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+
+	// First 5 distinct unknown tokens from 10.0.0.1 hit the store and audit log.
+	for i := range 5 {
+		tok, err := newToken(tokenPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := sendShareReq("10.0.0.1:40001", "Bearer "+tok.Text)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d %s, want 401", i+1, w.Code, w.Body)
+		}
+	}
+	if bearerCalls != 5 {
+		t.Fatalf("bearerCalls = %d, want 5", bearerCalls)
+	}
+	loginsBefore, err := history.Logins(context.Background(), audit.Viewer{All: true}, audit.Page{Limit: 500})
+	if err != nil || len(loginsBefore) != 5 {
+		t.Fatalf("audit logins before block = %d (err=%v), want 5", len(loginsBefore), err)
+	}
+
+	// Attempts 6..25 from 10.0.0.1 are blocked immediately with 429 + Retry-After,
+	// without querying the metadata DB or writing to the audit log.
+	for i := range 20 {
+		tok, err := newToken(tokenPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := sendShareReq("10.0.0.1:49999", "Bearer "+tok.Text)
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("blocked attempt %d: got %d Retry-After=%q %s", i, w.Code, w.Header().Get("Retry-After"), w.Body)
+		}
+	}
+	if bearerCalls != 5 {
+		t.Errorf("blocked IP still queried metadata DB: bearerCalls = %d, want 5", bearerCalls)
+	}
+	loginsAfter, _ := history.Logins(context.Background(), audit.Viewer{All: true}, audit.Page{Limit: 500})
+	if len(loginsAfter) != 5 {
+		t.Errorf("blocked IP flooded audit log: %d logins, want 5", len(loginsAfter))
+	}
+
+	// Clean Rooms Recipient() enforces the same per-IP block.
+	crReq := httptest.NewRequest("GET", "http://localhost:8444/clean-rooms", nil)
+	crReq.RemoteAddr = "10.0.0.1:50001"
+	crReq.Header.Set("Authorization", "Bearer "+goodTok.Text)
+	var blocked *AuthBlockedError
+	if _, err := s.Recipient(crReq); !errors.As(err, &blocked) || blocked.Wait <= 0 {
+		t.Errorf("Recipient from blocked IP: got %v, want *AuthBlockedError", err)
+	}
+
+	// A different IP is unaffected and succeeds with a valid token.
+	otherReq := httptest.NewRequest("GET", "http://localhost:8444/clean-rooms", nil)
+	otherReq.RemoteAddr = "10.0.0.2:50002"
+	otherReq.Header.Set("Authorization", "Bearer "+goodTok.Text)
+	if rec, err := s.Recipient(otherReq); err != nil || rec != "acme" {
+		t.Errorf("Recipient from unblocked IP: got %q, %v", rec, err)
+	}
+
+	// Activation redemption (POST /delta-sharing/activate/{code}) enforces per-IP
+	// rate limiting before hitting store.Activate or audit log.
+	for i := range 5 {
+		code, err := newToken(activationPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "http://localhost:8444"+Prefix+"/activate/"+code.Text, nil)
+		r.RemoteAddr = "10.0.0.3:51000"
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("activate attempt %d: got %d %s, want 404", i+1, w.Code, w.Body)
+		}
+	}
+	if activateCalls != 5 {
+		t.Fatalf("activateCalls = %d, want 5", activateCalls)
+	}
+	for i := range 10 {
+		code, err := newToken(activationPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "http://localhost:8444"+Prefix+"/activate/"+code.Text, nil)
+		r.RemoteAddr = "10.0.0.3:51001"
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("blocked activate attempt %d: got %d Retry-After=%q %s", i, w.Code, w.Header().Get("Retry-After"), w.Body)
+		}
+	}
+	if activateCalls != 5 {
+		t.Errorf("blocked IP still hit store.Activate: activateCalls = %d, want 5", activateCalls)
+	}
+
+	// Advancing past the window unblocks 10.0.0.1.
+	now = now.Add(15*time.Minute + time.Second)
+	if rec, err := s.Recipient(crReq); err != nil || rec != "acme" {
+		t.Errorf("Recipient after window elapsed: got %q, %v", rec, err)
+	}
+}
+
+func TestAuthBackoffDelayAndBoundedIPMap(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	s := &Server{
+		log:     slog.New(slog.DiscardHandler),
+		tokens:  map[string]cachedToken{},
+		access:  map[string]cachedAccess{},
+		now:     func() time.Time { return now },
+		delayed: make(chan struct{}, authMaxDelayed),
+		lookupBearer: func(context.Context, string) (bearerToken, error) {
+			return bearerToken{}, ErrNotFound
+		},
+	}
+	// Verify exponential backoff delay on consecutive failures, and immediate
+	// return once blocked.
+	s.authLimit = newIPAuthLimiter(func() time.Time { return s.now() }, 15*time.Minute, 3, 8, 15*time.Millisecond, 60*time.Millisecond)
+	s.routes()
+
+	var durations []time.Duration
+	for range 4 {
+		r := httptest.NewRequest("GET", "http://localhost:8444"+Prefix+"/shares", nil)
+		r.RemoteAddr = "10.1.0.1:40000"
+		r.Header.Set("Authorization", "Bearer malformed")
+		start := time.Now()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		durations = append(durations, time.Since(start))
+	}
+	// Failures 1, 2, 3 sleep 15ms, 30ms, 60ms; attempt 4 is blocked (429) immediately.
+	if durations[0] < 12*time.Millisecond || durations[1] < 25*time.Millisecond || durations[2] < 50*time.Millisecond {
+		t.Errorf("backoff delays too short: %v", durations)
+	}
+	if durations[3] > 20*time.Millisecond {
+		t.Errorf("blocked 429 response slept unexpectedly: %v", durations[3])
+	}
+
+	// Verify bounded tracked IP map cannot grow past maxIPs even under flood,
+	// while retaining blocked IPs over unblocked ones.
+	lim := newIPAuthLimiter(func() time.Time { return now }, 15*time.Minute, 3, 8, 0, 0)
+	// Block 10.2.0.1.
+	for range 3 {
+		lim.failed("10.2.0.1")
+	}
+	for i := range 50 {
+		lim.failed("10.2.1." + strconv.Itoa(i))
+		if len(lim.addrs) > 8 {
+			t.Fatalf("tracked IP map grew to %d, exceeds maxIPs=8", len(lim.addrs))
+		}
+	}
+	if wait := lim.check("10.2.0.1"); wait <= 0 {
+		t.Errorf("blocked IP was evicted ahead of unblocked IPs")
+	}
+	// Advancing past the window lets pruning clear expired entries.
+	now = now.Add(16 * time.Minute)
+	lim.failed("10.2.2.1")
+	if wait := lim.check("10.2.0.1"); wait != 0 {
+		t.Errorf("expired IP still blocked: wait=%v", wait)
+	}
+}

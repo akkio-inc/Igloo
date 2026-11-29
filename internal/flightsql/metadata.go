@@ -320,18 +320,33 @@ func (sess *session) query(ctx context.Context, sql string, args ...any) ([][]an
 }
 
 // metadata runs fn on the caller's session, or, while that is busy
-// running a statement, on a session of its own for the same user, so a
-// client can browse the catalog while it reads a result.
+// running a statement, on a session of its own for the same user (and
+// access token, when the session authenticated with one), so a client can
+// browse the catalog while it reads a result without bypassing token
+// revocation or expiry.
 func (sess *session) metadata(ctx context.Context, fn func(*pgwire.EmbeddedSession) error) error {
 	if sess.tryAcquire() {
 		defer sess.release()
 		return fn(sess.es)
 	}
-	es, err := sess.s.sql.OpenEmbedded(ctx, sess.es.User(), sess.client)
+	user := sess.es.User()
+	var (
+		es  *pgwire.EmbeddedSession
+		err error
+	)
+	if sess.token != nil {
+		es, err = sess.s.sql.OpenEmbeddedToken(ctx, user, *sess.token, sess.client)
+	} else {
+		es, err = sess.s.sql.OpenEmbedded(ctx, user, sess.client)
+	}
 	if err != nil {
 		return err
 	}
 	defer es.Close() //nolint:errcheck
+	// Force refreshUser on this temporary session so revoked tokens, disabled
+	// users and dropped users are refused immediately instead of riding out
+	// RoleRefresh on a fresh checked timestamp.
+	sess.s.sql.UserChanged(user.Name)
 	return fn(es)
 }
 

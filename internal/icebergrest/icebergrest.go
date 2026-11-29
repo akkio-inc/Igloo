@@ -123,6 +123,13 @@ type Options struct {
 	// such a table here. It is asked on every request, since policies
 	// change. Nil means no table has any.
 	Protected func(ctx context.Context, user auth.User, o auth.Object) (bool, error)
+	// ProtectedWrite reports whether a schema or table must not be created,
+	// altered, written or dropped by user here: anything Protected refuses,
+	// plus Igloo's own internal schemas (igloo_domains, igloo_bitmaps,
+	// igloo_refresh), clean-room result tables (clean_rooms), and tables
+	// whose clean-room confinement forbids writes by user. When nil,
+	// Protected is used.
+	ProtectedWrite func(ctx context.Context, user auth.User, o auth.Object) (bool, error)
 	// Classified, if set, reports whether table o has policies, tags or a
 	// data retention, which stay with its name, and names its columns
 	// with policies or tags, which stay with theirs: such a table may not

@@ -115,6 +115,10 @@ type analysis struct {
 	// alias of the one dataset each reads: what a requester chooses at
 	// run time.
 	chosen map[string][]node
+	// static are the parameter-free conditions of WHERE that reference a
+	// single dataset, by its alias: the population of that dataset the
+	// template itself narrows to before parameters apply.
+	static map[string][]node
 	// crossParty says FROM joins datasets of different parties, whose
 	// sums of measures are bounded per person and noised (see Plan).
 	crossParty bool
@@ -183,7 +187,7 @@ var selectKeys = []string{"type", "modifiers", "cte_map", "select_list", "from_t
 // the template's declared parameters.
 func analyze(stmt node, datasets []*Dataset, params []Parameter) (*analysis, error) {
 	z := &analyzer{datasets: map[string]*Dataset{}, params: map[string]Parameter{}, aliases: map[string]*ref{},
-		a: &analysis{stmt: stmt, limit: -1, chosen: map[string][]node{}}, filters: map[string]bool{}}
+		a: &analysis{stmt: stmt, limit: -1, chosen: map[string][]node{}, static: map[string][]node{}}, filters: map[string]bool{}}
 	for _, d := range datasets {
 		z.datasets[d.Name] = d
 	}
@@ -338,6 +342,9 @@ func (z *analyzer) where(w node) error {
 	})
 	switch {
 	case !params:
+		if len(aliases) == 1 {
+			z.a.static[aliases[0]] = append(z.a.static[aliases[0]], w)
+		}
 	case len(aliases) != 1:
 		return invalid("a condition with parameters reads one dataset's columns, not %d datasets': AND such conditions together, one per dataset",
 			len(aliases))
