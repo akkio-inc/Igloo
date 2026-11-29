@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/jwt"
@@ -17,13 +18,15 @@ type gemini struct {
 	in Integration
 	c  *client
 	// tokens mint Vertex AI's access tokens from a service account's key.
-	tokens oauth2.TokenSource
-	mu     sync.Mutex
+	tokens *googleTokenSource
 }
 
 // googleTokenURL is where service accounts' keys get access tokens,
 // unless the key names another.
 const googleTokenURL = "https://oauth2.googleapis.com/token"
+
+// googleTokenTimeout bounds each OAuth2 token exchange request.
+const googleTokenTimeout = 30 * time.Second
 
 func newGemini(in Integration, c *client) (*gemini, error) {
 	g := &gemini{in: in, c: c}
@@ -36,9 +39,27 @@ func newGemini(in Integration, c *client) (*gemini, error) {
 	return g, nil
 }
 
+type tokenFlight struct {
+	done chan struct{}
+	tok  *oauth2.Token
+	err  error
+}
+
+// googleTokenSource caches OAuth2 access tokens minted from a service account
+// key without holding a mutex across network I/O and with a dedicated
+// bounded-timeout HTTP client.
+type googleTokenSource struct {
+	conf       *jwt.Config
+	httpClient *http.Client
+
+	mu       sync.Mutex
+	tok      *oauth2.Token
+	inflight *tokenFlight
+}
+
 // googleTokens mints access tokens, for Google Cloud's APIs, from a service
 // account's JSON key.
-func googleTokens(key string, c *client) (oauth2.TokenSource, error) {
+func googleTokens(key string, c *client) (*googleTokenSource, error) {
 	var sa struct {
 		ClientEmail  string `json:"client_email"`
 		PrivateKey   string `json:"private_key"`
@@ -53,21 +74,71 @@ func googleTokens(key string, c *client) (oauth2.TokenSource, error) {
 	if conf.TokenURL == "" {
 		conf.TokenURL = googleTokenURL
 	}
-	// Tokens are minted through the same guarded connections.
-	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, c.http)
-	return oauth2.ReuseTokenSource(nil, conf.TokenSource(ctx)), nil
+	// Tokens are minted through the same guarded transport, with an explicit
+	// per-request HTTP timeout so a stalled token endpoint cannot hang forever.
+	httpClient := &http.Client{
+		Transport:     c.http.Transport,
+		CheckRedirect: c.http.CheckRedirect,
+		Timeout:       googleTokenTimeout,
+	}
+	return &googleTokenSource{conf: conf, httpClient: httpClient}, nil
 }
 
-// bearer returns tokens' current access token as an Authorization header's
-// value, scrubbing in's secrets from an error.
-func bearer(mu *sync.Mutex, tokens oauth2.TokenSource, in *Integration) (string, error) {
-	mu.Lock()
-	tok, err := tokens.Token()
-	mu.Unlock()
-	if err != nil {
-		return "", fmt.Errorf("could not get an access token for the service account: %s", in.Scrub(err.Error()))
+// bearer returns the current access token as an Authorization header's value,
+// scrubbing in's secrets from an error. Network I/O runs outside s.mu and
+// callers respect ctx cancellation while waiting.
+func (s *googleTokenSource) bearer(ctx context.Context, in *Integration) (string, error) {
+	s.mu.Lock()
+	if s.tok.Valid() {
+		tok := s.tok.AccessToken
+		s.mu.Unlock()
+		return "Bearer " + tok, nil
 	}
-	return "Bearer " + tok.AccessToken, nil
+	f := s.inflight
+	start := false
+	if f == nil {
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return "", err
+		}
+		f = &tokenFlight{done: make(chan struct{})}
+		s.inflight = f
+		start = true
+	}
+	s.mu.Unlock()
+
+	if start {
+		go func() {
+			timeout := s.httpClient.Timeout
+			if timeout <= 0 {
+				timeout = googleTokenTimeout
+			}
+			reqCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			reqCtx = context.WithValue(reqCtx, oauth2.HTTPClient, s.httpClient)
+			tok, err := s.conf.TokenSource(reqCtx).Token()
+			s.mu.Lock()
+			if err == nil {
+				s.tok = tok
+			}
+			if s.inflight == f {
+				s.inflight = nil
+			}
+			s.mu.Unlock()
+			f.tok, f.err = tok, err
+			close(f.done)
+		}()
+	}
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return "", fmt.Errorf("could not get an access token for the service account: %s", in.Scrub(f.err.Error()))
+		}
+		return "Bearer " + f.tok.AccessToken, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 // url is the address of model's method, such as generateContent.
@@ -78,13 +149,13 @@ func (p *gemini) url(model, method string) string {
 	return p.in.Base() + "/models/" + model + ":" + method
 }
 
-func (p *gemini) header() (http.Header, error) {
+func (p *gemini) header(ctx context.Context) (http.Header, error) {
 	h := http.Header{}
 	for k, v := range p.in.Headers {
 		h.Set(k, v)
 	}
 	if p.tokens != nil {
-		auth, err := bearer(&p.mu, p.tokens, &p.in)
+		auth, err := p.tokens.bearer(ctx, &p.in)
 		if err != nil {
 			return nil, err
 		}
@@ -120,7 +191,7 @@ func geminiContents(r CompletionRequest) []geminiContent {
 }
 
 func (p *gemini) Complete(ctx context.Context, r CompletionRequest) (Completion, error) {
-	h, err := p.header()
+	h, err := p.header(ctx)
 	if err != nil {
 		return Completion{}, err
 	}
@@ -193,7 +264,7 @@ func (p *gemini) Complete(ctx context.Context, r CompletionRequest) (Completion,
 }
 
 func (p *gemini) Embed(ctx context.Context, r EmbeddingRequest) (Embeddings, error) {
-	h, err := p.header()
+	h, err := p.header(ctx)
 	if err != nil {
 		return Embeddings{}, err
 	}
@@ -263,7 +334,7 @@ func (p *gemini) Decide(context.Context, DecisionRequest) (Decision, error) {
 }
 
 func (p *gemini) CountTokens(ctx context.Context, r CompletionRequest) (int64, error) {
-	h, err := p.header()
+	h, err := p.header(ctx)
 	if err != nil {
 		return 0, err
 	}

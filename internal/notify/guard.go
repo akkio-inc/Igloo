@@ -17,28 +17,45 @@ type Resolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
+const (
+	defaultGuardSubject     = "notifications"
+	defaultGuardAllowEnvVar = "IGLOO_NOTIFICATION_ALLOW_HOSTS"
+)
+
 // AddressError refuses a host whose address is not public.
 type AddressError struct {
-	Host   string
-	Addr   netip.Addr
-	Reason string
+	Host        string
+	Addr        netip.Addr
+	Reason      string
+	Subject     string
+	AllowEnvVar string
 }
 
 func (e *AddressError) Error() string {
-	if e.Host == e.Addr.String() {
-		return fmt.Sprintf("notifications may only reach public addresses, and %s is %s; "+
-			"IGLOO_NOTIFICATION_ALLOW_HOSTS can allow it", e.Host, e.Reason)
+	subject := e.Subject
+	if subject == "" {
+		subject = defaultGuardSubject
 	}
-	return fmt.Sprintf("notifications may only reach public addresses, and %s resolves to %s, %s; "+
-		"IGLOO_NOTIFICATION_ALLOW_HOSTS can allow the host", e.Host, e.Addr, e.Reason)
+	allowEnv := e.AllowEnvVar
+	if allowEnv == "" {
+		allowEnv = defaultGuardAllowEnvVar
+	}
+	if e.Host == e.Addr.String() {
+		return fmt.Sprintf("%s may only reach public addresses, and %s is %s; "+
+			"%s can allow it", subject, e.Host, e.Reason, allowEnv)
+	}
+	return fmt.Sprintf("%s may only reach public addresses, and %s resolves to %s, %s; "+
+		"%s can allow the host", subject, e.Host, e.Addr, e.Reason, allowEnv)
 }
 
-// Guard decides which hosts notifications may reach, and connects to
+// Guard decides which hosts outbound requests may reach, and connects to
 // them. A host is reached only at public addresses, unless the allow list
 // names it; then any address will do, and so will plain HTTP and SMTP.
 type Guard struct {
-	allow    map[string]bool
-	resolver Resolver
+	subject     string
+	allowEnvVar string
+	allow       map[string]bool
+	resolver    Resolver
 	// dial connects to an address the guard has checked; allowed says
 	// the host is on the allow list. Tests replace it.
 	dial func(ctx context.Context, network, addr string, allowed bool) (net.Conn, error)
@@ -50,14 +67,29 @@ const connectTimeout = 10 * time.Second
 // NewGuard allows the hosts in allow, names or IP addresses, besides public
 // ones. resolver nil means the system's.
 func NewGuard(allow []string, resolver Resolver) *Guard {
-	g := &Guard{allow: map[string]bool{}, resolver: resolver}
+	return NewGuardWith(defaultGuardSubject, defaultGuardAllowEnvVar, allow, resolver)
+}
+
+// NewGuardWith is NewGuard with custom subject and allowEnvVar names for
+// error messages (e.g., "AI requests" and "IGLOO_AI_ALLOW_HOSTS"). Empty
+// values default to "notifications" and "IGLOO_NOTIFICATION_ALLOW_HOSTS".
+func NewGuardWith(subject, allowEnvVar string, allow []string, resolver Resolver) *Guard {
+	if subject == "" {
+		subject = defaultGuardSubject
+	}
+	if allowEnvVar == "" {
+		allowEnvVar = defaultGuardAllowEnvVar
+	}
+	g := &Guard{subject: subject, allowEnvVar: allowEnvVar, allow: map[string]bool{}, resolver: resolver}
 	for _, h := range allow {
 		g.allow[canonicalHost(h)] = true
 	}
 	if g.resolver == nil {
 		g.resolver = net.DefaultResolver
 	}
-	g.dial = connect
+	g.dial = func(ctx context.Context, network, addr string, allowed bool) (net.Conn, error) {
+		return connectWith(ctx, network, addr, allowed, g.subject, g.allowEnvVar)
+	}
 	return g
 }
 
@@ -88,7 +120,7 @@ func (g *Guard) CheckURL(raw string) (*url.URL, error) {
 	case "https":
 	case "http":
 		if !g.Allowed(u.Hostname()) {
-			return nil, fmt.Errorf("%w: the URL must use https; plain http is only for hosts in IGLOO_NOTIFICATION_ALLOW_HOSTS", ErrInvalid)
+			return nil, fmt.Errorf("%w: the URL must use https; plain http is only for hosts in %s", ErrInvalid, g.allowEnvVar)
 		}
 	default:
 		return nil, fmt.Errorf("%w: the URL must use https", ErrInvalid)
@@ -127,7 +159,7 @@ func (g *Guard) Resolve(ctx context.Context, host string) ([]netip.Addr, error) 
 	// public ones: a name that resolves to both is not to be trusted.
 	for _, a := range addrs {
 		if reason := blocked(a); reason != "" {
-			return nil, &AddressError{Host: host, Addr: a.Unmap(), Reason: reason}
+			return nil, &AddressError{Host: host, Addr: a.Unmap(), Reason: reason, Subject: g.subject, AllowEnvVar: g.allowEnvVar}
 		}
 	}
 	return addrs, nil
@@ -161,6 +193,10 @@ func (g *Guard) DialContext(ctx context.Context, network, address string) (net.C
 // not allowed, the socket checks the address again as it connects, in case
 // anything between the check and the connection changed it.
 func connect(ctx context.Context, network, addr string, allowed bool) (net.Conn, error) {
+	return connectWith(ctx, network, addr, allowed, defaultGuardSubject, defaultGuardAllowEnvVar)
+}
+
+func connectWith(ctx context.Context, network, addr string, allowed bool, subject, allowEnvVar string) (net.Conn, error) {
 	d := &net.Dialer{Timeout: connectTimeout}
 	if !allowed {
 		d.Control = func(_, address string, _ syscall.RawConn) error {
@@ -169,7 +205,7 @@ func connect(ctx context.Context, network, addr string, allowed bool) (net.Conn,
 				return fmt.Errorf("connecting to %s, which is not an address", address)
 			}
 			if reason := blocked(ap.Addr()); reason != "" {
-				return &AddressError{Host: ap.Addr().String(), Addr: ap.Addr().Unmap(), Reason: reason}
+				return &AddressError{Host: ap.Addr().String(), Addr: ap.Addr().Unmap(), Reason: reason, Subject: subject, AllowEnvVar: allowEnvVar}
 			}
 			return nil
 		}
@@ -200,7 +236,7 @@ var nat64 = netip.MustParsePrefix("64:ff9b::/96")
 
 // blocked says why a may not be reached, or "" if it is public.
 func blocked(a netip.Addr) string {
-	a = a.Unmap()
+	a = a.WithZone("").Unmap()
 	if nat64.Contains(a) {
 		b := a.As16()
 		return blocked(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))

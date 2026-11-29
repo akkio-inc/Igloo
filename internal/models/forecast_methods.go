@@ -285,16 +285,13 @@ func (f *Forecaster) EvaluateOn(q ForecastQuery) (*Result, error) {
 	var metrics []SeriesMetrics
 	for _, st := range order {
 		r := bySeries[st]
+		sigma := f.Sigma
 		if st.Naive {
 			// Naive forecasts' spread is the series' own.
 			r.scale = 1
-			sav := f.Sigma
-			f.Sigma = []float64{st.NaiveSigma}
-			metrics = append(metrics, f.seriesMetrics(st.Key, []*cvRun{r}, q.Interval))
-			f.Sigma = sav
-			continue
+			sigma = []float64{st.NaiveSigma}
 		}
-		metrics = append(metrics, f.seriesMetrics(st.Key, []*cvRun{r}, q.Interval))
+		metrics = append(metrics, seriesMetrics(st.Key, []*cvRun{r}, sigma, q.Interval))
 	}
 	return f.metricsResult(metrics, q.Interval), nil
 }

@@ -8,8 +8,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -291,5 +293,128 @@ func TestStatementForecast(t *testing.T) {
 	}
 	if _, ok, _ := rt2.ForecastModel(ctx, ana, "m"); ok {
 		t.Error("an openai model forecasts")
+	}
+}
+
+func TestBigQueryPollCapHeadersAndNonFiniteValues(t *testing.T) {
+	t.Parallel()
+
+	// 1) Custom integration headers are forwarded on BOTH initial POST and poll GETs.
+	var sawPostHdr, sawPollHdr atomic.Bool
+	f := newFake(t, func(r fakeRequest) (int, any) {
+		switch {
+		case r.Path == "/token":
+			return 200, tokenAnswer
+		case r.Method == http.MethodPost:
+			if r.Header.Get("X-Custom-Tenant") == "acme" {
+				sawPostHdr.Store(true)
+			}
+			return 200, map[string]any{"jobComplete": false, "jobReference": map[string]any{"jobId": "job_hdr", "location": "US"}}
+		default:
+			if r.Header.Get("X-Custom-Tenant") == "acme" {
+				sawPollHdr.Store(true)
+			}
+			cell := func(s any) map[string]any { return map[string]any{"v": s} }
+			return 200, map[string]any{
+				"jobComplete": true,
+				"rows": []any{
+					// Series 0: valid numbers.
+					map[string]any{"f": []any{cell("0"), cell("1000"), cell("5"), cell("4"), cell("6"), cell("")}},
+					map[string]any{"f": []any{cell("0"), cell("2000"), cell("6"), cell("5"), cell("7"), cell("")}},
+					// Series 1: NaN / empty / Inf values must become per-series RowError, never math.NaN in JSON.
+					map[string]any{"f": []any{cell("1"), cell("1000"), cell("NaN"), cell(nil), cell("Infinity"), cell("")}},
+					map[string]any{"f": []any{cell("1"), cell("2000"), cell("10"), cell("9"), cell("11"), cell("")}},
+				},
+			}
+		}
+	})
+	rt := testRuntime(t, f, func(in *Integration) {
+		in.Provider = ProviderBigQuery
+		in.ServiceAccount = serviceAccount(t, f)
+		in.Project = "demo-project"
+		in.Region = "US"
+		in.BaseURL = f.srv.URL + "/bigquery/v2"
+		in.APIKey = ""
+		in.Headers = map[string]string{"X-Custom-Tenant": "acme"}
+		in.Models = map[string]string{"timesfm": "TimesFM 3.0"}
+		in.DefaultModel = ""
+		in.Prices = nil
+	})
+	s := begin(t, rt)
+	fs, errs, err := s.Forecast("timesfm", twoSeries(), 2, day, []float64{0.05, 0.5, 0.95}, 0.9, false)
+	if err != nil {
+		t.Fatalf("Statement.Forecast failed on batch with one non-finite series: %v", err)
+	}
+	if !sawPostHdr.Load() || !sawPollHdr.Load() {
+		t.Errorf("custom headers missing: post=%v poll=%v", sawPostHdr.Load(), sawPollHdr.Load())
+	}
+	if errs[0] != nil || fmt.Sprint(fs[0].Point) != "[5 6]" {
+		t.Errorf("series 0: %+v, err=%v", fs[0], errs[0])
+	}
+	if !IsRowError(errs[1]) {
+		t.Errorf("series 1: got err=%v, want per-series RowError", errs[1])
+	}
+	for _, v := range fs[1].Point {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			t.Errorf("series 1 leaked non-finite value %v", v)
+		}
+	}
+
+	// 2) Infinite jobComplete=false loop is capped at bigQueryMaxPolls.
+	var incompletePolls atomic.Int32
+	fNever := newFake(t, func(r fakeRequest) (int, any) {
+		if r.Path == "/token" {
+			return 200, tokenAnswer
+		}
+		if r.Method == http.MethodGet {
+			incompletePolls.Add(1)
+		}
+		return 200, map[string]any{"jobComplete": false, "jobReference": map[string]any{"jobId": "job_hang", "location": "US"}}
+	})
+	pNever := mustProvider(t, Integration{
+		Name:           "bq_never",
+		Provider:       ProviderBigQuery,
+		ServiceAccount: serviceAccount(t, fNever),
+		Project:        "demo-project",
+		Region:         "US",
+		BaseURL:        fNever.srv.URL + "/bigquery/v2",
+	}).(forecaster)
+	if _, err := pNever.Forecast(ctx, ForecastRequest{Model: "TimesFM 3.0", Series: twoSeries(), Horizon: 2, Step: day, Interval: 0.9}); err == nil ||
+		!strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("never-completing job: got %v, want poll cap error", err)
+	}
+	if got := int(incompletePolls.Load()); got != bigQueryMaxPolls {
+		t.Errorf("polled %d times, want %d", got, bigQueryMaxPolls)
+	}
+
+	// 3) Infinite pageToken pagination loop is also capped at bigQueryMaxPolls.
+	var pagePolls atomic.Int32
+	fPages := newFake(t, func(r fakeRequest) (int, any) {
+		if r.Path == "/token" {
+			return 200, tokenAnswer
+		}
+		if r.Method == http.MethodGet {
+			pagePolls.Add(1)
+		}
+		return 200, map[string]any{
+			"jobComplete":  true,
+			"pageToken":    "forever",
+			"jobReference": map[string]any{"jobId": "job_pages", "location": "US"},
+		}
+	})
+	pPages := mustProvider(t, Integration{
+		Name:           "bq_pages",
+		Provider:       ProviderBigQuery,
+		ServiceAccount: serviceAccount(t, fPages),
+		Project:        "demo-project",
+		Region:         "US",
+		BaseURL:        fPages.srv.URL + "/bigquery/v2",
+	}).(forecaster)
+	if _, err := pPages.Forecast(ctx, ForecastRequest{Model: "TimesFM 3.0", Series: twoSeries(), Horizon: 2, Step: day, Interval: 0.9}); err == nil ||
+		!strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("never-ending pagination: got %v, want poll cap error", err)
+	}
+	if got := int(pagePolls.Load()); got != bigQueryMaxPolls {
+		t.Errorf("paged %d times, want %d", got, bigQueryMaxPolls)
 	}
 }

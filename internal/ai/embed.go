@@ -16,10 +16,21 @@ const embedVersion = "embed/1"
 // embedBatch is how many texts one embeddings request sends.
 const embedBatch = 64
 
+// embedBatcher is implemented by providers whose single-request embedding
+// batch size depends on the model (e.g., Bedrock Titan embeds one text per
+// InvokeModel request).
+type embedBatcher interface {
+	embedBatch(model string) int
+}
+
 // embedCall is the call that asks b's embedding model for text's vector.
 func (s *Statement) embedCall(b *binding, model, text string, refresh bool) *call {
 	key := cacheKey("ai_embed", embedVersion, b.in.cacheScope(), model, text)
-	return &call{key: key, fn: "ai_embed", b: b, model: model, refresh: refresh, group: b.in.Name + "/" + model, input: text,
+	bs := embedBatch
+	if eb, ok := b.provider.(embedBatcher); ok {
+		bs = eb.embedBatch(model)
+	}
+	return &call{key: key, fn: "ai_embed", b: b, model: model, refresh: refresh, group: b.in.Name + "/" + model, batchSize: bs, input: text,
 		estimate: Usage{InputTokens: estimateTokens(text)}}
 }
 

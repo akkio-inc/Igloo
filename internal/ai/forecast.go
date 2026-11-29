@@ -292,12 +292,22 @@ func (f SeriesForecast) check(horizon int) error {
 	if len(f.Point) != horizon {
 		return rowErrorf("the provider forecast %d steps, not %d", len(f.Point), horizon)
 	}
+	for _, v := range f.Point {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return rowErrorf("the provider gave a non-finite forecast value")
+		}
+	}
 	if len(f.Levels) != len(f.Quantiles) {
 		return rowErrorf("the provider's quantiles are malformed")
 	}
 	for _, q := range f.Quantiles {
 		if len(q) != horizon {
 			return rowErrorf("the provider gave %d steps of a quantile, not %d", len(q), horizon)
+		}
+		for _, v := range q {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return rowErrorf("the provider gave a non-finite quantile value")
+			}
 		}
 	}
 	return nil

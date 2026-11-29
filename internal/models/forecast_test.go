@@ -3,7 +3,9 @@ package models
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -297,5 +299,111 @@ func TestFrequencies(t *testing.T) {
 		if got := f.at(stamps[0], k); got != ts {
 			t.Errorf("step %d at %v", k, time.UnixMicro(got).UTC())
 		}
+	}
+}
+
+func TestParseFrequencyOverflow(t *testing.T) {
+	// Counts that previously overflowed int64 multiplication (including
+	// 1<<58 seconds wrapping to exact 0 microseconds -> divide-by-zero panic).
+	for _, s := range []string{
+		"288230376151711744 seconds",
+		"9223372036854775807 seconds",
+		"9223372036854775807 minutes",
+		"9223372036854775807 hours",
+		"9223372036854775807 days",
+		"9223372036854775807 weeks",
+		"9223372036854775807 quarters",
+		"9223372036854775807 years",
+	} {
+		if f, err := ParseFrequency(s); err == nil {
+			t.Errorf("ParseFrequency(%q) = %+v, want overflow error", s, f)
+		}
+	}
+}
+
+func TestEvaluateOnConcurrentNoSigmaMutation(t *testing.T) {
+	r := rand.New(rand.NewPCG(19, 23))
+	var train, eval []seriesRow
+	for d := range 40 {
+		train = append(train, seriesRow{day: d, series: "long", y: seasonal(d, r, 100, 2)})
+	}
+	for d := 35; d < 40; d++ {
+		train = append(train, seriesRow{day: d, series: "short", y: float64(10 + d)})
+	}
+	for d := 40; d < 45; d++ {
+		eval = append(eval, seriesRow{day: d, series: "long", y: seasonal(d, r, 100, 2)})
+		eval = append(eval, seriesRow{day: d, series: "short", y: float64(10 + d)})
+	}
+	f, err := TrainForecaster(seriesTable(train, true, false), "day", "spend", "campaign", "", ForecastConfig{Evaluate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSigma := slices.Clone(f.Sigma)
+	evalTbl := seriesTable(eval, true, false)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				res, err := f.EvaluateOn(ForecastQuery{
+					Input:     evalTbl,
+					TimeCol:   "day",
+					TargetCol: "spend",
+					SeriesCol: "campaign",
+					Interval:  0.95,
+				})
+				if err != nil {
+					t.Errorf("EvaluateOn: %v", err)
+					return
+				}
+				if len(res.Rows) == 0 {
+					t.Error("EvaluateOn returned no rows")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if !slices.Equal(f.Sigma, wantSigma) {
+		t.Errorf("f.Sigma mutated: got %v, want %v", f.Sigma, wantSigma)
+	}
+}
+
+func TestDropOutliersKeepsObservations(t *testing.T) {
+	// A calm series with many points keeps pooled sd tiny, while a second
+	// series whose first timestamp is NULL (so known[0] == false) has wild
+	// swings exceeding 5*sd on every observation. dropOutliers must never
+	// empty known before normalize indexes obs[len(obs)-1].
+	var rows []seriesRow
+	for d := range 60 {
+		rows = append(rows, seriesRow{day: d, series: "calm", y: 100 + 0.001*float64(d%2)})
+	}
+	rows = append(rows, seriesRow{day: 0, series: "wild", noY: true})
+	for d := 1; d < 15; d++ {
+		v := 10.0
+		if d%2 == 1 {
+			v = 1e6
+		}
+		rows = append(rows, seriesRow{day: d, series: "wild", y: v})
+	}
+	f, err := TrainForecaster(seriesTable(rows, true, false), "day", "spend", "campaign", "", ForecastConfig{Anomaly: true})
+	if err != nil {
+		t.Fatalf("TrainForecaster with Anomaly=true: %v", err)
+	}
+	if st := f.seriesByKey("wild"); st == nil || st.Points < 2 {
+		t.Errorf("wild series state after outlier pass: %+v, want >= 2 points", st)
+	}
+
+	// Also verify normalize directly when all points are unknown does not panic.
+	empty := &series{
+		y:     []float64{math.NaN(), math.NaN()},
+		known: []bool{false, false},
+		st:    &SeriesState{Key: "empty", N: 2},
+	}
+	f.normalize(empty)
+	if empty.st.Points != 0 || !empty.st.Naive {
+		t.Errorf("normalize on empty observations: %+v", empty.st)
 	}
 }

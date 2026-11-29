@@ -119,16 +119,21 @@ func (p *bedrock) Complete(ctx context.Context, r CompletionRequest) (Completion
 		} `json:"output"`
 		StopReason string `json:"stopReason"`
 		Usage      struct {
-			InputTokens          int64 `json:"inputTokens"`
-			OutputTokens         int64 `json:"outputTokens"`
-			CacheReadInputTokens int64 `json:"cacheReadInputTokens"`
+			InputTokens           int64 `json:"inputTokens"`
+			OutputTokens          int64 `json:"outputTokens"`
+			CacheReadInputTokens  int64 `json:"cacheReadInputTokens"`
+			CacheWriteInputTokens int64 `json:"cacheWriteInputTokens"`
 		} `json:"usage"`
 	}
 	if err := p.post(ctx, modelPath(r.Model, "converse"), body, &out); err != nil {
 		return Completion{}, err
 	}
-	c := Completion{Model: r.Model, Usage: Usage{InputTokens: out.Usage.InputTokens, OutputTokens: out.Usage.OutputTokens,
-		CachedInputTokens: out.Usage.CacheReadInputTokens}}
+	u := out.Usage
+	c := Completion{Model: r.Model, Usage: Usage{
+		InputTokens:       u.InputTokens + u.CacheReadInputTokens + u.CacheWriteInputTokens,
+		OutputTokens:      u.OutputTokens,
+		CachedInputTokens: u.CacheReadInputTokens,
+	}}
 	switch out.StopReason {
 	case "guardrail_intervened", "content_filtered":
 		return c, rowErrorf("the provider stopped the answer: %s", out.StopReason)
@@ -148,6 +153,15 @@ func (p *bedrock) Complete(ctx context.Context, r CompletionRequest) (Completion
 
 // cohereBatch is how many texts Cohere's embedding models take at once.
 const cohereBatch = 96
+
+// embedBatch reports how many texts Bedrock accepts in a single HTTP request
+// for model so ai_max_calls tracks real provider requests.
+func (p *bedrock) embedBatch(model string) int {
+	if strings.Contains(model, "titan-embed") {
+		return 1
+	}
+	return embedBatch
+}
 
 func (p *bedrock) Embed(ctx context.Context, r EmbeddingRequest) (Embeddings, error) {
 	e := Embeddings{Vectors: make([][]float32, len(r.Inputs))}

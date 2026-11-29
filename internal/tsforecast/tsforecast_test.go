@@ -181,6 +181,41 @@ func TestFunctionsInDuckDB(t *testing.T) {
 		scored != 52 || total != 60 {
 		t.Errorf("rolling: %d scored of %d: %v", scored, total, err)
 	}
+
+	// Negative window/warmup/etc. must fail immediately instead of looping or panicking.
+	for _, opts := range []string{
+		`{"rolling": true, "window": -1}`,
+		`{"rolling": true, "warmup": -5}`,
+		`{"horizon": -3}`,
+		`{"min_points": -2}`,
+		`{"max_points": -10}`,
+	} {
+		if _, err := db.ExecContext(ctx, `SELECT igloo_ts_detect('test-bolt', list({'t': day, 'y': amount}), [], '`+opts+`') FROM sales WHERE store = 'store_1'`); err == nil ||
+			!strings.Contains(err.Error(), "must not be negative") {
+			t.Errorf("options %s: got %v, want negative option error", opts, err)
+		}
+	}
+}
+
+func TestParseOptionsAndFrequencyValidation(t *testing.T) {
+	for _, raw := range []string{
+		`{"window": -1}`,
+		`{"warmup": -1}`,
+		`{"horizon": -1}`,
+		`{"min_points": -1}`,
+		`{"max_points": -1}`,
+		`{"context": -1}`,
+		`{"last_n": -1}`,
+	} {
+		if _, err := parseOptions(raw); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+			t.Errorf("parseOptions(%s): got %v, want negative error", raw, err)
+		}
+	}
+	for _, freq := range []string{"999999999999999999999999D", "999999999999999999999999M", "288230376151711744s"} {
+		if _, err := ParseFrequency(freq); err == nil {
+			t.Errorf("ParseFrequency(%q) succeeded, want overflow error", freq)
+		}
+	}
 }
 
 func itoa64(v int64) string { return strconv.FormatInt(v, 10) }

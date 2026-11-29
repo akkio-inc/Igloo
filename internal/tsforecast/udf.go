@@ -83,6 +83,22 @@ func parseOptions(v any) (Options, error) {
 			return o, fmt.Errorf("%w: options: %v", ErrInput, err)
 		}
 	}
+	switch {
+	case o.Window < 0:
+		return o, fmt.Errorf("%w: window must not be negative", ErrInput)
+	case o.Warmup < 0:
+		return o, fmt.Errorf("%w: warmup must not be negative", ErrInput)
+	case o.Horizon < 0:
+		return o, fmt.Errorf("%w: horizon must not be negative", ErrInput)
+	case o.MinPoints < 0:
+		return o, fmt.Errorf("%w: min_points must not be negative", ErrInput)
+	case o.MaxPoints < 0:
+		return o, fmt.Errorf("%w: max_points must not be negative", ErrInput)
+	case o.Context < 0:
+		return o, fmt.Errorf("%w: context must not be negative", ErrInput)
+	case o.LastN < 0:
+		return o, fmt.Errorf("%w: last_n must not be negative", ErrInput)
+	}
 	if o.Confidence == 0 {
 		o.Confidence = 0.95
 	}
@@ -119,7 +135,10 @@ func ParseFrequency(s string) (*models.Frequency, error) {
 	}
 	n := 1
 	if m[1] != "" {
-		n, _ = strconv.Atoi(m[1])
+		var err error
+		if n, err = strconv.Atoi(m[1]); err != nil || n <= 0 {
+			return nil, fmt.Errorf("%w: frequency %q: the count must be a positive integer", ErrInput, s)
+		}
 	}
 	unit := map[string]string{"s": "second", "S": "second", "min": "minute", "T": "minute", "h": "hour", "H": "hour", "D": "day",
 		"d": "day", "W": "week", "M": "month", "MS": "month", "ME": "month", "Q": "quarter", "QS": "quarter", "QE": "quarter",
@@ -526,6 +545,9 @@ func detectRows(ctx context.Context, b backend, rows [][]any) ([]any, error) {
 		// window after the history, or windows of opts.Window steps when
 		// every point is scored in turn.
 		add := func(from int, window []int) {
+			if len(window) == 0 {
+				return
+			}
 			ctxVals := g.Values[:from]
 			n := 0
 			for _, v := range ctxVals {

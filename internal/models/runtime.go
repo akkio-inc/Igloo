@@ -36,9 +36,9 @@ type Runtime struct {
 type cached struct {
 	art  *Artifact
 	used uint64
-	// pinned models stay until Unpin: a statement's model that is in no
-	// store.
-	pinned bool
+	// pins counts active pins for statements' ephemeral models that are
+	// in no store; while pins > 0, the model stays until Unpin.
+	pins int
 }
 
 type load struct {
@@ -118,45 +118,59 @@ func (r *Runtime) fetch(ctx context.Context, sha string) (*Artifact, error) {
 func (r *Runtime) put(sha string, art *Artifact, pinned bool) {
 	r.tick++
 	if c, ok := r.cache[sha]; ok {
-		c.used, c.pinned = r.tick, c.pinned || pinned
+		c.used = r.tick
+		if pinned {
+			c.pins++
+		}
 		return
 	}
 	unpinned := 0
 	oldest := ""
 	for k, c := range r.cache {
-		if !c.pinned {
+		if c.pins == 0 {
 			unpinned++
 			if oldest == "" || c.used < r.cache[oldest].used {
 				oldest = k
 			}
 		}
 	}
-	if unpinned >= cacheModels && oldest != "" {
+	if !pinned && unpinned >= cacheModels && oldest != "" {
 		delete(r.cache, oldest)
 	}
-	r.cache[sha] = &cached{art: art, used: r.tick, pinned: pinned}
+	pins := 0
+	if pinned {
+		pins = 1
+	}
+	r.cache[sha] = &cached{art: art, used: r.tick, pins: pins}
 }
 
 // Remember caches a model just trained, so its first use need not read
-// its blob back; pinned keeps it until Unpin.
+// its blob back; pinned keeps it until a matching Unpin.
 func (r *Runtime) Remember(sha string, art *Artifact, pinned bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.put(sha, art, pinned)
 }
 
-// Unpin lets the cache drop a pinned model, and drops it now.
+// Unpin releases one pin on a pinned model, dropping it once no pins remain.
 func (r *Runtime) Unpin(sha string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.cache, sha)
+	c, ok := r.cache[sha]
+	if !ok || c.pins <= 0 {
+		return
+	}
+	c.pins--
+	if c.pins == 0 {
+		delete(r.cache, sha)
+	}
 }
 
 // Forget drops a model from the cache: its blob was deleted.
 func (r *Runtime) Forget(sha string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok := r.cache[sha]; ok && !c.pinned {
+	if c, ok := r.cache[sha]; ok && c.pins == 0 {
 		delete(r.cache, sha)
 	}
 }

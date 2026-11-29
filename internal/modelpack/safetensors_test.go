@@ -68,3 +68,39 @@ func TestHalfPrecision(t *testing.T) {
 		t.Error("garbage parsed")
 	}
 }
+
+func TestParseTensorsRejectsInvertedOffsetsAndOverflow(t *testing.T) {
+	t.Parallel()
+	makeBlob := func(header string, bodyLen int) []byte {
+		data := make([]byte, 8+len(header)+bodyLen)
+		binary.LittleEndian.PutUint64(data, uint64(len(header)))
+		copy(data[8:], header)
+		return data
+	}
+	cases := []struct {
+		name    string
+		header  string
+		bodyLen int
+	}{
+		// Inverted offsets: Offsets[0] > Offsets[1].
+		{"inverted_offsets", `{"w":{"dtype":"F32","shape":[1],"data_offsets":[8,4]}}`, 16},
+		// Shape product overflows int64 to 0: (1<<32)*(1<<32) == 0 mod 2^64.
+		{"shape_mul_overflow_zero", `{"w":{"dtype":"F32","shape":[4294967296,4294967296],"data_offsets":[0,0]}}`, 16},
+		// Shape product overflows int64 to negative matching inverted offsets.
+		{"shape_mul_overflow_neg", `{"w":{"dtype":"F32","shape":[3037000500,3037000500],"data_offsets":[8,0]}}`, 16},
+		// Byte size count*size overflows int64 to 0: (1<<62)*4 == 0 mod 2^64.
+		{"byte_size_overflow_zero", `{"w":{"dtype":"F32","shape":[4611686018427387904],"data_offsets":[0,0]}}`, 16},
+		// Byte size count*size overflows int64 for F16: (1<<63 - 1)*2 wraps.
+		{"byte_size_overflow_f16", `{"w":{"dtype":"F16","shape":[9223372036854775807],"data_offsets":[0,0]}}`, 16},
+		// Negative start offset.
+		{"negative_offset", `{"w":{"dtype":"F32","shape":[1],"data_offsets":[-4,0]}}`, 16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if ts, err := ParseTensors(makeBlob(tc.header, tc.bodyLen)); err == nil {
+				t.Errorf("ParseTensors accepted %s: %+v", tc.name, ts)
+			}
+		})
+	}
+}

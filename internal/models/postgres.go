@@ -166,6 +166,8 @@ func (s *PostgresStore) Put(ctx context.Context, m Model, replace bool) (*Model,
 			return ErrExists
 		case err == nil && m.IfBlob != "" && prev.Blob != m.IfBlob:
 			return ErrChanged
+		case err == nil && m.OnlyOwner != "" && prev.Owner != m.OnlyOwner:
+			return ErrNotOwner
 		case err == nil:
 			old = &prev
 			_, err = tx.Exec(ctx, `UPDATE igloo_ml.models SET class = $3, owner = $4, comment = $5, training_sql = $6, config = $7::jsonb,

@@ -750,7 +750,7 @@ func serve() error {
 
 	var httpSrv *http.Server
 	if cfg.HTTPAddr != "" {
-		httpSrv = &http.Server{Addr: cfg.HTTPAddr, Handler: health.handler(reg), ReadHeaderTimeout: 5 * time.Second}
+		httpSrv = newHealthHTTPServer(cfg.HTTPAddr, health.handler(reg))
 		go func() {
 			if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 				errc <- fmt.Errorf("http: %w", err)
@@ -1290,6 +1290,20 @@ func loadTLS(certFile, keyFile string) (*tls.Config, error) {
 		return nil, fmt.Errorf("load TLS certificate: %w", err)
 	}
 	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+}
+
+// newHealthHTTPServer configures an HTTP server for health/metrics endpoints
+// with explicit read, write, idle, and header-size bounds.
+func newHealthHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
 
 // healthcheck asks the HTTP endpoint whether the process is up, or dials the

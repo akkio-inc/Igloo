@@ -360,3 +360,157 @@ func TestIntegrationCheck(t *testing.T) {
 		t.Errorf("scrubbed %q", got)
 	}
 }
+
+func TestBedrockPromptCacheUsageAndCost(t *testing.T) {
+	t.Parallel()
+	f := newFake(t, func(fakeRequest) (int, any) {
+		return 200, map[string]any{
+			"output": map[string]any{"message": map[string]any{
+				"role":    "assistant",
+				"content": []any{map[string]any{"text": "cached ok"}},
+			}},
+			"stopReason": "end_turn",
+			"usage": map[string]any{
+				"inputTokens":           10,
+				"outputTokens":          5,
+				"cacheReadInputTokens":  1000,
+				"cacheWriteInputTokens": 200,
+			},
+		}
+	})
+	in := Integration{
+		Name:               "b",
+		Provider:           ProviderBedrock,
+		Region:             "us-east-1",
+		BaseURL:            f.srv.URL,
+		AWSAccessKeyID:     "AKIDEXAMPLE",
+		AWSSecretAccessKey: "secret-example-key",
+		Prices:             map[string]Price{"anthropic.claude-x": {Input: 3, Output: 15}},
+	}
+	p := mustProvider(t, in)
+	c, err := p.Complete(ctx, CompletionRequest{Model: "anthropic.claude-x", Messages: []Message{{"user", "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Usage.InputTokens != 1210 || c.Usage.CachedInputTokens != 1000 || c.Usage.OutputTokens != 5 {
+		t.Fatalf("usage %+v, want input=1210 cached=1000 output=5", c.Usage)
+	}
+	// 210 fresh @ $3/M + 1000 cached @ $0.3/M + 5 out @ $15/M = (630 + 300 + 75) / 1e6.
+	gotCost := cost(in, "anthropic.claude-x", c.Usage)
+	wantCost := (210*3.0 + 1000*0.3 + 5*15.0) / 1e6
+	if abs(gotCost-wantCost) > 1e-12 || gotCost <= 0 {
+		t.Errorf("cost = %v, want %v", gotCost, wantCost)
+	}
+	// Even if a provider reports CachedInputTokens > InputTokens, cost never goes negative.
+	if neg := cost(in, "anthropic.claude-x", Usage{InputTokens: 10, CachedInputTokens: 1000, OutputTokens: 0}); neg < 0 {
+		t.Errorf("cost with cached > input was negative: %v", neg)
+	}
+}
+
+func TestGoogleTokensTimeoutAndCancelWithoutLockHold(t *testing.T) {
+	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+
+	unblock := make(chan struct{})
+	tokenHit := make(chan struct{}, 2)
+	f := newFake(t, func(r fakeRequest) (int, any) {
+		if r.Path == "/token" {
+			select {
+			case tokenHit <- struct{}{}:
+			default:
+			}
+			<-unblock
+			return 200, map[string]any{"access_token": "vertex-token-after-unblock", "token_type": "Bearer", "expires_in": 3600}
+		}
+		return 200, map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "ok"}}}}}}
+	})
+	t.Cleanup(func() {
+		select {
+		case <-unblock:
+		default:
+			close(unblock)
+		}
+	})
+	sa, _ := json.Marshal(map[string]string{
+		"type":           "service_account",
+		"client_email":   "igloo@demo-project.iam.gserviceaccount.com",
+		"private_key":    string(pemKey),
+		"private_key_id": "kid",
+		"token_uri":      f.srv.URL + "/token",
+	})
+	c := newTestClient()
+	in := Integration{
+		Name:           "v",
+		Provider:       ProviderVertex,
+		ServiceAccount: string(sa),
+		Project:        "demo-project",
+		Region:         "us-central1",
+		BaseURL:        f.srv.URL + "/v1/projects/demo-project/locations/us-central1/publishers/google/models",
+	}
+	g, err := newGemini(in, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.tokens.httpClient == c.http {
+		t.Fatal("googleTokens must use a dedicated http.Client, not c.http")
+	}
+	if g.tokens.httpClient.Timeout != googleTokenTimeout {
+		t.Fatalf("token client timeout = %v, want %v", g.tokens.httpClient.Timeout, googleTokenTimeout)
+	}
+
+	// Caller 1 cancels promptly while the token server is stalled (mu is NOT held).
+	c1Ctx, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	start := time.Now()
+	if _, err := g.Complete(c1Ctx, CompletionRequest{Model: "gemini-y", Messages: []Message{{"user", "hi"}}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled token call 1: got %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("call 1 blocked for %v despite 40ms deadline", elapsed)
+	}
+	<-tokenHit
+
+	// Caller 2 also respects its own deadline concurrently without blocking on a lock.
+	c2Ctx, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	if _, err := g.Complete(c2Ctx, CompletionRequest{Model: "gemini-y", Messages: []Message{{"user", "hi"}}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled token call 2: got %v, want DeadlineExceeded", err)
+	}
+
+	// Unblocking the token server lets the next call succeed with the minted token.
+	close(unblock)
+	comp, err := g.Complete(context.Background(), CompletionRequest{Model: "gemini-y", Messages: []Message{{"user", "hi"}}})
+	if err != nil || comp.Text != "ok" {
+		t.Fatalf("after unblock: %+v, %v", comp, err)
+	}
+	if got := f.last().Header.Get("Authorization"); got != "Bearer vertex-token-after-unblock" {
+		t.Errorf("Authorization = %q", got)
+	}
+
+	// Also verify the dedicated httpClient.Timeout enforces a timeout even with context.Background().
+	stalled := make(chan struct{})
+	f2 := newFake(t, func(r fakeRequest) (int, any) {
+		<-stalled
+		return 200, map[string]any{}
+	})
+	defer close(stalled)
+	sa2, _ := json.Marshal(map[string]string{
+		"type":           "service_account",
+		"client_email":   "igloo@demo-project.iam.gserviceaccount.com",
+		"private_key":    string(pemKey),
+		"private_key_id": "kid",
+		"token_uri":      f2.srv.URL + "/token",
+	})
+	g2, err := newGemini(Integration{Name: "v2", Provider: ProviderVertex, ServiceAccount: string(sa2), Project: "p", Region: "r", BaseURL: f2.srv.URL}, newTestClient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2.tokens.httpClient.Timeout = 50 * time.Millisecond
+	if _, err := g2.tokens.bearer(context.Background(), &g2.in); err == nil {
+		t.Fatal("stalled token server with 50ms client timeout succeeded")
+	}
+}

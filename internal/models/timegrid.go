@@ -45,25 +45,38 @@ func ParseFrequency(s string) (Frequency, error) {
 	if n > 1 {
 		f.Name += "s"
 	}
+	var unitMicros int64
+	var unitMonths int
 	switch unit {
 	case "second":
-		f.Micros = int64(n) * microsPerSecond
+		unitMicros = microsPerSecond
 	case "minute":
-		f.Micros = int64(n) * microsPerMinute
+		unitMicros = microsPerMinute
 	case "hour":
-		f.Micros = int64(n) * microsPerHour
+		unitMicros = microsPerHour
 	case "day":
-		f.Micros = int64(n) * microsPerDay
+		unitMicros = microsPerDay
 	case "week":
-		f.Micros = int64(n) * microsPerWeek
+		unitMicros = microsPerWeek
 	case "month":
-		f.Months = n
+		unitMonths = 1
 	case "quarter":
-		f.Months = 3 * n
+		unitMonths = 3
 	case "year":
-		f.Months = 12 * n
+		unitMonths = 12
 	default:
 		return Frequency{}, inputErr("frequency %q: the unit is one of seconds, minutes, hours, days, weeks, months, quarters or years", s)
+	}
+	if unitMicros > 0 {
+		if int64(n) > math.MaxInt64/unitMicros {
+			return Frequency{}, inputErr("frequency %q: the count is too large", s)
+		}
+		f.Micros = int64(n) * unitMicros
+	} else {
+		if n > math.MaxInt/unitMonths {
+			return Frequency{}, inputErr("frequency %q: the count is too large", s)
+		}
+		f.Months = n * unitMonths
 	}
 	return f, nil
 }
