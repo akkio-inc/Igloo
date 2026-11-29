@@ -142,28 +142,4 @@ func TestSemanticFixesInDuckDB(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
-
-	// sf_num_scale must recognize UBIGINT and UHUGEINT as scale 0, and sf_div
-	// must apply Snowflake's 6-decimal-place NUMBER division (not float division).
-	for _, tc := range []struct {
-		name string
-		sql  string
-		want string
-	}{
-		{"sf_num_scale UBIGINT", `SELECT sf_num_scale('UBIGINT')`, "0"},
-		{"sf_num_scale UHUGEINT", `SELECT sf_num_scale('UHUGEINT')`, "0"},
-		{"sf_div UBIGINT 1/3", `SELECT sf_div(CAST(1 AS UBIGINT), CAST(3 AS UBIGINT))`, "0.333333"},
-		{"sf_div UBIGINT 41/640", `SELECT sf_div(CAST(41 AS UBIGINT), CAST(640 AS UBIGINT))`, "0.064063"},
-		{"sf_div UHUGEINT 1/3", `SELECT sf_div(CAST(1 AS UHUGEINT), CAST(3 AS UHUGEINT))`, "0.333333"},
-		{"sf_div UHUGEINT 41/640", `SELECT sf_div(CAST(41 AS UHUGEINT), CAST(640 AS UHUGEINT))`, "0.064063"},
-		{"sf_div UBIGINT large", `SELECT sf_div(CAST(18446744073709551615 AS UBIGINT), CAST(3 AS UBIGINT))`, "6148914691236517000"},
-	} {
-		var out any
-		if err := conn.QueryRowContext(ctx, tc.sql).Scan(&out); err != nil {
-			t.Fatalf("%s (%s): %v", tc.name, tc.sql, err)
-		}
-		if got := format(out, ""); got != tc.want {
-			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
-		}
-	}
 }

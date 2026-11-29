@@ -301,8 +301,10 @@ var macros = []string{
 	// the scale and the branch are chosen when the statement is bound; the
 	// result is a DOUBLE, as DuckDB's / gives. sf_num_scale is the scale of
 	// a NUMBER of DuckDB type t (0 for an integer), NULL for any other type.
+	// UBIGINT and UHUGEINT stay out (NULL -> DOUBLE division) to match
+	// extensions/rb/src/rb_divide.cpp and avoid overflowing signed HUGEINT.
 	`CREATE OR REPLACE TEMP MACRO sf_num_scale(t) AS CASE
-		WHEN t IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'UHUGEINT') THEN 0
+		WHEN t IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER') THEN 0
 		WHEN t LIKE 'DECIMAL(%' THEN CAST(regexp_extract(t, ',(\d+)\)', 1) AS INTEGER) END`,
 	// Integers are divided exactly, in BIGINT while it holds the operands
 	// (about 1 ns a row more than DuckDB's /), else in HUGEINT; q is
