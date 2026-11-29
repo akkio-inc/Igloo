@@ -397,14 +397,14 @@ func (s *Server) runSetting(ctx context.Context, sess *session, st *statement, a
 	}
 	if guard {
 		db, _, err := currentSchema(ctx, sess.conn)
-		if err == nil && (strings.EqualFold(db, s.engine.LocalDatabase()) || strings.EqualFold(db, "temp")) {
+		if err == nil && strings.EqualFold(db, s.engine.LocalDatabase()) {
 			_, err = sess.conn.ExecContext(ctx, "SET SESSION search_path = "+quoteLiteral(before), nil)
 			if err == nil && before == "" && beforeDB != "" && beforeSchema != "" {
 				_, err = sess.conn.ExecContext(ctx, "USE "+quoteName([]string{beforeDB, beforeSchema}), nil)
 			}
 			if err == nil {
 				err = pgerror.WithCode(fmt.Errorf("permission denied: only admins may make %s the current database; put a schema of %s first on the search path",
-					db, s.catalogName()), codes.InsufficientPrivilege)
+					s.engine.LocalDatabase(), s.catalogName()), codes.InsufficientPrivilege)
 			}
 		}
 		if err != nil {
@@ -416,6 +416,13 @@ func (s *Server) runSetting(ctx context.Context, sess *session, st *statement, a
 			sess.temps, sess.tempMacros = true, true
 		} else if db, _, err := currentSchema(ctx, sess.conn); err == nil && strings.EqualFold(db, "temp") {
 			sess.temps, sess.tempMacros = true, true
+		} else if p, err := sessionPath(ctx, sess.conn); err == nil {
+			for _, e := range p.entries {
+				if strings.EqualFold(e.db, "temp") {
+					sess.temps, sess.tempMacros = true, true
+					break
+				}
+			}
 		}
 	}
 	return held.release()

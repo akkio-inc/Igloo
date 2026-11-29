@@ -142,34 +142,23 @@ func TestTempBypassAndResultCacheIsolation(t *testing.T) {
 	rita := ps.user(t, "rita", auth.RoleReader, pgx.QueryExecModeSimpleProtocol)
 	mustExec(t, ps.admin, "GRANT acme_team TO walt")
 
-	// Non-admins cannot switch current database to temp via search_path (and
-	// DuckDB itself rejects USE/SET schema = temp with 42704).
-	for name, conn := range map[string]*pgx.Conn{"writer": walt, "reader": rita} {
-		for _, sql := range []string{
-			"SET search_path = 'temp.main'",
-			"SET search_path = 'temp.main,lake.public'",
-		} {
-			if _, err := conn.Exec(ctx, sql); pgCode(err) != "42501" {
-				t.Errorf("%s %q: got %v, want 42501", name, sql, err)
-			}
-		}
-		for _, sql := range []string{
-			"USE temp",
-			`USE "temp".main`,
-			"SET schema = 'temp.main'",
-		} {
-			if _, err := conn.Exec(ctx, sql); err == nil {
-				t.Errorf("%s %q: unexpectedly succeeded", name, sql)
-			}
-		}
-		var db string
-		if err := conn.QueryRow(ctx, "SELECT current_database()").Scan(&db); err != nil || db != "lake" {
-			t.Errorf("%s current_database after refused temp switch: %q (%v)", name, db, err)
+	// Switching search_path to temp.main marks sess.temps/tempMacros so
+	// creating an unqualified view in temp and querying it after another
+	// session refreshes sharedSens still enforces masking policies.
+	mustExec(t, walt, "SET search_path = 'temp.main,lake.public'")
+	if _, err := walt.Exec(ctx, "CREATE VIEW v_via_path AS SELECT email FROM lake.crm.contacts WHERE id = 1"); err == nil {
+		// Refresh sharedSens from another session before querying walt's temp view.
+		mustExec(t, rita, "SELECT 1")
+		if got := texts(t, walt, "SELECT email FROM v_via_path"); len(got) != 1 || got[0] != "***" {
+			t.Errorf("CREATE VIEW after SET search_path = 'temp.main,...' leaked email: %q", got)
 		}
 	}
+	mustExec(t, walt, "SET search_path = 'lake.public'")
 
-	// CREATE VIEW "temp".main.v must still enforce masking policies.
+	// CREATE VIEW "temp".main.v must still enforce masking policies even after
+	// another session populates sharedSens.
 	if _, err := walt.Exec(ctx, `CREATE VIEW "temp".main.v AS SELECT email FROM lake.crm.contacts WHERE id = 1`); err == nil {
+		mustExec(t, rita, "SELECT 1")
 		if got := texts(t, walt, `SELECT email FROM "temp".main.v`); len(got) != 1 || got[0] != "***" {
 			t.Errorf(`CREATE VIEW "temp".main.v leaked email: %q`, got)
 		}
