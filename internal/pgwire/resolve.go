@@ -1043,7 +1043,7 @@ func (x *tableIndex) get(ctx context.Context, s *Server, sess *session, query st
 
 // mayCreateTemporary reports whether a statement may make a temporary
 // table or view: one that creates anything and mentions TEMP, TEMPORARY or
-// the temp database.
+// the temp database, unquoted or quoted.
 func mayCreateTemporary(query string) bool {
 	creates, temp := false, false
 	for _, w := range sqllex.CodeWords(query) {
@@ -1052,6 +1052,14 @@ func mayCreateTemporary(query string) bool {
 			creates = true
 		case "temp", "temporary":
 			temp = true
+		}
+	}
+	if creates && !temp {
+		for _, id := range sqllex.QuotedIdentifiers(query) {
+			if id == "temp" || id == "temporary" {
+				temp = true
+				break
+			}
 		}
 	}
 	return creates && temp

@@ -44,10 +44,14 @@ type cursor struct {
 }
 
 func (c *cursor) close() {
+	c.done = true
 	if c.rows != nil {
 		_ = c.rows.Close()
+		c.rows = nil
 	}
-	_ = c.st.close()
+	if c.st != nil {
+		_ = c.st.close()
+	}
 }
 
 func unquoteName(s string) string {
@@ -77,13 +81,18 @@ func (s *Server) cursorCommand(ctx context.Context, sess *session, user auth.Use
 		default:
 			limit = 1
 		}
+		cols := c.st.columns
 		return wire.Prepared(wire.NewStatement(s.audited(sess, q.Query, func(ctx context.Context, w wire.DataWriter, _ []wire.Parameter) error {
-			n, err := c.fetch(ctx, w, limit)
+			cur, ok := sess.cursors[name]
+			if !ok {
+				return pgerror.WithCode(fmt.Errorf("cursor %q does not exist", name), codes.InvalidCursorName)
+			}
+			n, err := cur.fetch(ctx, w, limit)
 			if err != nil {
 				return pgError(err)
 			}
 			return w.Complete(fmt.Sprintf("FETCH %d", n))
-		}), wire.WithColumns(c.st.columns))), true, nil
+		}), wire.WithColumns(cols))), true, nil
 	}
 	if m := closeCursor.FindStringSubmatch(q.Query); m != nil {
 		all := strings.EqualFold(m[1], "ALL")

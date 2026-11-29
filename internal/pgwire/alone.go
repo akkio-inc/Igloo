@@ -324,7 +324,7 @@ func (sess *session) outOfMemoryError(cause error, how string, busy bool) error 
 	if err != nil {
 		limit = "its"
 	}
-	finish := "a higher memory limit (IGLOO_MEMORY_LIMIT)"
+	finish := "a higher memory limit (IGLOO_DUCKDB_MEMORY_LIMIT)"
 	if busy {
 		finish = "fewer statements beside it, or " + finish
 	}

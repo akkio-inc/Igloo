@@ -114,17 +114,13 @@ func stripComments(query string) string {
 		query = strings.TrimLeftFunc(query, unicode.IsSpace)
 		switch {
 		case strings.HasPrefix(query, "--"):
-			end := strings.IndexByte(query, '\n')
+			end := strings.IndexAny(query, "\r\n")
 			if end < 0 {
 				return ""
 			}
 			query = query[end+1:]
 		case strings.HasPrefix(query, "/*"):
-			end := strings.Index(query, "*/")
-			if end < 0 {
-				return ""
-			}
-			query = query[end+2:]
+			query = query[sqllex.CloseComment(query, 0):]
 		default:
 			return query
 		}
@@ -443,7 +439,7 @@ func sessionUserItems(query string) map[int]string {
 		}
 	}
 	word := func(i int) string {
-		if i < 0 || i >= len(toks) || toks[i].name == "" || query[toks[i].start] == '"' {
+		if i < 0 || i >= len(toks) || toks[i].name == "" || query[toks[i].start] == '"' || sqllex.IsUnicodeQuoted(query[toks[i].start:toks[i].end]) {
 			return ""
 		}
 		return strings.ToUpper(toks[i].name)
@@ -563,7 +559,7 @@ func nameTokens(query string) []nameTok {
 		switch seg.Kind {
 		case sqllex.Ident:
 			if len(seg.Text) >= 2 {
-				toks = append(toks, nameTok{start: start, end: pos, name: strings.ReplaceAll(seg.Text[1:len(seg.Text)-1], `""`, `"`)})
+				toks = append(toks, nameTok{start: start, end: pos, name: sqllex.UnquoteIdent(seg.Text)})
 			}
 		case sqllex.Code:
 			for i := 0; i < len(seg.Text); {

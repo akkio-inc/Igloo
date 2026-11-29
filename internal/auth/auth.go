@@ -121,6 +121,13 @@ var (
 // scramIterations matches PostgreSQL's default.
 const scramIterations = 4096
 
+// minSCRAMIterations and maxSCRAMIterations bound the PBKDF2 iteration count
+// ParseVerifier accepts, preventing weak verifiers and CPU exhaustion on login.
+const (
+	minSCRAMIterations = 4096
+	maxSCRAMIterations = 600000
+)
+
 const verifierPrefix = "SCRAM-SHA-256$"
 
 // NewVerifier derives a SCRAM-SHA-256 verifier for password, in the same
@@ -196,7 +203,7 @@ func ParseVerifier(v string) (scram.StoredCredentials, error) {
 	}
 
 	n, err := strconv.Atoi(iters)
-	if err != nil || n < 1 {
+	if err != nil || n < minSCRAMIterations || n > maxSCRAMIterations {
 		return creds, bad
 	}
 	dec := base64.StdEncoding.DecodeString

@@ -107,7 +107,25 @@ func statementRole(t duckdb.StmtType, query string, words []string) auth.Role {
 	}
 
 	switch t {
-	case duckdb.STATEMENT_TYPE_SELECT, duckdb.STATEMENT_TYPE_RELATION, duckdb.STATEMENT_TYPE_TRANSACTION:
+	case duckdb.STATEMENT_TYPE_SELECT:
+		// DuckDB expands query-returning PRAGMAs and CALLs (such as PRAGMA
+		// tpch(1) and CALL tpch(1)) into SELECT statements during prepare(),
+		// so check their leading keyword before treating them as plain reads.
+		switch at(0) {
+		case "PRAGMA":
+			if readOnlyPragmas[strings.ToLower(at(1))] && !strings.Contains(sqllex.CodeOnly(query), "=") {
+				return auth.RoleReader
+			}
+			return auth.RoleAdmin
+		case "CALL":
+			if strings.HasPrefix(at(1), "PRAGMA_") && readOnlyPragmas[strings.TrimPrefix(strings.ToLower(at(1)), "pragma_")] {
+				return auth.RoleReader
+			}
+			return auth.RoleAdmin
+		}
+		return auth.RoleReader
+
+	case duckdb.STATEMENT_TYPE_RELATION, duckdb.STATEMENT_TYPE_TRANSACTION:
 		return auth.RoleReader
 
 	case duckdb.STATEMENT_TYPE_EXPLAIN:
@@ -126,7 +144,7 @@ func statementRole(t duckdb.StmtType, query string, words []string) auth.Role {
 		return auth.RoleAdmin
 
 	case duckdb.STATEMENT_TYPE_CALL:
-		if strings.HasPrefix(at(1), "PRAGMA_") {
+		if strings.HasPrefix(at(1), "PRAGMA_") && readOnlyPragmas[strings.TrimPrefix(strings.ToLower(at(1)), "pragma_")] {
 			return auth.RoleReader
 		}
 		return auth.RoleAdmin
@@ -220,6 +238,8 @@ func forbidden(query string) error {
 	words := sqllex.CodeWords(query)
 	var err error
 	switch {
+	case hasUnicodeIdent(query):
+		err = errors.New(`permission denied: Unicode-escaped identifiers (U&"...") are not allowed; write the identifier directly instead`)
 	case callsQuery(query):
 		err = errors.New("permission denied: query() runs SQL from a string, which Igloo cannot check; write the query itself instead")
 	case mentionsFunction(query, words, "json_execute_serialized_sql"):
@@ -327,6 +347,17 @@ type sqlToken struct {
 	punct byte
 }
 
+// hasUnicodeIdent reports whether query uses a PostgreSQL Unicode-escaped
+// quoted identifier (U&"...") outside comments and string literals.
+func hasUnicodeIdent(query string) bool {
+	for _, seg := range sqllex.Segments(query) {
+		if seg.Kind == sqllex.Ident && sqllex.IsUnicodeQuoted(seg.Text) {
+			return true
+		}
+	}
+	return false
+}
+
 // sqlTokens splits query into tokens.
 func sqlTokens(query string) []sqlToken {
 	var out []sqlToken
@@ -335,8 +366,7 @@ func sqlTokens(query string) []sqlToken {
 		case sqllex.String:
 			out = append(out, sqlToken{punct: '\''})
 		case sqllex.Ident:
-			name := strings.ReplaceAll(strings.Trim(seg.Text, `"`), `""`, `"`)
-			out = append(out, sqlToken{name: strings.ToLower(name)})
+			out = append(out, sqlToken{name: strings.ToLower(sqllex.UnquoteIdent(seg.Text))})
 		case sqllex.Code:
 			s := seg.Text
 			for i := 0; i < len(s); {
@@ -365,7 +395,7 @@ var readOnlyPragmas = map[string]bool{
 	"table_info": true, "show": true, "show_tables": true, "show_tables_expanded": true,
 	"show_databases": true, "database_list": true, "database_size": true, "storage_info": true,
 	"version": true, "platform": true, "functions": true, "collations": true, "metadata_info": true,
-	"user_agent": true, "tpch": true, "tpcds": true,
+	"user_agent": true,
 }
 
 // sessionSettings may be changed by any user. Igloo makes their SET and

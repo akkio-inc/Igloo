@@ -26,6 +26,8 @@ import (
 	"github.com/jeroenrinzema/psql-wire/codes"
 	pgerror "github.com/jeroenrinzema/psql-wire/errors"
 	"github.com/jeroenrinzema/psql-wire/pkg/types"
+
+	"github.com/akkio-inc/igloo/internal/auth"
 )
 
 // COPY ... FROM STDIN loads rows a client sends, as PostgreSQL's does, in
@@ -516,6 +518,9 @@ func (s *Server) copyFromStdinStatement(sess *session, query string, c copyIn) w
 		if !ran {
 			// Nothing was run as a statement of its own: the history and
 			// the metrics have not heard of it.
+			if err != nil {
+				sess.observe(nil, err)
+			}
 			s.metrics.query(start, err)
 			s.recordQuery(sess, queryRecord{text: query, start: start, err: err, rows: -1})
 			return pgError(err)
@@ -543,11 +548,24 @@ func (s *Server) copyFromStdin(ctx context.Context, sess *session, query string,
 	if err := sess.checkAborted(query); err != nil {
 		return 0, nil, false, err
 	}
+	user, err := s.refreshUser(ctx, sess)
+	if err == nil {
+		err = s.refreshAccess(ctx, sess, user)
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
 	target := quoteName(c.table)
+	// Authorize write permissions and confinement before describing the table
+	// so unprivileged users cannot probe hidden table existence or columns.
 	// A table that is not there has DuckDB list the schema's tables, for its
 	// error, as a listing does: holding the catalog (see holdCatalog).
 	release := s.holdCatalog(sess)
-	described, err := describeTable(ctx, sess, target)
+	err = s.authorizeCopyInTarget(ctx, sess, user, target)
+	var described []columnType
+	if err == nil {
+		described, err = describeTable(ctx, sess, target)
+	}
 	var cols []copyColumn
 	if err == nil {
 		cols, err = c.targetColumns(described)
@@ -592,7 +610,6 @@ func (s *Server) copyFromStdin(ctx context.Context, sess *session, query string,
 	}
 
 	// Checked as the user's own INSERT before the client sends anything.
-	user := sess.currentUser()
 	st, err := s.prepareChecked(ctx, sess, user, insert, nil)
 	if err != nil {
 		return 0, nil, false, err
@@ -623,6 +640,47 @@ func (s *Server) copyFromStdin(ctx context.Context, sess *session, query string,
 	held = collect()
 	sess.held = outer
 	return tw.rows, held, true, err
+}
+
+// authorizeCopyInTarget verifies write permissions and clean-room confinement
+// for target before describeTable reveals whether the table or its columns exist.
+func (s *Server) authorizeCopyInTarget(ctx context.Context, sess *session, user auth.User, target string) error {
+	probe := "INSERT INTO " + target + " VALUES (1)"
+	if err := s.authorizeLocal(ctx, sess, user.Role, duckdb.STATEMENT_TYPE_INSERT, probe, probe); err != nil {
+		return err
+	}
+	if roleErr := authorize(user.Role, duckdb.STATEMENT_TYPE_INSERT, probe); roleErr != nil {
+		if s.catalogName() == "" {
+			return roleErr
+		}
+		privs, err := s.privileges(ctx, sess, user)
+		if err != nil {
+			s.log.Warn("could not load grants", "user", user.Name, "err", err)
+			if user.Role != auth.RoleNone {
+				return roleErr
+			}
+			return denied("could not load grants: %v", err)
+		}
+		if user.Role != auth.RoleNone && privs.Empty() {
+			return roleErr
+		}
+		needs, _, err := s.writeNeeds(ctx, sess, duckdb.STATEMENT_TYPE_INSERT, probe)
+		if errors.Is(err, errNoGrantPath) {
+			return roleErr
+		}
+		if err != nil {
+			return err
+		}
+		for _, n := range needs {
+			if !allows(user, privs, n) {
+				return needError(user, n)
+			}
+		}
+	}
+	if _, err := s.keptWrites(ctx, sess, user, duckdb.STATEMENT_TYPE_INSERT, probe); err != nil {
+		return err
+	}
+	return nil
 }
 
 // execHeldTemp runs DDL of the session's temporary objects, holding the
@@ -762,7 +820,7 @@ func (s *Server) stageCopyRows(ctx context.Context, sess *session, c copyIn, col
 	case "csv":
 		rows = &csvCopyRows{br: br, c: c}
 	case "binary":
-		bin := &binaryCopyRows{br: br}
+		bin := &binaryCopyRows{br: br, expected: len(cols), cols: cols}
 		if err := bin.readHeader(); err != nil {
 			return copyDataError(c, 1, codes.BadCopyFileFormat, "%v", err)
 		}
@@ -1310,11 +1368,17 @@ func (r *csvCopyRows) end(fields []copyField) ([]copyField, error) {
 
 // --- binary format ----------------------------------------------------------
 
+// maxBinaryCopyField bounds a single binary COPY field so a bogus 4-byte
+// length cannot force a multi-gigabyte allocation.
+const maxBinaryCopyField = 64 << 20
+
 // binaryCopyRows reads COPY's binary format: a header, then each row as its
 // field count and each value as its length and bytes.
 type binaryCopyRows struct {
-	br  *bufio.Reader
-	row int64
+	br       *bufio.Reader
+	row      int64
+	expected int
+	cols     []copyColumn
 }
 
 func (r *binaryCopyRows) line() int64 { return r.row }
@@ -1332,6 +1396,9 @@ func (r *binaryCopyRows) readHeader() error {
 		return errors.New("COPY with OIDs is not supported")
 	}
 	if ext := binary.BigEndian.Uint32(head[4:]); ext > 0 {
+		if ext > maxBinaryCopyField {
+			return errors.New("invalid COPY file header (wrong length)")
+		}
 		if _, err := r.br.Discard(int(ext)); err != nil {
 			return errors.New("invalid COPY file header (wrong length)")
 		}
@@ -1356,6 +1423,18 @@ func (r *binaryCopyRows) next() ([]copyField, error) {
 		return nil, io.EOF
 	}
 	r.row++
+	if count < 0 {
+		return nil, fmt.Errorf("invalid field count %d", count)
+	}
+	if r.expected > 0 && int(count) != r.expected {
+		if int(count) > r.expected {
+			return nil, errors.New("extra data after last expected column")
+		}
+		if int(count) < len(r.cols) {
+			return nil, fmt.Errorf("missing data for column %q", r.cols[count].name)
+		}
+		return nil, fmt.Errorf("expected %d columns, got %d", r.expected, count)
+	}
 	fields := make([]copyField, count)
 	for i := range fields {
 		var l [4]byte
@@ -1370,13 +1449,45 @@ func (r *binaryCopyRows) next() ([]copyField, error) {
 		if size < 0 {
 			return nil, errors.New("invalid field size")
 		}
-		v := make([]byte, size)
-		if _, err := io.ReadFull(r.br, v); err != nil {
-			return nil, errors.New("unexpected EOF in COPY data")
+		v, err := readBinaryField(r.br, int(size))
+		if err != nil {
+			return nil, err
 		}
 		fields[i].v = v
 	}
 	return fields, nil
+}
+
+// readBinaryField reads size bytes incrementally up to maxBinaryCopyField so a
+// bogus length prefix cannot trigger a huge allocation before hitting EOF.
+func readBinaryField(r io.Reader, size int) ([]byte, error) {
+	if size > maxBinaryCopyField {
+		return nil, fmt.Errorf("binary COPY field size %d exceeds maximum %d", size, maxBinaryCopyField)
+	}
+	if size == 0 {
+		return []byte{}, nil
+	}
+	const chunk = 64 << 10
+	if size <= chunk {
+		v := make([]byte, size)
+		if _, err := io.ReadFull(r, v); err != nil {
+			return nil, errors.New("unexpected EOF in COPY data")
+		}
+		return v, nil
+	}
+	v := make([]byte, 0, chunk)
+	var tmp [chunk]byte
+	rem := size
+	for rem > 0 {
+		n := min(rem, len(tmp))
+		got, err := io.ReadFull(r, tmp[:n])
+		if err != nil {
+			return nil, errors.New("unexpected EOF in COPY data")
+		}
+		v = append(v, tmp[:got]...)
+		rem -= got
+	}
+	return v, nil
 }
 
 // pgEpoch is where PostgreSQL's binary dates and timestamps count from.

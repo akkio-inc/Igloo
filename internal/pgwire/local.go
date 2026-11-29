@@ -359,11 +359,16 @@ func localHasRoutine(ctx context.Context, conn *duckdb.Conn, local, name string)
 // change it. Such a SET is undone and refused.
 func (s *Server) runSetting(ctx context.Context, sess *session, st *statement, args []driver.NamedValue, w wire.DataWriter) error {
 	guard := s.catalogName() != "" && sess.currentUser().Role != auth.RoleAdmin
-	var before string
+	var before, beforeDB, beforeSchema string
 	if s.catalogName() != "" {
 		var err error
 		if before, err = settingValue(ctx, sess.conn, "search_path"); err != nil {
 			return err
+		}
+		if guard && before == "" {
+			if beforeDB, beforeSchema, err = currentSchema(ctx, sess.conn); err != nil {
+				return err
+			}
 		}
 	}
 	held := &heldCompletion{DataWriter: w}
@@ -384,22 +389,33 @@ func (s *Server) runSetting(ctx context.Context, sess *session, st *statement, a
 			return err
 		}
 	}
-	if s.ddl != nil && (setsSearchPath.MatchString(q) || useStatement.MatchString(q)) {
+	pathChanged := setsSearchPath.MatchString(q) || useStatement.MatchString(q)
+	if s.ddl != nil && pathChanged {
 		if err := s.keepViewsOnPath(ctx, sess); err != nil {
 			s.log.Warn("could not keep views on the search path", "err", err)
 		}
 	}
 	if guard {
 		db, _, err := currentSchema(ctx, sess.conn)
-		if err == nil && strings.EqualFold(db, s.engine.LocalDatabase()) {
+		if err == nil && (strings.EqualFold(db, s.engine.LocalDatabase()) || strings.EqualFold(db, "temp")) {
 			_, err = sess.conn.ExecContext(ctx, "SET SESSION search_path = "+quoteLiteral(before), nil)
+			if err == nil && before == "" && beforeDB != "" && beforeSchema != "" {
+				_, err = sess.conn.ExecContext(ctx, "USE "+quoteName([]string{beforeDB, beforeSchema}), nil)
+			}
 			if err == nil {
 				err = pgerror.WithCode(fmt.Errorf("permission denied: only admins may make %s the current database; put a schema of %s first on the search path",
-					s.engine.LocalDatabase(), s.catalogName()), codes.InsufficientPrivilege)
+					db, s.catalogName()), codes.InsufficientPrivilege)
 			}
 		}
 		if err != nil {
 			return err
+		}
+	}
+	if !(sess.temps && sess.tempMacros) && pathChanged {
+		if strings.Contains(strings.ToLower(q), "temp") {
+			sess.temps, sess.tempMacros = true, true
+		} else if db, _, err := currentSchema(ctx, sess.conn); err == nil && strings.EqualFold(db, "temp") {
+			sess.temps, sess.tempMacros = true, true
 		}
 	}
 	return held.release()

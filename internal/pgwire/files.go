@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -28,33 +29,57 @@ import (
 // own, letting readers and writers still read the warehouse's files.
 
 // guardFiles refuses the files a non-admin statement names that it may not
-// read or write, when no table has a policy (the policy rewriter covers the
-// rest). It runs before the statement is prepared, because DuckDB opens a
-// file while preparing a replacement scan or a schema-inferring read, so a
-// check that ran after preparing would have let the request out already. It
-// parses only when the statement's text hints at a file, so a statement that
-// touches none costs one lexer pass.
+// read or write. It runs before the statement is prepared, whether or not a
+// table has a policy, because DuckDB opens a file while preparing a
+// replacement scan or a schema-inferring read, so a check that ran after
+// preparing would have let the request out already. It parses only when the
+// statement's text hints at a file, so a statement that touches none costs one
+// lexer pass.
 func (s *Server) guardFiles(ctx context.Context, sess *session, user auth.User, query string) error {
 	if user.Role == auth.RoleAdmin {
 		return nil
 	}
 	snap := s.gov.snapshot(ctx)
-	if !snap.Empty() {
-		// A table has a policy, so policyRewrite already checked the files.
-		return nil
-	}
 	t := fileStmtKind(query)
 	if !mentionsFiles(t, query) {
 		return nil
 	}
-	rw, err := s.newFileRewriter(ctx, sess, snap)
+	rw, err := s.newFileRewriter(ctx, sess, snap, user)
 	if err != nil {
 		return err
 	}
 	if _, err := rw.statementEdits(t, query); err != nil {
+		var nf errNoneFileRead
+		if errors.As(err, &nf) {
+			return noneFileError(t, query, nf.path)
+		}
 		return err
 	}
 	return nil
+}
+
+// noneFileError formats a permission-denied error when guardFiles rejects a
+// RoleNone file read before prepare(), naming the file function or replacement
+// scan so callers and tests get the same diagnostic as post-plan checks.
+func noneFileError(t duckdb.StmtType, query, path string) error {
+	if t == duckdb.STATEMENT_TYPE_COPY && isCopyFrom(query) {
+		return denied("COPY FROM reads files, which grants do not cover; users with the none role may read only the tables granted to them")
+	}
+	for _, n := range tokensOf(query).names {
+		if fileFunctions[n] || extraFileFunctions[n] {
+			return denied("%s reads data that grants do not cover; users with the none role may read only the tables granted to them", n)
+		}
+	}
+	fn := "reading " + path
+	switch p := strings.ToLower(path); {
+	case strings.HasSuffix(p, ".parquet"):
+		fn = "parquet_scan"
+	case strings.HasSuffix(p, ".csv"), strings.HasSuffix(p, ".tsv"):
+		fn = "read_csv"
+	case strings.HasSuffix(p, ".json"), strings.HasSuffix(p, ".ndjson"), strings.HasSuffix(p, ".jsonl"):
+		fn = "read_json"
+	}
+	return denied("%s reads data that grants do not cover; users with the none role may read only the tables granted to them", fn)
 }
 
 // fileStmtKind is the statement's kind from its leading keyword, enough for
@@ -111,18 +136,24 @@ func fileStmtKind(query string) duckdb.StmtType {
 
 // newFileRewriter makes a rewriter that only checks the files a statement
 // names: it makes no table edits and reads no policies, so it needs no
-// sensitivity scan. allowWarehouse is true because this runs only when no
-// table has a policy, when readers and writers may read the warehouse.
-func (s *Server) newFileRewriter(ctx context.Context, sess *session, snap *policy.Snapshot) (*rewriter, error) {
+// sensitivity scan. allowWarehouse is true only when no table has a policy and
+// the user is a reader or writer; users with the none role may not read files
+// directly at all.
+func (s *Server) newFileRewriter(ctx context.Context, sess *session, snap *policy.Snapshot, user auth.User) (*rewriter, error) {
 	r, err := s.newResolver(ctx, sess)
 	if err != nil {
 		return nil, err
 	}
+	allowWarehouse := snap.Empty() && (user.Role == auth.RoleReader || user.Role == auth.RoleWriter)
+	srv := s
+	if user.Role == auth.RoleNone {
+		srv = &Server{gov: &governance{denyAllFiles: true}}
+	}
 	return &rewriter{
-		s: s, ctx: ctx, sess: sess, r: r, snap: snap,
+		s: srv, ctx: ctx, sess: sess, r: r, snap: snap,
 		sens:           &sensitivity{},
 		filesOnly:      true,
-		allowWarehouse: true,
+		allowWarehouse: allowWarehouse,
 		nonce:          newNonce(),
 	}, nil
 }

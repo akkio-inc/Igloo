@@ -18,6 +18,14 @@ func TestCodeWords(t *testing.T) {
 		// $1 is a parameter, not a dollar quote.
 		"SELECT $1 FROM t WHERE x = $1":              {"SELECT", "1", "FROM", "T", "WHERE", "X", "1"},
 		"SELECT $tag$ DROP $tag$, $$ DROP $$ FROM t": {"SELECT", "FROM", "T"},
+		// CR terminates -- comments just like LF (PostgreSQL/DuckDB).
+		"SELECT 1 -- comment\rSELECT duckdb_secrets()": {"SELECT", "1", "SELECT", "DUCKDB_SECRETS"},
+		"-- comment\r\nSELECT 1":                       {"SELECT", "1"},
+		// U&"..." and U&'...' (with optional UESCAPE) are not SQL code.
+		`SELECT U&"\0064uckdb_secrets"()`:             {"SELECT"},
+		`SELECT U&"!0064uckdb_secrets" UESCAPE '!'()`: {"SELECT"},
+		`SELECT U&'\0061bc' UESCAPE '\' FROM t`:       {"SELECT", "FROM", "T"},
+		`SELECT xu&'x' FROM t`:                        {"SELECT", "XU", "FROM", "T"},
 	}
 	for in, want := range cases {
 		if got := CodeWords(in); !reflect.DeepEqual(got, want) {
@@ -31,5 +39,22 @@ func TestQuotedIdentifiers(t *testing.T) {
 	want := []string{"duckdb_secrets", `a"b`}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+
+	unicodeCases := map[string][]string{
+		`SELECT * FROM U&"\0064uckdb_secrets"()`:                     {"duckdb_secrets"},
+		`SELECT * FROM u&"\+000064uckdb_secrets"()`:                  {"duckdb_secrets"},
+		`SELECT * FROM U&"!0064uckdb_secrets" UESCAPE '!'()`:         {"duckdb_secrets"},
+		`SELECT * FROM U&"!0064uckdb_secrets" /* c */ UESCAPE '!'()`: {"duckdb_secrets"},
+		`SELECT * FROM lake.crm.U&"\0063ontacts"`:                    {"contacts"},
+		`SELECT U&"a""b\\c" FROM t`:                                  {`a"b\c`},
+		`SELECT U&"\D83D\DE00" FROM t`:                               {"😀"},
+		`SELECT U&'\0064uckdb_secrets' FROM t`:                       nil,
+		`SELECT xu&"\0064" FROM t`:                                   {`\0064`},
+	}
+	for in, want := range unicodeCases {
+		if got := QuotedIdentifiers(in); !reflect.DeepEqual(got, want) {
+			t.Errorf("QuotedIdentifiers(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

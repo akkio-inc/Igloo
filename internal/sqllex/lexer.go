@@ -7,6 +7,7 @@ package sqllex
 import (
 	"strings"
 	"unicode"
+	"unicode/utf16"
 )
 
 // Kind says how DuckDB reads a stretch of query text.
@@ -14,8 +15,8 @@ type Kind int
 
 const (
 	Code    Kind = iota // SQL code
-	String              // '...', E'...', $tag$...$tag$
-	Ident               // "quoted identifier"
+	String              // '...', E'...', U&'...', $tag$...$tag$
+	Ident               // "quoted identifier", U&"..."
 	Comment             // -- ... and /* ... */ (nested)
 )
 
@@ -44,6 +45,18 @@ func Segments(query string) []Segment {
 	for i := 0; i < len(query); {
 		c := query[i]
 		switch {
+		case (c == 'U' || c == 'u') && i+2 < len(query) && query[i+1] == '&' && (query[i+2] == '"' || query[i+2] == '\'') && (i == 0 || !IdentByte(query[i-1])):
+			q := query[i+2]
+			end := CloseQuote(query, i+2, q, false)
+			if uend, _, ok := scanUEscape(query, end); ok {
+				end = uend
+			}
+			kind := Ident
+			if q == '\'' {
+				kind = String
+			}
+			emit(i, kind, end)
+			i = end
 		case c == '\'':
 			// E'..' allows backslash escapes, but only when the E is a token
 			// of its own: in name'..' the quote starts an ordinary string.
@@ -57,7 +70,7 @@ func Segments(query string) []Segment {
 			i = end
 		case c == '-' && strings.HasPrefix(query[i:], "--"):
 			end := len(query)
-			if n := strings.IndexByte(query[i:], '\n'); n >= 0 {
+			if n := strings.IndexAny(query[i:], "\r\n"); n >= 0 {
 				end = i + n
 			}
 			emit(i, Comment, end)
@@ -188,14 +201,163 @@ func CodeWords(query string) []string {
 	return words
 }
 
-// QuotedIdentifiers returns the contents of query's "quoted identifiers",
-// lower-cased: DuckDB matches names case-insensitively even when quoted.
+// IsUnicodeQuoted reports whether text is a PostgreSQL Unicode-escaped
+// identifier (U&"...") or string (U&'...').
+func IsUnicodeQuoted(text string) bool {
+	return len(text) >= 3 && (text[0] == 'U' || text[0] == 'u') && text[1] == '&' && (text[2] == '"' || text[2] == '\'')
+}
+
+// UnquoteIdent decodes a quoted identifier segment ("..." or U&"..." with
+// optional UESCAPE 'c') to its unquoted name, preserving case.
+func UnquoteIdent(text string) string {
+	if IsUnicodeQuoted(text) && text[2] == '"' {
+		return UnquoteUnicode(text)
+	}
+	if len(text) >= 2 && text[0] == '"' {
+		body := text[1:]
+		if text[len(text)-1] == '"' {
+			body = text[1 : len(text)-1]
+		}
+		return strings.ReplaceAll(body, `""`, `"`)
+	}
+	return text
+}
+
+// UnquoteUnicode decodes a U&"..." or U&'...' segment (with optional
+// UESCAPE 'c') as PostgreSQL does.
+func UnquoteUnicode(text string) string {
+	if !IsUnicodeQuoted(text) {
+		return text
+	}
+	q := text[2]
+	end := CloseQuote(text, 2, q, false)
+	body := text[3:]
+	if end >= 4 && end <= len(text) && text[end-1] == q {
+		body = text[3 : end-1]
+	}
+	esc := byte('\\')
+	if _, e, ok := scanUEscape(text, end); ok {
+		esc = e
+	}
+	qs := string(q)
+	body = strings.ReplaceAll(body, qs+qs, qs)
+	return decodeUnicode(body, esc)
+}
+
+// scanUEscape reads an optional trailing UESCAPE 'c' clause starting at pos,
+// skipping SQL whitespace and comments.
+func scanUEscape(query string, pos int) (int, byte, bool) {
+	skip := func(p int) int {
+		for p < len(query) {
+			switch {
+			case query[p] == ' ' || query[p] == '\t' || query[p] == '\r' || query[p] == '\n' || query[p] == '\f' || query[p] == '\v':
+				p++
+			case strings.HasPrefix(query[p:], "--"):
+				if n := strings.IndexAny(query[p:], "\r\n"); n >= 0 {
+					p += n
+				} else {
+					p = len(query)
+				}
+			case strings.HasPrefix(query[p:], "/*"):
+				p = CloseComment(query, p)
+			default:
+				return p
+			}
+		}
+		return p
+	}
+	p := skip(pos)
+	const kw = "UESCAPE"
+	if len(query)-p < len(kw) || !strings.EqualFold(query[p:p+len(kw)], kw) {
+		return pos, '\\', false
+	}
+	if p+len(kw) < len(query) && IdentByte(query[p+len(kw)]) {
+		return pos, '\\', false
+	}
+	p = skip(p + len(kw))
+	if p >= len(query) || query[p] != '\'' {
+		return pos, '\\', false
+	}
+	end := CloseQuote(query, p, '\'', false)
+	if end <= p+1 || query[end-1] != '\'' {
+		return pos, '\\', false
+	}
+	lit := strings.ReplaceAll(query[p+1:end-1], "''", "'")
+	if len(lit) != 1 {
+		return pos, '\\', false
+	}
+	return end, lit[0], true
+}
+
+func decodeUnicode(body string, esc byte) string {
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); {
+		if body[i] != esc {
+			b.WriteByte(body[i])
+			i++
+			continue
+		}
+		if i+1 < len(body) && body[i+1] == esc {
+			b.WriteByte(esc)
+			i += 2
+			continue
+		}
+		if i+8 <= len(body) && body[i+1] == '+' {
+			if r, ok := parseHex(body[i+2 : i+8]); ok && r <= unicode.MaxRune && !utf16.IsSurrogate(rune(r)) {
+				b.WriteRune(rune(r))
+				i += 8
+				continue
+			}
+		}
+		if i+5 <= len(body) {
+			if r1, ok := parseHex(body[i+1 : i+5]); ok {
+				if r1 >= 0xD800 && r1 <= 0xDBFF && i+10 <= len(body) && body[i+5] == esc {
+					if r2, ok2 := parseHex(body[i+6 : i+10]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+						b.WriteRune(utf16.DecodeRune(rune(r1), rune(r2)))
+						i += 10
+						continue
+					}
+				}
+				b.WriteRune(rune(r1))
+				i += 5
+				continue
+			}
+		}
+		b.WriteByte(body[i])
+		i++
+	}
+	return b.String()
+}
+
+func parseHex(s string) (uint32, bool) {
+	var v uint32
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		var d uint32
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint32(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | d
+	}
+	return v, true
+}
+
+// QuotedIdentifiers returns the contents of query's "quoted identifiers"
+// (including PostgreSQL Unicode-escaped U&"..." identifiers), lower-cased:
+// DuckDB matches names case-insensitively even when quoted.
 func QuotedIdentifiers(query string) []string {
 	var out []string
 	for _, s := range Segments(query) {
 		if s.Kind == Ident && len(s.Text) >= 2 {
-			name := strings.ReplaceAll(s.Text[1:len(s.Text)-1], `""`, `"`)
-			out = append(out, strings.ToLower(name))
+			out = append(out, strings.ToLower(UnquoteIdent(s.Text)))
 		}
 	}
 	return out

@@ -406,7 +406,7 @@ func (s *Server) ddlNeeds(ctx context.Context, sess *session, t duckdb.StmtType,
 				return nil, nil, err
 			}
 			for _, e := range existing {
-				schemas = append(schemas, auth.Object{Schema: e.Schema})
+				schemas, written = append(schemas, auth.Object{Schema: e.Schema}), append(written, e)
 			}
 		}
 
@@ -522,12 +522,20 @@ func (s *Server) newTableTarget(ctx context.Context, sess *session, name []strin
 		return auth.Object{Schema: name[1], Table: name[2]}, nil
 	case 2:
 		if isDatabase, err := s.isDatabase(ctx, sess, name[0]); err != nil || isDatabase {
-			// db.table means that database's default schema; leave it to
-			// the built-in role.
-			if err == nil {
-				err = errNoGrantPath
+			if err != nil {
+				return auth.Object{}, err
 			}
-			return auth.Object{}, err
+			if !strings.EqualFold(name[0], catalogName) {
+				return auth.Object{}, errNoGrantPath
+			}
+			schema, ok, err := s.catalogDefaultSchema(ctx, sess, catalogName)
+			if err != nil {
+				return auth.Object{}, err
+			}
+			if !ok {
+				return auth.Object{}, errNoGrantPath
+			}
+			return auth.Object{Schema: schema, Table: name[1]}, nil
 		}
 		return auth.Object{Schema: name[0], Table: name[1]}, nil
 	case 1:
@@ -547,6 +555,24 @@ func (s *Server) isDatabase(ctx context.Context, sess *session, name string) (bo
 	dbs, err := queryStrings(ctx, sess, `SELECT database_name FROM system.main.duckdb_databases()
 		WHERE system.main.lower(database_name) = system.main.lower($1)`, name)
 	return len(dbs) > 0, err
+}
+
+// catalogDefaultSchema returns the default schema DuckDB uses for a 2-part
+// catalog.table name on catalog, or ok=false if the catalog's default schema
+// cannot be determined.
+func (s *Server) catalogDefaultSchema(ctx context.Context, sess *session, catalog string) (string, bool, error) {
+	types, err := queryStrings(ctx, sess, `SELECT type FROM system.main.duckdb_databases()
+		WHERE system.main.lower(database_name) = system.main.lower($1)`, catalog)
+	if err != nil || len(types) == 0 {
+		return "", false, err
+	}
+	switch strings.ToLower(types[0]) {
+	case "duckdb":
+		return "main", true, nil
+	case "iceberg":
+		return "default", true, nil
+	}
+	return "", false, nil
 }
 
 // existingTargets resolves the table a write names: every catalog table or

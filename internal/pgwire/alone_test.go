@@ -145,7 +145,7 @@ func TestOutOfMemoryRunsAgainAlone(t *testing.T) {
 	mustExec(t, never, "SET distributed_execution = 'off'")
 	_, err = never.Exec(ctx, "SELECT 10 AS never_marker")
 	if pgCode(err) != "53200" || !strings.Contains(err.Error(), "ran out of memory running alone, on one thread") ||
-		!strings.Contains(err.Error(), "IGLOO_MEMORY_LIMIT") || !strings.Contains(err.Error(), "distributed_execution") {
+		!strings.Contains(err.Error(), "IGLOO_DUCKDB_MEMORY_LIMIT") || !strings.Contains(err.Error(), "distributed_execution") {
 		t.Errorf("out of memory alone on one thread: %v", err)
 	}
 

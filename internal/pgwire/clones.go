@@ -201,6 +201,9 @@ func (s *Server) cloneStatement(sess *session, q wire.Query) (wire.PreparedState
 // wrote, for the history.
 func (s *Server) runClone(ctx context.Context, sess *session, c cloneCommand) (*access, error) {
 	user, err := s.refreshUser(ctx, sess)
+	if err == nil {
+		err = s.refreshAccess(ctx, sess, user)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -646,6 +649,20 @@ func attachClonePolicies(cat *policy.Catalog, pairs []clonePair, by string, now 
 				return false, err
 			}
 			changed = true
+		}
+		if i := slices.IndexFunc(cat.Retentions, func(r policy.DataRetention) bool { return is("", r.Schema, r.Table, p.source) }); i >= 0 {
+			r := cat.Retentions[i]
+			j := slices.IndexFunc(cat.Retentions, func(o policy.DataRetention) bool { return is("", o.Schema, o.Table, p.target) })
+			if j < 0 || cat.Retentions[j].Days != r.Days {
+				if j >= 0 && p.exists {
+					return false, conflict(p, fmt.Sprintf("data retention of %d days", cat.Retentions[j].Days))
+				}
+				nr := policy.DataRetention{Schema: p.target.Schema, Table: p.target.Table, Days: r.Days, SetBy: by}
+				if err := cat.SetRetention(nr, now); err != nil {
+					return false, err
+				}
+				changed = true
+			}
 		}
 	}
 	return changed, nil
