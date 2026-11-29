@@ -97,10 +97,11 @@ type localExchanges struct {
 	mu      sync.Mutex
 	queries map[string]*localQuery
 	// reserved are the bytes tasks running expect to write or fetch, which
-	// the free space does not count yet; held are those of the files
-	// written and fetched that are still there; limit, if not zero, caps
-	// held and reserved together.
-	reserved, held, limit int64
+	// the free space does not count yet; held are those of the written
+	// exchange files kept for running statements; fetched are those of files
+	// tasks fetched to the disk and will remove when they finish; limit, if
+	// not zero, caps held, fetched and reserved together.
+	reserved, held, fetched, limit int64
 
 	serving chan struct{}
 	waiting atomic.Int32
@@ -130,8 +131,9 @@ func newLocalExchanges(dir string) (*localExchanges, error) {
 }
 
 // reserveWait reserves n bytes of the disk for a task to fetch, as reserve
-// does, waiting while other tasks' reservations keep them from fitting; it
-// fails only if they would not fit with none, or ctx ends.
+// does, waiting while other tasks' reservations or fetched files keep them
+// from fitting; it fails only if they would not fit with none in flight, or
+// ctx ends.
 func (l *localExchanges) reserveWait(ctx context.Context, n int64) (release func(), err error) {
 	wait := 20 * time.Millisecond
 	for {
@@ -141,10 +143,11 @@ func (l *localExchanges) reserveWait(ctx context.Context, n int64) (release func
 		}
 		free, err := l.free(l.root)
 		l.mu.Lock()
-		none := l.reserved == 0
-		over := l.limit > 0 && n > l.limit
+		none := l.reserved == 0 && l.fetched == 0
+		over := l.limit > 0 && n+l.held > l.limit
+		avail := free + l.fetched
 		l.mu.Unlock()
-		if err != nil || none || over || n > free/localShare {
+		if err != nil || none || over || n > avail/localShare {
 			return func() {}, fmt.Errorf("the worker's disk is short of room for the %d bytes of exchanged rows the task reads", n)
 		}
 		select {
@@ -164,7 +167,7 @@ func (l *localExchanges) reserve(n int64) (release func(), ok bool) {
 	n = max(n, 0)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err != nil || n+l.reserved > free/localShare || l.limit > 0 && n+l.reserved+l.held > l.limit {
+	if err != nil || n+l.reserved > free/localShare || l.limit > 0 && n+l.reserved+l.held+l.fetched > l.limit {
 		return func() {}, false
 	}
 	l.reserved += n
@@ -227,7 +230,7 @@ func (l *localExchanges) statements() int {
 // hold counts n bytes more, or fewer, of files fetched to the disk.
 func (l *localExchanges) hold(n int64) {
 	l.mu.Lock()
-	l.held += n
+	l.fetched += n
 	l.mu.Unlock()
 }
 

@@ -280,8 +280,13 @@ func rankWindow(e node) (w, cond node) {
 			hasClass(child(check, "when_expr"), "SUBQUERY") {
 			return nil, nil
 		}
-		w, _ = rankWindow(child(e, "else_expr"))
-		if w == nil {
+		elseExpr := child(e, "else_expr")
+		if str(elseExpr["class"]) == "CASE" {
+			return nil, nil
+		}
+		var inner node
+		w, inner = rankWindow(elseExpr)
+		if w == nil || inner != nil {
 			return nil, nil
 		}
 		return w, child(check, "when_expr")

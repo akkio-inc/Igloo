@@ -212,7 +212,7 @@ func (p *Proxy) TableVersion(schema, name string) uint64 {
 	d := &p.data
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.epoch + d.tables[tableKey([]string{schema}, name)]
+	return d.epoch + d.tables[tableKey(strings.Split(schema, "."), name)]
 }
 
 // bump raises every table's version.

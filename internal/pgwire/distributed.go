@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -840,6 +841,56 @@ var distributedHarmless = []string{
 	"search_path", "schema", "explain_output", "errors_as_json", "enable_progress_bar",
 	"enable_progress_bar_print", "progress_bar_time", "enable_profiling", "profiling_mode",
 	"profiling_output", "profile_output", "custom_profiling_settings", "profiling_coverage",
+	"memory_limit", "max_memory", "write_buffer_row_group_memory_limit",
+}
+
+var (
+	baseSettingsMu sync.Mutex
+	baseSettings   = map[Engine]*baseSettingsEntry{}
+)
+
+type baseSettingsEntry struct {
+	mu   sync.Mutex
+	base map[string]string
+}
+
+// baselineSettings returns a fresh connection's duckdb_settings() for
+// s.engine, cached once per engine after the first successful read.
+func (s *Server) baselineSettings(ctx context.Context) (map[string]string, error) {
+	if s.engine == nil || !reflect.TypeOf(s.engine).Comparable() {
+		return fetchBaselineSettings(ctx, s.engine)
+	}
+	baseSettingsMu.Lock()
+	if len(baseSettings) >= 128 {
+		clear(baseSettings)
+	}
+	entry := baseSettings[s.engine]
+	if entry == nil {
+		entry = &baseSettingsEntry{}
+		baseSettings[s.engine] = entry
+	}
+	baseSettingsMu.Unlock()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.base != nil {
+		return entry.base, nil
+	}
+	base, err := fetchBaselineSettings(ctx, s.engine)
+	if err != nil {
+		return nil, err
+	}
+	entry.base = base
+	return base, nil
+}
+
+func fetchBaselineSettings(ctx context.Context, eng Engine) (map[string]string, error) {
+	fresh, err := eng.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer fresh.Close() //nolint:errcheck
+	return settingValues(ctx, fresh)
 }
 
 // distributedSettings returns the session's values of the settings workers
@@ -850,12 +901,7 @@ func (s *Server) distributedSettings(ctx context.Context, sess *session) ([]dist
 	if err != nil {
 		return nil, err
 	}
-	fresh, err := s.engine.Connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	base, err := settingValues(ctx, fresh)
-	fresh.Close() //nolint:errcheck
+	base, err := s.baselineSettings(ctx)
 	if err != nil {
 		return nil, err
 	}

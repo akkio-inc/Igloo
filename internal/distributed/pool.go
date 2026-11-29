@@ -567,7 +567,13 @@ var retireGiveUp = 3 * time.Minute
 // idle, for any coordinator, so a worker another coordinator uses is busy.
 func (p *pool) shrink(ctx context.Context, ws []*worker) {
 	shrinker, ok := p.opts.Compute.(Shrinker)
-	if !ok || p.opts.Warm < 0 || len(ws) == 0 {
+	if !ok || p.opts.Warm < 0 {
+		return
+	}
+	if len(ws) == 0 {
+		p.mu.Lock()
+		clear(p.retired)
+		p.mu.Unlock()
 		return
 	}
 	after := p.idleAfter()
@@ -584,8 +590,13 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 	var idle []*worker
 	var stale []string
 	busy := 0
+	seen := make(map[string]bool, len(ws))
 	for _, w := range ws {
+		seen[w.addr] = true
 		st := w.status
+		if !st.Retiring {
+			delete(p.retired, w.addr)
+		}
 		switch at, mine := p.retired[w.addr]; {
 		case st.Retiring && mine && now.Sub(at) >= retireGiveUp:
 			stale = append(stale, w.addr)
@@ -599,6 +610,11 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 		default:
 			// A cache that outlives it, not purged: kept up, as if busy.
 			busy++
+		}
+	}
+	for addr := range p.retired {
+		if !seen[addr] {
+			delete(p.retired, addr)
 		}
 	}
 	p.mu.Unlock()
@@ -658,8 +674,14 @@ func (p *pool) unretire(ctx context.Context, n int) int {
 		if back == n {
 			break
 		}
-		if st, err := p.retire(ctx, addr, false); err == nil && !st.Retiring {
+		st, err := p.retire(ctx, addr, false)
+		switch {
+		case err == nil && !st.Retiring:
 			back++
+			p.mu.Lock()
+			delete(p.retired, addr)
+			p.mu.Unlock()
+		case err != nil && ctx.Err() == nil:
 			p.mu.Lock()
 			delete(p.retired, addr)
 			p.mu.Unlock()

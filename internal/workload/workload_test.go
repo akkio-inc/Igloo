@@ -1498,3 +1498,56 @@ func TestUnseenLiterals(t *testing.T) {
 		t.Error("a statement that read nothing says something of others alike")
 	}
 }
+
+func TestCostConcurrentObserveRace(t *testing.T) {
+	c := NewController(16 << 30)
+	c.WeighCosts(4, LightCPU)
+	c.ObserveCost("shape", 2*time.Second)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 2000 {
+			c.ObserveCost("shape", time.Duration(i%10)*time.Second)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 2000 {
+			c.Cost("unseen-exact", "shape")
+		}
+	}()
+	wg.Wait()
+}
+
+func TestParseTimeoutOverflow(t *testing.T) {
+	for _, ok := range []struct {
+		in   string
+		want time.Duration
+	}{
+		{"0", 0},
+		{"106751d", 106751 * 24 * time.Hour},
+		{"9223372036854ms", 9223372036854 * time.Millisecond},
+	} {
+		got, err := ParseTimeout(ok.in)
+		if err != nil || got != ok.want {
+			t.Errorf("ParseTimeout(%q) = (%v, %v), want (%v, nil)", ok.in, got, err, ok.want)
+		}
+	}
+	for _, bad := range []string{
+		"106752d",
+		"9223372036855ms",
+		"9223372036854775807",
+		"999999999999999h",
+		"9999999999999999s",
+		"9999999999999999us",
+	} {
+		if d, err := ParseTimeout(bad); err == nil {
+			t.Errorf("ParseTimeout(%q) = %v, want overflow error", bad, d)
+		}
+		if v, err := Normalize(StatementTimeout, bad); err == nil {
+			t.Errorf("Normalize(statement_timeout, %q) = %q, want overflow error", bad, v)
+		}
+	}
+}

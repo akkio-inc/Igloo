@@ -166,4 +166,52 @@ func TestShrink(t *testing.T) {
 	if st, _ := p.status(ctx, addrs[2]); st.Retiring || len(p.retired) != 0 {
 		t.Errorf("given up: retiring %v, retired %v", st.Retiring, p.retired)
 	}
+
+	// Absent/dead workers in p.retired are pruned by shrink, and unreachable
+	// entries are deleted by unretire (unless ctx itself was canceled).
+	p.mu.Lock()
+	p.retired["127.0.0.1:1"] = time.Now()
+	p.mu.Unlock()
+	p.shrink(ctx, ws(workerStatus{Running: 1, Cache: gone}, workerStatus{IdleSeconds: 10, Cache: gone}))
+	p.mu.Lock()
+	_, stillThere := p.retired["127.0.0.1:1"]
+	p.mu.Unlock()
+	if stillThere {
+		t.Error("shrink did not prune absent worker from p.retired")
+	}
+
+	// Empty ws clears p.retired.
+	p.mu.Lock()
+	p.retired["127.0.0.1:1"] = time.Now()
+	p.mu.Unlock()
+	p.shrink(ctx, nil)
+	p.mu.Lock()
+	leftAfterEmpty := len(p.retired)
+	p.mu.Unlock()
+	if leftAfterEmpty != 0 {
+		t.Errorf("shrink(nil) left %d entries in p.retired", leftAfterEmpty)
+	}
+
+	// unretire deletes unreachable workers when ctx is live, but keeps them when ctx is canceled.
+	p.mu.Lock()
+	p.retired["127.0.0.1:1"] = time.Now()
+	p.mu.Unlock()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	p.unretire(canceledCtx, 1)
+	p.mu.Lock()
+	_, keptOnCancel := p.retired["127.0.0.1:1"]
+	p.mu.Unlock()
+	if !keptOnCancel {
+		t.Error("unretire deleted entry when caller ctx was canceled")
+	}
+	if back := p.unretire(ctx, 1); back != 0 {
+		t.Errorf("unretire unreachable returned %d, want 0", back)
+	}
+	p.mu.Lock()
+	_, leftAfterUnretire := p.retired["127.0.0.1:1"]
+	p.mu.Unlock()
+	if leftAfterUnretire {
+		t.Error("unretire did not delete unreachable entry from p.retired")
+	}
 }

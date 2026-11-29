@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/table"
 
 	"github.com/akkio-inc/igloo/internal/policy"
 	"github.com/akkio-inc/igloo/internal/uploads"
@@ -161,3 +163,62 @@ func TestOddKeys(t *testing.T) {
 		t.Errorf("old %q, young %v", o.old, o.young)
 	}
 }
+
+// TestSuspectsPreservesExternalSchemeAndDeduplicates checks that tables stored
+// outside the warehouse keep their raw scheme-prefixed locations when querying
+// upload stores, and that non-adjacent duplicate locations are listed once.
+func TestSuspectsPreservesExternalSchemeAndDeduplicates(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := New(Options{
+		Store:     store,
+		Catalog:   stubUploadCatalog{},
+		Warehouse: "s3://wh-bucket/root/",
+		Storage:   func(context.Context, string) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+	})
+
+	var mu sync.Mutex
+	var seenPrefixes []string
+	up := &fakeUploads{}
+	svc.opts.Uploads = func(_ iceio.IO, loc string) (uploads.Store, error) {
+		mu.Lock()
+		seenPrefixes = append(seenPrefixes, loc)
+		mu.Unlock()
+		return up, nil
+	}
+
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	makeTbl := func(name, loc string) loaded {
+		meta, err := table.NewMetadata(sc, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, loc, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl := table.New([]string{"crm", name}, meta, loc+"/metadata/v1.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, nil)
+		return loaded{tbl: tbl}
+	}
+
+	tables := []loaded{
+		makeTbl("ext1", "s3://ext-bucket/a"),
+		makeTbl("ext2", "s3://other-bucket/b/"),
+		makeTbl("ext1_dup", "s3://ext-bucket/a/"),
+		makeTbl("inside", "s3://wh-bucket/root/inside"),
+	}
+	r := &Request{ID: "req-ext", Created: time.Now()}
+	if _, err := svc.suspects(ctx, r, tables); err != nil {
+		t.Fatalf("suspects: %v", err)
+	}
+	want := []string{
+		"s3://wh-bucket/root/",
+		"s3://ext-bucket/a/",
+		"s3://other-bucket/b/",
+	}
+	if !slices.Equal(seenPrefixes, want) {
+		t.Fatalf("upload store prefixes = %q, want %q", seenPrefixes, want)
+	}
+}
+
+type stubUploadCatalog struct{ Catalog }
+
+func (stubUploadCatalog) Tables(context.Context) ([]table.Identifier, error) { return nil, nil }
+func (stubUploadCatalog) Views(context.Context) ([]table.Identifier, error)  { return nil, nil }

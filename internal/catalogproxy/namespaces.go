@@ -18,19 +18,20 @@ import (
 // DuckDB drops what it remembers and the catalog never hears of it.
 
 // namespaceCheckPath is a namespace's own path, which DuckDB reads (HEAD or
-// GET) to check that it exists; prefixPath captures the warehouse prefix
-// of any path under the namespaces.
+// GET) to check that it exists; prefixPath captures the optional warehouse
+// prefix of any path under the namespaces (empty when there is none).
 var (
-	namespaceCheckPath = regexp.MustCompile(`^v1/[^/?]+/namespaces/([^/?]+)(?:\?|$)`)
-	prefixPath         = regexp.MustCompile(`^v1/([^/?]+)/namespaces(?:[/?]|$)`)
+	namespaceCheckPath = regexp.MustCompile(`^v1/(?:[^/?]+/)?namespaces/([^/?]+)(?:\?|$)`)
+	prefixPath         = regexp.MustCompile(`^v1/(?:([^/?]+)/)??namespaces(?:[/?]|$)`)
 )
 
 // notePrefix notes the warehouse prefix of a request at rest, for
 // NamespaceExists.
 func (p *Proxy) notePrefix(rest string) {
 	if m := prefixPath.FindStringSubmatch(rest); m != nil {
-		if old := p.prefix.Load(); old == nil || *old != m[1] {
-			p.prefix.Store(&m[1])
+		pref := m[1]
+		if old := p.prefix.Load(); old == nil || *old != pref {
+			p.prefix.Store(&pref)
 		}
 	}
 }
@@ -79,13 +80,21 @@ func (p *Proxy) NamespaceExists(ctx context.Context, ns []string) (exists, ok bo
 	for i, n := range ns {
 		parts[i] = url.PathEscape(n)
 	}
-	target := p.base + "/v1/" + *prefix + "/namespaces/" + strings.Join(parts, "%1F")
+	api := "/v1/"
+	if *prefix != "" {
+		api += *prefix + "/"
+	}
+	target := p.base + api + "namespaces/" + strings.Join(parts, "%1F")
+	auth := p.cachedAuth()
 	var res *http.Response
 	// A catalog that does not answer HEAD answers GET.
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
 		req, err := http.NewRequestWithContext(ctx, method, target, nil)
 		if err != nil {
 			return false, false
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
 		}
 		if res, err = p.http.Do(req); err != nil {
 			return false, false

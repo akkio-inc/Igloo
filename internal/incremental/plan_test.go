@@ -170,6 +170,11 @@ func TestAnalyze(t *testing.T) {
 		{query: "SELECT * FROM f AT (VERSION => 3)", reason: "snapshot"},
 		{query: "SELECT main.f.x FROM f", reason: "schema"},
 		{query: "SELECT * FROM f UNION ALL SELECT * FROM f"},
+		{query: "SELECT DISTINCT ON (g) g, x FROM f ORDER BY g, x", reason: "DISTINCT ON"},
+		{query: "SELECT g, x FROM (SELECT DISTINCT ON (g) g, x FROM f ORDER BY g, x) AS s WHERE x > 1", reason: "DISTINCT ON"},
+		{query: "WITH c AS (SELECT DISTINCT ON (g) g, x FROM f ORDER BY g, x) SELECT g, x FROM c", reason: "DISTINCT ON"},
+		{query: "SELECT DISTINCT ON (g) g, s FROM (SELECT g, sum(x) AS s FROM f GROUP BY g) AS t ORDER BY g", reason: "DISTINCT ON"},
+		{query: "SELECT s.g FROM (SELECT DISTINCT ON (g) g, x FROM f) AS s JOIN dim ON s.g = dim.g", reason: "DISTINCT ON"},
 	} {
 		p, err := Analyze(ctx, env, c.query)
 		if err != nil {

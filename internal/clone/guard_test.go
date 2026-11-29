@@ -343,3 +343,59 @@ func TestDeleteThatLostItsLock(t *testing.T) {
 		}
 	}
 }
+
+// strictIdentCatalog wraps clonetest.Catalog and checks that LoadTable receives
+// split multi-level identifiers rather than dotted single-element schemas.
+type strictIdentCatalog struct {
+	*clonetest.Catalog
+	badLoad []table.Identifier
+}
+
+func (c *strictIdentCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	for _, part := range ident {
+		if len(part) > 0 && slices.Contains([]byte(part), '.') {
+			c.badLoad = append(c.badLoad, slices.Clone(ident))
+		}
+	}
+	return c.Catalog.LoadTable(ctx, ident)
+}
+
+func TestNestedNamespaceShareIdentifiers(t *testing.T) {
+	ctx := context.Background()
+	inner := clonetest.New(t.TempDir())
+	src := source(t, inner)
+	cat := &strictIdentCatalog{Catalog: inner}
+	store := clone.NewMemoryStore()
+
+	nested := table.Identifier{"org", "dev", "events"}
+	if _, err := clone.NewManager(cat, store, quiet()).Clone(ctx,
+		clone.Request{Source: prodEvents, Target: nested}); err != nil {
+		t.Fatal(err)
+	}
+
+	g := clone.NewGuard(cat, store, quiet())
+	names, lease, err := g.Readers(ctx, src.Location())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	if !slices.Equal(names, []string{"org.dev.events"}) {
+		t.Fatalf("Readers: %v, want [org.dev.events]", names)
+	}
+
+	// Pass.Delete without Saw(clone) hits Pass.sharer's fallback LoadTable(shareIdent(sh)).
+	pass := g.Begin()
+	pass.Saw(ctx, src)
+	kept := filepath.Join(src.Location(), "data", "kept.parquet")
+	var removed []string
+	if _, err := pass.Delete(ctx, src, []string{kept}, func(_ context.Context, paths []string) error {
+		removed = append(removed, paths...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.badLoad) != 0 {
+		t.Errorf("LoadTable called with unsplit dotted schema identifiers: %v", cat.badLoad)
+	}
+	_ = removed
+}

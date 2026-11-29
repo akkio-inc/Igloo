@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -64,7 +65,7 @@ func For(fsys icebergio.IO, location string, keys Keys) (Store, error) {
 		return nil, fmt.Errorf("the location %s: %w", location, err)
 	}
 	as, _ := fsys.(interface{ As(any) bool })
-	switch u.Scheme {
+	switch strings.ToLower(u.Scheme) {
 	case "s3", "s3a", "s3n":
 		var client *s3.Client
 		if as == nil || !as.As(&client) {
@@ -93,8 +94,16 @@ func For(fsys icebergio.IO, location string, keys Keys) (Store, error) {
 			return nil, err
 		}
 		return &azureStore{client: client, base: base}, nil
+	case "file":
+		return nil, nil
+	case "":
+		if filepath.IsAbs(location) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("the location %q has no scheme", location)
+	default:
+		return nil, fmt.Errorf("the store of %s has an unrecognized scheme %q", location, u.Scheme)
 	}
-	return nil, nil
 }
 
 // unsignedAcceptEncoding leaves the header the S3 client adds out of what it signs:

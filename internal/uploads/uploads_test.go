@@ -149,6 +149,11 @@ func TestFor(t *testing.T) {
 	if got, err := containerRoot("abfss://c@a.dfs.core.windows.net/w/x"); err != nil || got != "abfss://c@a.dfs.core.windows.net/" {
 		t.Errorf("container root %q, %v", got, err)
 	}
+	for _, bad := range []string{"", "bucket/w/", "ftp://host/w/", "r2://bucket/w/"} {
+		if s, err := For(icebergio.LocalFS{}, bad, Keys{}); err == nil || s != nil {
+			t.Errorf("For(%q) = (%v, %v), want error", bad, s, err)
+		}
+	}
 }
 
 // fakeAzure answers as Azure's blob endpoint does for a container's listing of

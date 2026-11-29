@@ -415,12 +415,13 @@ type statement struct {
 	queue  []block
 	// ahead are the bytes of the blocks fetched that DuckDB has not read
 	// yet, which unread lists, oldest first.
-	ahead  int64
-	unread []fetchedBlock
-	files  []*openFile
-	done   chan struct{}
-	mu     sync.Mutex
-	space  *sync.Cond
+	ahead    int64
+	unread   []fetchedBlock
+	files    []*openFile
+	done     chan struct{}
+	inflight sync.WaitGroup
+	mu       sync.Mutex
+	space    *sync.Cond
 }
 
 type fetchedBlock struct {
@@ -452,7 +453,10 @@ func (p *Prefetcher) Start(ctx context.Context, scans []Scan) (stop func()) {
 		<-s.done
 		p.mu.Lock()
 		p.active = deleteStatement(p.active, s)
+		clear(s.queue)
+		s.queue = nil
 		p.mu.Unlock()
+		s.inflight.Wait()
 		s.finish()
 	}
 }
@@ -780,7 +784,12 @@ func (p *Prefetcher) work() {
 				k := (p.next + i) % len(p.active)
 				if c := p.active[k]; len(c.queue) > 0 {
 					s, b = c, c.queue[0]
+					c.queue[0] = block{}
 					c.queue = c.queue[1:]
+					if len(c.queue) == 0 {
+						c.queue = nil
+					}
+					s.inflight.Add(1)
 					p.next = (k + 1) % len(p.active)
 					break
 				}
@@ -791,28 +800,33 @@ func (p *Prefetcher) work() {
 			p.cond.Wait()
 		}
 		p.mu.Unlock()
-		p.writing.RLock()
-		err := p.fetch(s.ctx, b)
-		p.writing.RUnlock()
-		if b.done != nil {
-			b.done <- err
-			continue
-		}
-		if (err == nil || errors.Is(err, errPresent)) && b.file.pending.Add(-1) == 0 {
-			p.markRead(b.file.key)
-		}
-		s.mu.Lock()
-		if err == nil && s.ctx.Err() != nil {
-			// The statement ended, and may have finished its accounts.
-			p.forget(b.name)
-		} else if err == nil {
-			s.unread = append(s.unread, fetchedBlock{b.name, b.length})
-		} else {
-			s.ahead -= b.length
-			s.space.Broadcast()
-		}
-		s.mu.Unlock()
+		p.process(s, b)
 	}
+}
+
+func (p *Prefetcher) process(s *statement, b block) {
+	defer s.inflight.Done()
+	p.writing.RLock()
+	err := p.fetch(s.ctx, b)
+	p.writing.RUnlock()
+	if b.done != nil {
+		b.done <- err
+		return
+	}
+	if (err == nil || errors.Is(err, errPresent)) && b.file.pending.Add(-1) == 0 {
+		p.markRead(b.file.key)
+	}
+	s.mu.Lock()
+	if err == nil && s.ctx.Err() != nil {
+		// The statement ended, and may have finished its accounts.
+		p.forget(b.name)
+	} else if err == nil {
+		s.unread = append(s.unread, fetchedBlock{b.name, b.length})
+	} else {
+		s.ahead -= b.length
+		s.space.Broadcast()
+	}
+	s.mu.Unlock()
 }
 
 // Hold runs fn once no fetch is in flight, and keeps fetches from writing
