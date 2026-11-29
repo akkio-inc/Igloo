@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from migrate import statements
 
@@ -90,6 +91,11 @@ class TablesTest(unittest.TestCase):
         t = self.refs("SELECT * FROM system.billing.usage", "databricks", "main", "default")
         self.assertEqual(t.reads[0].kind, "system")
 
+    def test_multiple_spellings_of_same_table_are_preserved(self):
+        t = self.refs("SELECT * FROM orders JOIN SHOP.SALES.ORDERS o2 ON orders.id = o2.id JOIN orders o3 ON 1=1")
+        self.assertEqual([r.written for r in t.reads], [("orders",), ("shop", "sales", "orders")])
+        self.assertEqual({r.key for r in t.reads}, {("shop", "sales", "orders")})
+
 
 class ReadOnlyTest(unittest.TestCase):
     def test_queries_pass(self):
@@ -124,6 +130,8 @@ class ReadOnlyTest(unittest.TestCase):
         self.assertIsNotNone(statements.write_target_problem("INSERT INTO lake.s.u SELECT 1", "duckdb", scratch))
         self.assertIsNotNone(statements.write_target_problem("INSERT INTO u SELECT 1", "duckdb", scratch))
         self.assertIsNotNone(statements.write_target_problem("SELECT 1", "duckdb", scratch))
+        with mock.patch.object(statements, "tables", return_value=statements.Tables(writes=[])):
+            self.assertIsNotNone(statements.write_target_problem("INSERT INTO lake.scratch.t SELECT 1", "duckdb", scratch))
 
 
 class TranslateTest(unittest.TestCase):

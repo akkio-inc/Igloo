@@ -137,21 +137,37 @@ def _read_only(sql: str, dialect: str) -> str | None:
     return problem
 
 
-def _sqlglot_attempt(shape, cov, igloo, settings, kw, renames=None) -> Attempt:
+def _sqlglot_attempt(shape, cov, igloo, settings, kw, renames=None,
+                     allowed_scratch: tuple[str, str] | None = None, before_run=None) -> Attempt:
     d = settings.source_dialect
     quote = "`" if d == "databricks" else '"'
     try:
         src = sqltext.rename_tables(shape.text, d, renames if renames is not None else cov.text_renames(quote))
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if allowed_scratch is not None:
+            return Attempt(how="sqlglot", sql=None, error_class="translation",
+                           error=f"could not rewrite table names: {sqltext.first_line(sqltext.redact_message(str(e)))}")
         src = shape.text
     t = statements.translate(src, read=d)
     if t.sql is None:
         return Attempt(how="sqlglot", sql=None, error_class="translation", error=t.error)
-    if shape.cls == "SELECT":
+    if allowed_scratch is not None:
+        problem = statements.write_target_problem(t.sql, "duckdb", allowed_scratch)
+        if problem:
+            return Attempt(how="sqlglot", sql=t.sql, error_class="translation",
+                           error=f"the translation writes outside the scratch schema: {problem}")
+    elif shape.cls in statements.WRITE_CLASSES:
+        return Attempt(how="sqlglot", sql=t.sql, error_class="translation",
+                       error="no scratch schema configured for write translation")
+    elif shape.cls == "SELECT":
         problem = statements.read_only_problem(t.sql, "duckdb", functions=False)
         if problem:
             return Attempt(how="sqlglot", sql=t.sql, error_class="translation",
                            error=f"the translation is not read-only: {problem}")
+    if before_run is not None:
+        err = before_run()
+        if err:
+            return Attempt(how="sqlglot", sql=t.sql, error_class="other", error=err)
     return igloo.run(t.sql, "sqlglot", warnings=t.warnings, **kw)
 
 
@@ -170,7 +186,11 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
     """Writes run into the scratch schema: the target becomes a table there,
     a zero-copy clone of Igloo's copy of the target when the statement
     writes into an existing table."""
+    if settings.scratch is None:
+        result.outcome, result.reason = "not replayed", "no scratch schema configured"
+        return result
     catalog, scratch = settings.scratch
+    allowed_scratch = (catalog.lower(), scratch.lower())
     target = shape.writes[0] if shape.writes else None
     if target is None or not target.written:
         result.outcome, result.reason = "not replayed", "cannot tell which table it writes"
@@ -193,29 +213,43 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
         conn_sql.append(f"DROP TABLE IF EXISTS {inventory.qualified(scratch_t)}")
     d = settings.source_dialect
     text_renames = {k: inventory.qualified(v) for k, v in renames.items()}
-    as_written = sqltext.rename_tables(shape.text, d, text_renames)
-    problem = statements.write_target_problem(as_written, d, (catalog.lower(), scratch.lower()))
+    try:
+        as_written = sqltext.rename_tables(shape.text, d, text_renames)
+    except Exception as e:  # noqa: BLE001
+        result.outcome, result.reason = "not replayed", (
+            f"could not rewrite table names: {sqltext.first_line(sqltext.redact_message(str(e)))}")
+        return result
+    problem = statements.write_target_problem(as_written, d, allowed_scratch)
     if problem:
         result.outcome, result.reason = "not replayed", f"not run on Igloo: {problem}"
         return result
-    try:
-        conn = igloo.conn()
-        for stmt in conn_sql:
-            conn.execute(stmt)
-    except Exception as e:  # noqa: BLE001
-        result.outcome, result.reason = "not replayed", f"could not prepare the scratch table: {sqltext.first_line(str(e))}"
+
+    def prepare_scratch() -> str | None:
+        try:
+            conn = igloo.conn()
+            for stmt in conn_sql:
+                conn.execute(stmt)
+            return None
+        except Exception as e:  # noqa: BLE001
+            return f"could not prepare the scratch table: {sqltext.first_line(sqltext.redact_message(str(e)))}"
+
+    err = prepare_scratch()
+    if err:
+        result.outcome, result.reason = "not replayed", err
         return result
     kw = dict(search_path=cov.search_path, max_rows=settings.max_rows)
     result.attempts.append(igloo.run(as_written, "as written", **kw))
     if not result.attempts[0].ok:
         if settings.native:
-            result.attempts.append(igloo.run(as_written, "native dialect", dialect=settings.native, **kw))
+            err = prepare_scratch()
+            if err:
+                result.attempts.append(Attempt(how="native dialect", sql=as_written, error_class="other", error=err))
+            else:
+                result.attempts.append(igloo.run(as_written, "native dialect", dialect=settings.native, **kw))
         quote = "`" if d == "databricks" else '"'
         att = _sqlglot_attempt(shape, cov, igloo, settings, kw,
-                               renames={k: inventory.qualified(v, quote) for k, v in renames.items()})
-        if att.sql and statements.write_target_problem(att.sql, "duckdb", (catalog.lower(), scratch.lower())):
-            att = Attempt(how="sqlglot", sql=att.sql, error_class="translation",
-                          error="the translation writes outside the scratch schema")
+                               renames={k: inventory.qualified(v, quote) for k, v in renames.items()},
+                               allowed_scratch=allowed_scratch, before_run=prepare_scratch)
         result.attempts.append(att)
     if not settings.keep_scratch:
         try:
@@ -235,7 +269,11 @@ def explanations(shape, uses_by_key: dict) -> list[str]:
                        ("session", "depends on the session (user, role, warehouse)")):
         if flag in shape.volatility:
             out.append(text)
+    seen = set()
     for r in shape.reads:
+        if r.key in seen:
+            continue
+        seen.add(r.key)
         u = uses_by_key.get(r.key)
         if u is None:
             continue
@@ -255,7 +293,11 @@ def history_check(shape, attempt: Attempt, uses_by_key: dict) -> dict:
         return out
     out["verdict"] = "rows match" if shape.rows_last == attempt.rows else "rows differ"
     # A table changed after the recorded run: the count then need not hold.
+    seen = set()
     for r in shape.reads:
+        if r.key in seen:
+            continue
+        seen.add(r.key)
         u = uses_by_key.get(r.key)
         changed = (u.source or {}).get("last_altered") if u else None
         if changed and shape.rep_start and _ts(changed) > _ts(shape.rep_start):

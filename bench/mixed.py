@@ -192,8 +192,8 @@ HEAVY = {
 
 # What a BI tool's schema browser lists, one after another.
 LISTINGS = {
-    "tables": "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = '{s}' ORDER BY 1",
-    "columns": "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = '{s}' "
+    "tables": "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = '{schema}' ORDER BY 1",
+    "columns": "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = '{schema}' "
     "ORDER BY table_name, ordinal_position",
     "describe": "DESCRIBE {s}.daily_delivery",
     "attributes": "SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
@@ -473,12 +473,13 @@ def listing_session(k: int, args, connect, rec: Recorder, until: float):
     apart, until the window ends."""
     conn = connect("listing")
     names = sorted(LISTINGS)
+    schema = args.schema.split(".")[-1]
     try:
         i = k
         while time.time() < until:
             name = names[i % len(names)]
             i += 1
-            text = f"/* mixed {args.run_id} listing {name} */ " + LISTINGS[name].format(s=args.schema)
+            text = f"/* mixed {args.run_id} listing {name} */ " + LISTINGS[name].format(s=args.schema, schema=schema)
             run_one(conn, text, rec, "listing", name)
             time.sleep(1)
     finally:
@@ -576,20 +577,34 @@ def run(args, connect, sampler: WorkerSampler | None = None) -> dict:
                 for k in range(args.listing_streams)]
     if args.probes:
         threads += [threading.Thread(target=probe_session, args=(name, args, connect, rec, until), daemon=True) for name in sorted(PROBES)]
+    timer = None
     if sampler:
         sampler.start()
-        threading.Timer(max(t0 - time.time(), 0), lambda: setattr(sampler, "counting", True)).start()
-    for th in threads:
-        th.start()
+        timer = threading.Timer(max(t0 - time.time(), 0), lambda: setattr(sampler, "counting", True))
+        timer.start()
+    try:
+        for th in threads:
+            th.start()
+        if sampler:
+            # Stop metering at the end of the measured window (or earlier if
+            # every thread finishes), before draining slow post-window queries.
+            for th in threads:
+                rem = until - time.time()
+                if rem <= 0:
+                    break
+                th.join(timeout=rem)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if sampler:
+            sampler.stop.set()
+            sampler.join()
     # Statements still running at the end finish (and are left out of the
     # window, which counts statements by when they started).
     for th in threads:
         th.join()
     t1 = until
     end = time.time()
-    if sampler:
-        sampler.stop.set()
-        sampler.join()
     return {"records": rec.records, "t0": t0, "t1": t1, "end": end, "skipped": elt.skipped if elt else {},
             "login_seconds": logins}
 

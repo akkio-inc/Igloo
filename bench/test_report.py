@@ -57,5 +57,95 @@ class BurstTest(unittest.TestCase):
         self.assertAlmostEqual(report.burst_seconds(prices, "databricks", 10), 600)
 
 
+class PricingAndScaleToZeroTest(unittest.TestCase):
+    def test_pricing_supports_5xl_6xl_and_nested_dotted_overrides(self):
+        p = report.load_pricing(PRICING, [])
+        self.assertEqual(p["snowflake"]["credits_per_hour"]["5XL"], 256)
+        self.assertEqual(p["snowflake"]["credits_per_hour"]["6XL"], 512)
+
+        p2 = report.load_pricing(PRICING, [
+            "snowflake.credits_per_hour.XS=1.5",
+            "igloo.instance_per_hour.c7g.4xlarge=0.5",
+            "igloo.instance_per_hour.c8g.4xlarge=0.6",
+            "igloo.disks.bench-100gb.gb=200",
+            "custom.label=negotiated",
+        ])
+        self.assertEqual(p2["snowflake"]["credits_per_hour"]["XS"], 1.5)
+        self.assertEqual(p2["igloo"]["instance_per_hour"]["c7g.4xlarge"], 0.5)
+        self.assertEqual(p2["igloo"]["instance_per_hour"]["c8g.4xlarge"], 0.6)
+        self.assertEqual(p2["igloo"]["disks"]["bench-100gb"]["gb"], 200.0)
+        self.assertEqual(p2["custom"]["label"], "negotiated")
+
+        for bad in ("no-equals", "no-dot=1", ".a=1", "a.=1", "a..b=1", "snowflake.price_per_credit.sub=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                report.load_pricing(PRICING, [bad])
+
+    def test_scale_to_zero_keeps_total_rate_for_hourly_and_warm_cost_and_compute_only_for_burst(self):
+        igloo_s2z = {
+            "platform": "igloo", "size": "c7g.4xlarge", "scale": 10.0, "suite": "tpch",
+            "scale_to_zero": True, "storage": "S3", "result_cache": "off", "connect_seconds": 15.0,
+            "queries": [{"query": "q01", "cold": 10.0, "warm": [36.0], "error": None}],
+        }
+        pricing = report.load_pricing(PRICING, [])
+        total_rate = report.hourly_rate(pricing, igloo_s2z)
+        disk_hr = report.disk_per_hour(pricing, igloo_s2z)
+        compute_rate = total_rate - disk_hr
+        expected_warm = 36.0 * total_rate / 3600
+        expected_burst = report.burst_seconds(pricing, "igloo", 10.0, 15.0) * compute_rate / 3600
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d, "s2z.json")
+            p.write_text(json.dumps(igloo_s2z))
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["report.py", str(p)]), contextlib.redirect_stdout(out):
+                report.main()
+        row = next(line for line in out.getvalue().splitlines() if line.startswith("| igloo, scale to zero |"))
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        self.assertEqual(cells[3], report.money(total_rate), "$/hour must include disk to match footnote")
+        self.assertEqual(cells[7], report.money(expected_warm), "$ per warm run must include disk")
+        self.assertEqual(cells[8], report.money(expected_burst), "$ per burst must use compute-only rate")
+
+    def test_merge_groups_by_resolved_disk_and_result_cache(self):
+        pricing = report.load_pricing(PRICING, [])
+        base = {"platform": "igloo", "size": "c7g.4xlarge", "scale": 10.0, "suite": "tpch",
+                "connect_seconds": 1.0, "queries": [{"query": "q01", "cold": 2.0, "warm": [1.0], "error": None}]}
+        # Omitted disk resolves to default "bench-100gb" and merges with explicit "bench-100gb".
+        r_implicit = {**base, "result_cache": "off"}
+        r_explicit = {**base, "disk": "bench-100gb", "result_cache": "off"}
+        r_cached = {**base, "disk": "bench-100gb", "result_cache": "on"}
+        merged = report.merge([r_implicit, r_explicit, r_cached], pricing)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(sorted(m["bursts"] for m in merged), [1, 2])
+
+    def test_runs_zero_and_zero_division_guards(self):
+        # --runs 0 (empty warm lists), all-failed Gen2 (queries_ok == 0), and price_per_credit=0.
+        g1 = {"platform": "snowflake", "size": "XS", "scale": 10.0, "suite": "tpch", "generation": 1,
+              "connect_seconds": 1.0, "queries": [
+                  {"query": "q01", "cold": 2.0, "warm": [], "error": None},
+                  {"query": "q02", "cold": None, "warm": [], "error": "boom"},
+              ]}
+        g2 = {"platform": "snowflake", "size": "XS", "scale": 10.0, "suite": "tpch", "generation": 2,
+              "connect_seconds": 1.0, "queries": [
+                  {"query": "q01", "cold": None, "warm": [], "error": "boom"},
+                  {"query": "q02", "cold": None, "warm": [], "error": "boom"},
+              ]}
+        with tempfile.TemporaryDirectory() as d:
+            p1, p2 = pathlib.Path(d, "g1.json"), pathlib.Path(d, "g2.json")
+            p1.write_text(json.dumps(g1))
+            p2.write_text(json.dumps(g2))
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["report.py", "--set", "snowflake.price_per_credit=0", str(p1), str(p2)]), \
+                    contextlib.redirect_stdout(out):
+                report.main()
+        text = out.getvalue()
+        # Succeeded query with --runs 0 shows "-", NOT "failed"; failed query shows "failed".
+        q01_line = next(line for line in text.splitlines() if line.startswith("| q01 |"))
+        q02_line = next(line for line in text.splitlines() if line.startswith("| q02 |"))
+        self.assertIn("| - |", q01_line)
+        self.assertIn("failed", q01_line)
+        self.assertEqual(q02_line.count("failed"), 2)
+        # Gen1 vs Gen2 comparison renders without ZeroDivisionError.
+        self.assertIn("## Snowflake Gen1 and Gen2", text)
+
+
 if __name__ == "__main__":
     unittest.main()

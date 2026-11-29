@@ -285,7 +285,10 @@ class Sampler:
 
     def run(self, conn):
         while not self.done.is_set():
-            v = read_memory(conn)
+            try:
+                v = read_memory(conn)
+            except Exception:  # noqa: BLE001 - server may have closed during a failed query
+                return
             with self.lock:
                 self.peak, self.samples = max(self.peak, v), self.samples + 1
 
@@ -293,7 +296,10 @@ class Sampler:
         self.done.set()
         for t in self.threads:
             t.join()
-        return max(self.peak, read_memory(self.conns[0]))
+        try:
+            return max(self.peak, read_memory(self.conns[0]))
+        except Exception:  # noqa: BLE001
+            return self.peak
 
 
 def main(argv=None) -> None:
@@ -319,7 +325,8 @@ def main(argv=None) -> None:
     sampler_conns = [psycopg.connect(dsn, autocommit=True) for _ in range(SAMPLERS)]
     if args.suite == "file":
         schema, setup = args.schema, []
-        stmts = [(d["name"], d["sql"]) for d in map(json.loads, open(args.statements))]
+        with open(args.statements) as sf:
+            stmts = [(d["name"], d["sql"]) for d in map(json.loads, sf)]
     else:
         schema, setup, stmts = suite(args.suite, args.scale)
     with conn.cursor() as cur:
@@ -338,59 +345,62 @@ def main(argv=None) -> None:
         threads = int(cur.fetchone()[0])
         cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = %s AND table_type = 'BASE TABLE'", (schema,))
         tables = sorted(r[0] for r in cur.fetchall())
-    out = open(args.out, "a")
     meta = {"suite": args.suite + ("+analyzed" if args.analyze else ""), "scale": args.scale}
     if args.analyze:
         with conn.cursor() as cur:
             for t in tables:
                 cur.execute(f"ANALYZE lake.{schema}.{t}")
-    with conn.cursor() as cur:
-        for t in tables:
-            cur.execute(f"SELECT count(*) FROM {schema}.{t}")
-            rows = cur.fetchone()[0]
-            cur.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s "
-                        "ORDER BY ordinal_position", (schema, t))
-            cols = [[n, ty] for n, ty in cur.fetchall()]
-            rec = {**meta, "kind": "table", "name": t, "rows": rows, "columns": cols}
-            if args.stats:
-                rec.update(table_stats(cur, f"{schema}.{t}", cols))
-            out.write(json.dumps(rec) + "\n")
-    out.flush()
-    if args.stats_only:
-        return
-    only = re.compile(args.only) if args.only else None
-    for name, text in stmts:
-        if only and not only.search(name):
-            continue
-        rec = {**meta, "kind": "statement", "name": name, "query": text, "tables": tables if args.suite == "file" else tables_of(text, tables),
-               "threads": threads}
+    with open(args.out, "a") as out:
         with conn.cursor() as cur:
-            try:
-                cur.execute("EXPLAIN (FORMAT JSON) " + text)
-                rec["plan"] = json.loads(cur.fetchall()[-1][1])
-                peaks, samples = [], 0
-                for _ in range(RUNS):
-                    before = read_memory(conn)
-                    s = Sampler(sampler_conns)
-                    t0 = time.time()
-                    cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + text)
-                    profile = json.loads(cur.fetchall()[-1][1])
-                    seconds = time.time() - t0
-                    peaks.append(max(s.stop() - before, 0))
-                    samples += s.samples
-                    rec.setdefault("seconds", round(seconds, 3))
-                    if seconds >= SHORT:
-                        break
-                rec.update(before=before, peak=max(peaks), peaks=peaks, samples=samples,
-                           allocated=profile.get("total_memory_allocated"), spilled=profile.get("system_peak_temp_dir_size"),
-                           operators=operators(profile))
-            except Exception as e:  # noqa: BLE001 - recorded, and the corpus goes on
-                rec["error"] = str(e).splitlines()[0][:500]
-        out.write(json.dumps(rec) + "\n")
+            for t in tables:
+                cur.execute(f"SELECT count(*) FROM {schema}.{t}")
+                rows = cur.fetchone()[0]
+                cur.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s "
+                            "ORDER BY ordinal_position", (schema, t))
+                cols = [[n, ty] for n, ty in cur.fetchall()]
+                rec = {**meta, "kind": "table", "name": t, "rows": rows, "columns": cols}
+                if args.stats:
+                    rec.update(table_stats(cur, f"{schema}.{t}", cols))
+                out.write(json.dumps(rec) + "\n")
         out.flush()
-        print(f"{args.suite} {args.scale:g} {name:40} {rec.get('seconds', 0):7.1f} s  peak {rec.get('peak', 0) / 2**20:8.0f} MiB  "
-              f"{' '.join(f'{p / 2**20:.0f}' for p in rec.get('peaks', []))} ({rec.get('samples', 0)} samples)  {rec.get('error', '')[:120]}",
-              file=sys.stderr)
+        if args.stats_only:
+            return
+        only = re.compile(args.only) if args.only else None
+        for name, text in stmts:
+            if only and not only.search(name):
+                continue
+            rec = {**meta, "kind": "statement", "name": name, "query": text, "tables": tables if args.suite == "file" else tables_of(text, tables),
+                   "threads": threads}
+            with conn.cursor() as cur:
+                try:
+                    cur.execute("EXPLAIN (FORMAT JSON) " + text)
+                    rec["plan"] = json.loads(cur.fetchall()[-1][1])
+                    peaks, samples = [], 0
+                    for _ in range(RUNS):
+                        before = read_memory(conn)
+                        s = Sampler(sampler_conns)
+                        try:
+                            t0 = time.time()
+                            cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + text)
+                            profile = json.loads(cur.fetchall()[-1][1])
+                            seconds = time.time() - t0
+                        finally:
+                            peak = s.stop()
+                        peaks.append(max(peak - before, 0))
+                        samples += s.samples
+                        rec.setdefault("seconds", round(seconds, 3))
+                        if seconds >= SHORT:
+                            break
+                    rec.update(before=before, peak=max(peaks), peaks=peaks, samples=samples,
+                               allocated=profile.get("total_memory_allocated"), spilled=profile.get("system_peak_temp_dir_size"),
+                               operators=operators(profile))
+                except Exception as e:  # noqa: BLE001 - recorded, and the corpus goes on
+                    rec["error"] = str(e).splitlines()[0][:500]
+            out.write(json.dumps(rec) + "\n")
+            out.flush()
+            print(f"{args.suite} {args.scale:g} {name:40} {rec.get('seconds', 0):7.1f} s  peak {rec.get('peak', 0) / 2**20:8.0f} MiB  "
+                  f"{' '.join(f'{p / 2**20:.0f}' for p in rec.get('peaks', []))} ({rec.get('samples', 0)} samples)  {rec.get('error', '')[:120]}",
+                  file=sys.stderr)
 
 
 if __name__ == "__main__":

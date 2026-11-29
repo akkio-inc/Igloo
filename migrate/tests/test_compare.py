@@ -38,6 +38,21 @@ class CanonTest(unittest.TestCase):
                          compare.canon({"a": [D("1.5"), "x"], "b": 1}))
         self.assertEqual(compare.canon(None), "\\N")
 
+    def test_ndarray_like_tolist_normalization(self):
+        class FakeArray:
+            def __init__(self, data):
+                self._data = data
+
+            def tolist(self):
+                return self._data
+
+        arr = FakeArray([1, FakeArray([2.5, "x"])])
+        self.assertEqual(compare.canon(arr), compare.canon([1, [D("2.50"), "x"]]))
+        self.assertEqual(compare.canon({"k": FakeArray([1, 2])}), compare.canon({"k": [1, 2]}))
+        self.assertTrue(compare.close(FakeArray([1, 2]), [1, 2]))
+        # memoryview also has .tolist(), and must still canonicalize as hex bytes.
+        self.assertEqual(compare.canon(memoryview(b"\xde\xad")), "dead")
+
 
 class DigestTest(unittest.TestCase):
     def test_order_does_not_matter_but_duplicates_do(self):
@@ -128,6 +143,15 @@ class TolerantTest(unittest.TestCase):
         t = compare.tolerant([("s1", "addr 1"), ("s2", "addr 2")], [("s1", "other"), ("s2", "addr 2")])
         self.assertEqual((t.equal, t.differing_rows, t.differing_columns), (False, 1, [1]))
         self.assertFalse(compare.tolerant([(1,)], [(1,), (2,)]).equal)
+
+    def test_nan_and_inf_sort_alongside_finite_floats(self):
+        a = [(1.0,), (float("nan"),), (float("inf"),), (float("-inf"),), (None,)]
+        b = [(float("-inf"),), (None,), (D("NaN"),), (1.0,), (D("Infinity"),)]
+        t = compare.tolerant(a, b)
+        self.assertTrue(t.equal)
+        t_diff = compare.tolerant([(1.0,), (float("nan"),)], [(2.0,), (float("nan"),)])
+        self.assertFalse(t_diff.equal)
+        self.assertEqual(t_diff.differing_rows, 1)
 
 
 class ErrorClassTest(unittest.TestCase):

@@ -62,6 +62,10 @@ def _canon(v, digits: int, as_json: bool, exact: bool) -> tuple[str, str]:
         return "i", _number(v.total_seconds(), digits, exact) + "s"
     if isinstance(v, (bytes, bytearray, memoryview)):
         return "x", bytes(v).hex()
+    if hasattr(v, "tolist") and callable(v.tolist):
+        converted = v.tolist()
+        if converted is not v:
+            return _canon(converted, digits, False, exact)
     if isinstance(v, (dict, list, tuple)):
         return "j", json.dumps(_canon_json(v, digits, exact), sort_keys=True, separators=(",", ":"))
     # Text, and a UUID, which a source without the type has as text.
@@ -69,6 +73,10 @@ def _canon(v, digits: int, as_json: bool, exact: bool) -> tuple[str, str]:
 
 
 def _canon_json(v, digits, exact):
+    if not isinstance(v, (bytes, bytearray, memoryview)) and hasattr(v, "tolist") and callable(v.tolist):
+        converted = v.tolist()
+        if converted is not v:
+            return _canon_json(converted, digits, exact)
     if isinstance(v, dict):
         return {str(k): _canon_json(x, digits, exact) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
@@ -238,9 +246,12 @@ def _coarse(row) -> tuple:
     for v in row:
         if isinstance(v, (int, float, decimal.Decimal)) and not isinstance(v, bool):
             f = float(v)
-            out.append(("n", float(f"{f:.3g}") if math.isfinite(f) else str(f)))
+            if math.isfinite(f):
+                out.append(("n", 0, float(f"{f:.3g}")))
+            else:
+                out.append(("n", 1, str(f)))
         else:
-            out.append(("s", canon(v)))
+            out.append(("s", 0, canon(v)))
     return tuple(out)
 
 

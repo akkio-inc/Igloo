@@ -163,12 +163,22 @@ def analyze(group: Group, dialect: str) -> _Analyzed:
     if group.tables_read is not None or group.tables_written is not None:
         # The source's access history is authoritative for what a statement
         # touched; keep parsed stages and table functions, which it omits,
-        # and the parsed reference where it is the same table, which knows
+        # and the parsed references where it is the same table, which know
         # how the statement wrote its name (for renaming it).
-        parsed = {r.key: r for r in found.reads + found.writes}
-        reads = [parsed.get(r.key, r) for r in _refs_from_names(group.tables_read or [], dialect)]
+        parsed_reads: dict[tuple, list[statements.TableRef]] = {}
+        for r in found.reads:
+            parsed_reads.setdefault(r.key, []).append(r)
+        parsed_all: dict[tuple, list[statements.TableRef]] = {}
+        for r in found.reads + found.writes:
+            parsed_all.setdefault(r.key, []).append(r)
+        reads = [ref for r in _refs_from_names(group.tables_read or [], dialect)
+                 for ref in (parsed_reads.get(r.key) or parsed_all.get(r.key) or [r])]
         reads += [r for r in found.reads if r.kind != "table"]
-        writes = [parsed.get(r.key, r) for r in _refs_from_names(group.tables_written or [], dialect)] or found.writes
+        parsed_writes: dict[tuple, list[statements.TableRef]] = {}
+        for r in found.writes:
+            parsed_writes.setdefault(r.key, []).append(r)
+        writes = [ref for r in _refs_from_names(group.tables_written or [], dialect)
+                  for ref in (parsed_writes.get(r.key) or parsed_all.get(r.key) or [r])] or found.writes
         tables_from = "access history"
     return _Analyzed(group, cls, sqltext.normalize(group.text, dialect), reads, writes, found.target_must_exist,
                      tree is not None, tables_from)
@@ -186,7 +196,7 @@ def build_shapes(groups: list[Group], dialect: str) -> list[Shape]:
         return i
 
     def tables_key(a: _Analyzed):
-        return (tuple(sorted(r.key for r in a.reads)), tuple(sorted(r.key for r in a.writes)))
+        return (tuple(sorted({r.key for r in a.reads})), tuple(sorted({r.key for r in a.writes})))
 
     first: dict = {}
     for i, a in enumerate(analyzed):
