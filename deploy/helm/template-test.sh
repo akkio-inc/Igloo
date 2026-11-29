@@ -297,13 +297,14 @@ render "${bundled[@]}" --set replicaCount=2 --set autoscaling.enabled=true --set
 check "PDB is omitted when autoscaling.minReplicas=1" "0" "$(grep -c '^kind: PodDisruptionBudget' "$work/hpa-one.yaml")"
 render "${bundled[@]}" --set replicaCount=2 --set scaleToZero.enabled=true --set scaleToZero.replicas=1 >"$work/s2z-one.yaml"
 check "PDB is omitted when scaleToZero.replicas=1" "0" "$(grep -c '^kind: PodDisruptionBudget' "$work/s2z-one.yaml")"
-if docf "$work/plain.yaml" Deployment igloo | grep -q -- '--user '; then
+plain_deploy="$(docf "$work/plain.yaml" Deployment igloo)"
+if grep -q -- '--user ' <<<"$plain_deploy"; then
   fail "create-bucket does not pass RustFS keys in curl argv"
 else
   pass "create-bucket does not pass RustFS keys in curl argv"
 fi
-if docf "$work/plain.yaml" Deployment igloo | grep -q 'AbortIncompleteMultipartUpload' &&
-   docf "$work/plain.yaml" Deployment igloo | grep -q 'warehouse/_igloo_shuffle/'; then
+if grep -q 'AbortIncompleteMultipartUpload' <<<"$plain_deploy" &&
+   grep -q 'warehouse/_igloo_shuffle/' <<<"$plain_deploy"; then
   pass "create-bucket configures multipart abort and shuffle expiration lifecycle rules"
 else
   fail "create-bucket configures multipart abort and shuffle expiration lifecycle rules"
