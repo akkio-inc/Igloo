@@ -51,6 +51,9 @@ func (r *rows) Skip(n int) {
 // NextChunk reads the next chunk, which DuckDB may compute now. At the end of
 // the rows, it returns io.EOF, or the error that ended them, as Next does.
 func (r *streamRows) NextChunk() (*DataChunk, int, error) {
+	if r.closed {
+		return nil, 0, io.EOF
+	}
 	chunk, row, err := r.rows.NextChunk()
 	if !errors.Is(err, io.EOF) {
 		return chunk, row, err

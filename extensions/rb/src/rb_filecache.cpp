@@ -158,7 +158,7 @@ static PutResult Put(ClientContext &context, const string &path, idx_t location,
                 const string &version_tag, timestamp_t last_modified, idx_t file_size) {
 	auto &cache = ExternalFileCache::Get(context);
 	const idx_t nr_bytes = data.GetSize();
-	if (!cache.IsEnabled() || nr_bytes == 0 || location + nr_bytes > file_size) {
+	if (!cache.IsEnabled() || nr_bytes == 0 || location > file_size || nr_bytes > file_size - location) {
 		return PUT_SKIPPED;
 	}
 	auto file = cache.GetOrCreateCachedFile(path);

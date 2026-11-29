@@ -673,6 +673,9 @@ func (p *proxy) authenticateMySQL(up *packetConn, g *mysqlGreeting, c Connection
 	}
 
 	plugin := g.plugin
+	if len(g.scramble) == 0 && plugin != "mysql_clear_password" {
+		return errors.New("the server sent no authentication scramble")
+	}
 	auth, err := authResponse(plugin, password, g.scramble, useTLS)
 	if err != nil {
 		return err
@@ -709,6 +712,9 @@ func (p *proxy) authenticateMySQL(up *packetConn, g *mysqlGreeting, c Connection
 		case 0xfe: // switch to another authentication method
 			name, data, _ := cutNul(pkt[1:])
 			plugin, scramble = string(name), bytes.TrimRight(data, "\x00")
+			if len(scramble) == 0 && plugin != "mysql_clear_password" {
+				return errors.New("the server sent no authentication scramble")
+			}
 			if auth, err = authResponse(plugin, password, scramble, useTLS); err != nil {
 				return err
 			}
@@ -1606,6 +1612,9 @@ func encryptPassword(password string, scramble, keyPEM []byte) ([]byte, error) {
 	}
 	if pub == nil {
 		return nil, errors.New("the server's public key is not an RSA key")
+	}
+	if len(scramble) == 0 {
+		return nil, errors.New("the server sent no authentication scramble")
 	}
 	plain := append([]byte(password), 0)
 	for i := range plain {

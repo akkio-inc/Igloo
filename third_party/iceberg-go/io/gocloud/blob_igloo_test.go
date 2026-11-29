@@ -23,10 +23,17 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gocloud.dev/blob/memblob"
+	"gocloud.dev/blob/s3blob"
 )
 
 // walked lists the files of a walk from root.
@@ -125,5 +132,69 @@ func TestWalkDirStops(t *testing.T) {
 		return fs.SkipAll
 	}); err != nil || n != 1 {
 		t.Errorf("%d calls, %v", n, err)
+	}
+}
+
+// TestDeleteFilesDotSegmentErrorDoesNotFallThrough checks that when removeLiteral
+// fails on a key with a .. segment (either because the store returned an error or
+// because the path could not be parsed), DeleteFiles records the error and does
+// not fall through to gocloud's Delete (which escapes ".." to a different key and
+// would silently report NotFound as a successful deletion).
+func TestDeleteFilesDotSegmentErrorDoesNotFallThrough(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: S3 DeleteObject fails (done == true, err != nil) on the literal
+	// "../" key. If DeleteFiles fell through to bfs.Delete, gocloud would send a
+	// second DELETE for the escaped key, get 404 NotFound, and report false success.
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := s3.New(s3.Options{
+		Region:           "us-east-1",
+		BaseEndpoint:     aws.String(srv.URL),
+		UsePathStyle:     true,
+		Credentials:      credentials.NewStaticCredentialsProvider("k", "s", ""),
+		RetryMaxAttempts: 1,
+	})
+	bucket, err := s3blob.OpenBucketV2(ctx, client, "b", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bucket.Close() //nolint:errcheck
+
+	bfs := &blobFileIO{Bucket: bucket, keyExtractor: defaultKeyExtractor("b"), ctx: ctx}
+	target := "s3://b/w/t/data/d/../evil.parquet"
+	deleted, err := bfs.DeleteFiles(ctx, []string{target})
+	if err == nil {
+		t.Fatalf("DeleteFiles succeeded on failing removeLiteral (deleted=%v), want error", deleted)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("DeleteFiles reported deleted=%v on error, want none", deleted)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("DeleteFiles sent %d requests, want 1 (must not fall through to bfs.Delete)", got)
+	}
+
+	// Case 2: invalid URL with "../" (done == false, err != nil) must also return
+	// an error rather than falling through to memblob Delete.
+	mem := memblob.OpenBucket(nil)
+	defer mem.Close() //nolint:errcheck
+	mbfs := &blobFileIO{Bucket: mem, keyExtractor: defaultKeyExtractor("b"), ctx: ctx}
+	bad := "s3://b/a/../evil\x7f"
+	deleted, err = mbfs.DeleteFiles(ctx, []string{bad})
+	if err == nil {
+		t.Fatalf("DeleteFiles succeeded on invalid URL (deleted=%v), want error", deleted)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("DeleteFiles reported deleted=%v on invalid URL, want none", deleted)
 	}
 }

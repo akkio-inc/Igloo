@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"strings"
 
 	"github.com/jeroenrinzema/psql-wire/codes"
@@ -94,7 +95,14 @@ func isExtendedQueryMessage(t types.ClientMessage) bool {
 // Responses for the given message type are written back to the client.
 // This method keeps consuming messages until the client issues a close message
 // or the connection is terminated.
-func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *buffer.Reader, writer *buffer.Writer) error {
+func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *buffer.Reader, writer *buffer.Writer) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			srv.logger.Error("panic while handling client command", "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic while handling client command: %v", r)
+		}
+	}()
+
 	srv.reader = reader
 	srv.logger.Debug("ready for query... starting to consume commands")
 
@@ -102,7 +110,7 @@ func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *
 	// the session is always idle here. We still go through readyForQuery so a
 	// configured TxStatus callback gets a consistent signal that
 	// ReadyForQuery is about to be sent.
-	err := srv.readyForQuery(ctx, writer)
+	err = srv.readyForQuery(ctx, writer)
 	if err != nil {
 		return err
 	}
@@ -147,9 +155,9 @@ func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Rea
 	}
 	srv.wg.Add(1)
 	srv.closingMu.RUnlock()
+	defer srv.wg.Done()
 	srv.logger.Debug("<- incoming command", slog.Int("length", length), slog.String("type", t.String()))
 	err = srv.handleCommand(ctx, conn, t, reader, writer)
-	srv.wg.Done()
 	if errors.Is(err, io.EOF) {
 		return nil
 	}

@@ -332,6 +332,19 @@ func (g *sfGateway) handle(conn net.Conn) {
 		g: g, conn: conn, out: bufio.NewWriterSize(conn, 256<<10),
 		pid: binary.BigEndian.Uint32(key[:4]) &^ (1 << 31), key: key[4:],
 	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	g.sessions[s] = true
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.sessions, s)
+		g.mu.Unlock()
+	}()
+
 	if startup.ProtocolVersion != pgproto3.ProtocolVersion30 {
 		be.Send(&pgproto3.NegotiateProtocolVersion{NewestMinorProtocol: 0})
 	}
@@ -350,18 +363,6 @@ func (g *sfGateway) handle(conn net.Conn) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		return
-	}
-	g.sessions[s] = true
-	g.mu.Unlock()
-	defer func() {
-		g.mu.Lock()
-		delete(g.sessions, s)
-		g.mu.Unlock()
-	}()
 	s.run()
 }
 
@@ -371,7 +372,7 @@ func (g *sfGateway) cancelRequest(pid uint32, key []byte) {
 	g.mu.Lock()
 	var target *sfSession
 	for s := range g.sessions {
-		if s.pid == pid && string(s.key) == string(key) {
+		if s.pid == pid && subtle.ConstantTimeCompare(s.key, key) == 1 {
 			target = s
 		}
 	}

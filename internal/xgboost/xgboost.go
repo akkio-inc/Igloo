@@ -116,6 +116,10 @@ static int igloo_eval(BoosterHandle b, int iter, DMatrixHandle *sets, const char
 		return igloo_fail(rc, err);
 	}
 	*out = strdup(res);
+	if (*out == NULL) {
+		*err = strdup("out of memory copying XGBoost's evaluation");
+		return -1;
+	}
 	return 0;
 }
 
@@ -170,6 +174,10 @@ static int igloo_save_config(BoosterHandle b, char **out, char **err) {
 		return igloo_fail(rc, err);
 	}
 	*out = strndup(s, len);
+	if (*out == NULL) {
+		*err = strdup("out of memory copying XGBoost's config");
+		return -1;
+	}
 	return 0;
 }
 
@@ -211,11 +219,24 @@ static int igloo_feature_score(BoosterHandle b, const char *config, char ***name
 	if (*names == NULL || *scores == NULL) {
 		free(*names);
 		free(*scores);
+		*names = NULL;
+		*scores = NULL;
 		*err = strdup("out of memory copying XGBoost's feature scores");
 		return -1;
 	}
 	for (bst_ulong i = 0; i < nf; i++) {
 		(*names)[i] = strdup(fs[i]);
+		if ((*names)[i] == NULL) {
+			for (bst_ulong j = 0; j < i; j++) {
+				free((*names)[j]);
+			}
+			free(*names);
+			free(*scores);
+			*names = NULL;
+			*scores = NULL;
+			*err = strdup("out of memory copying XGBoost's feature scores");
+			return -1;
+		}
 	}
 	memcpy(*scores, sc, nf * sizeof(float));
 	*n = nf;
@@ -461,6 +482,9 @@ func (b *Booster) Eval(iter int, sets []*Matrix, names []string) (string, error)
 	}
 	runtime.KeepAlive(b)
 	runtime.KeepAlive(sets)
+	if out == nil {
+		return "", &Error{Message: "out of memory copying XGBoost's evaluation"}
+	}
 	defer C.free(unsafe.Pointer(out))
 	return C.GoString(out), nil
 }
@@ -535,6 +559,9 @@ func (b *Booster) SaveConfig() (string, error) {
 		return "", err
 	}
 	runtime.KeepAlive(b)
+	if out == nil {
+		return "", &Error{Message: "out of memory copying XGBoost's config"}
+	}
 	defer C.free(unsafe.Pointer(out))
 	return C.GoString(out), nil
 }
@@ -601,10 +628,17 @@ func (b *Booster) FeatureScore(importance string) (map[string]float32, error) {
 	defer C.free(unsafe.Pointer(scores))
 	ns := unsafe.Slice(names, int(n))
 	ss := unsafe.Slice((*float32)(unsafe.Pointer(scores)), int(n))
+	defer func() {
+		for _, p := range ns {
+			C.free(unsafe.Pointer(p))
+		}
+	}()
 	out := make(map[string]float32, int(n))
 	for i := range ns {
+		if ns[i] == nil {
+			return nil, &Error{Message: "out of memory copying XGBoost's feature scores"}
+		}
 		out[C.GoString(ns[i])] = ss[i]
-		C.free(unsafe.Pointer(ns[i]))
 	}
 	return out, nil
 }

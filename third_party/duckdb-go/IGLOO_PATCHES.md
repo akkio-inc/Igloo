@@ -41,18 +41,26 @@ were removed; the code is otherwise unchanged except for these patches:
   session rather than the process (see `internal/engine/terminate`).
   Upstream has no way to run code around those calls.
 
-- `igloo_interrupt.go` (new): `Conn.Interrupt`, `Conn.Progress` and
-  `RegisterScalarUDFOn`. Igloo's memory watch cancels the statement that has
-  run longest when the process runs low on memory; when that statement does
-  not stop, because DuckDB is in a step that does not check for
-  interruptions, the watch interrupts it again and reads how far it got
-  before it gives up on the process (see `Server.ShedMemory` in
-  `internal/pgwire`). Upstream interrupts only through a context and has no
-  way to read a query's progress; `RegisterScalarUDFOn` registers a scalar
-  function on a connection Igloo holds directly, for tests of such
-  statements, through `createScalarFuncIn` (`scalar_udf.go`), which is
+- `igloo_interrupt.go` (new) and `connection.go` (`Conn.mu`, `Conn.Close`):
+  `Conn.Interrupt`, `Conn.Progress` and `RegisterScalarUDFOn`. Igloo's memory
+  watch cancels the statement that has run longest when the process runs low
+  on memory; when that statement does not stop, because DuckDB is in a step
+  that does not check for interruptions, the watch interrupts it again and
+  reads how far it got before it gives up on the process (see
+  `Server.ShedMemory` in `internal/pgwire`). `Conn.mu` (`sync.RWMutex`) guards
+  `conn.conn` and `conn.closed` across `Close` (write lock) and
+  `Interrupt`/`Progress` (read lock) so concurrent interrupts or progress
+  polls never race with `duckdb_disconnect`. Upstream interrupts only through
+  a context and has no way to read a query's progress; `RegisterScalarUDFOn`
+  registers a scalar function on a connection Igloo holds directly, for tests
+  of such statements, through `createScalarFuncIn` (`scalar_udf.go`), which is
   `createScalarFunc` with the connection's context store passed in rather
   than taken from a `*sql.Conn`.
+- `rows.go`, `igloo_stream.go`, `igloo_rowchunk.go`: `rows.closed` makes
+  `Close` idempotent, clears `closeChunk`, advances `rowCount` to `chunk.size`,
+  and returns `io.EOF` from `advance`, `Next`, `NextChunk` (and `streamRows`
+  equivalents) after close so double-closing or reading after close never
+  touches a destroyed chunk or `duckdb_result`.
 
 - `igloo_stream.go` (new) and `mapping/igloo_stream.go` (new):
   `Stmt.QueryStreamContext`, a query whose result DuckDB streams, computing

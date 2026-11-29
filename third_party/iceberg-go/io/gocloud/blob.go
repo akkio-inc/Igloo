@@ -365,8 +365,12 @@ func (bfs *blobFileIO) DeleteFiles(ctx context.Context, paths []string) ([]strin
 		}
 
 		if hasDotSegment(key) {
-			if done, err := bfs.removeLiteral(ctx, p, key); done && err == nil {
-				deleted = append(deleted, p)
+			if done, err := bfs.removeLiteral(ctx, p, key); done || err != nil {
+				if err != nil {
+					errs = errors.Join(errs, fmt.Errorf("failed to delete %s: %w", p, err))
+				} else {
+					deleted = append(deleted, p)
+				}
 
 				continue
 			}

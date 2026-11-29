@@ -22,11 +22,20 @@ that takes no cancel requests is read to the end, as before. A wait that a
 signal ends early goes on: the runtime of a Go program signals its threads,
 the one that runs the query among them.
 
+PQconsumeInput is called before PQsocketPoll (with PQisBusy / PQgetCopyData
+re-checked first) so bytes already decrypted in OpenSSL's SSL_pending buffer
+cannot hang poll(), disconnected sockets (PQsocket < 0) exit cleanly instead
+of spinning on poll(-1), and errno formatting uses thread-safe
+std::system_category().message(errno). EndCommand synchronizes on
+connection->connection_lock and tracks a monotonic command_seq on
+OwnedPostgresConnection so a stale ~PostgresBinaryReader never races with
+or cancels a later query or another session after Rollback or pool reset.
+
 diff --git a/src/include/postgres_binary_reader.hpp b/src/include/postgres_binary_reader.hpp
-index 26f89fb..9c4395c 100644
+index 26f89fb..b9e79e9 100644
 --- a/src/include/postgres_binary_reader.hpp
 +++ b/src/include/postgres_binary_reader.hpp
-@@ -26,10 +26,27 @@ public:
+@@ -26,10 +26,29 @@ public:
  private:
  	bool FetchNextBuffer();
  	void FreeBuffer();
@@ -51,25 +60,49 @@ index 26f89fb..9c4395c 100644
 +	//! Igloo: the query the COPY is read for
 +	optional_ptr<ClientContext> context;
 +	CopyState copy_state = CopyState::NONE;
++	//! Igloo: sequence number of the COPY this reader started on con
++	uint64_t copy_seq = 0;
  };
  
  } // namespace duckdb
 diff --git a/src/include/postgres_connection.hpp b/src/include/postgres_connection.hpp
-index 8d5cc7b..e02c7ff 100644
+index 8d5cc7b..b25b8dd 100644
 --- a/src/include/postgres_connection.hpp
 +++ b/src/include/postgres_connection.hpp
-@@ -70,6 +70,9 @@ public:
+@@ -31,6 +31,8 @@ struct OwnedPostgresConnection {
+ 
+ 	PGconn *connection;
+ 	mutex connection_lock;
++	//! Igloo: monotonic sequence bumped on StartCopy and EndCommand under connection_lock
++	uint64_t command_seq = 0;
+ };
+ 
+ class PostgresConnection {
+@@ -70,6 +72,13 @@ public:
  	void FinishCopyTo(PostgresCopyState &state);
  
  	void BeginCopyFrom(ClientContext &context, const string &query, ExecStatusType expected_result);
 +	//! Igloo: reads to the end of the command in flight, if there is one, dropping what its COPY still sends. With
-+	//! cancel, the server is asked to stop the command first.
-+	void EndCommand(bool cancel) noexcept;
++	//! cancel, the server is asked to stop the command first. When expected_seq is non-zero, only acts if the
++	//! connection is still on that sequence number.
++	void EndCommand(bool cancel, uint64_t expected_seq = 0) noexcept;
++	//! Igloo: ends any command in flight under connection_lock, sends sql as a COPY query, and returns its new
++	//! command_seq.
++	uint64_t StartCopy(const string &sql);
  
  	bool IsOpen();
  	void Close();
+@@ -94,6 +103,8 @@ public:
+ 	static bool DebugPrintQueries();
+ 
+ private:
++	//! Igloo: EndCommand with connection->connection_lock already held.
++	void EndCommandLocked(bool cancel) noexcept;
+ 	PGresult *PQExecute(optional_ptr<ClientContext> context, const string &query,
+ 	                    const PostgresParameters &params = PostgresParameters());
+ 
 diff --git a/src/postgres_binary_reader.cpp b/src/postgres_binary_reader.cpp
-index c12a691..10e29df 100644
+index c12a691..0e0ddf6 100644
 --- a/src/postgres_binary_reader.cpp
 +++ b/src/postgres_binary_reader.cpp
 @@ -1,8 +1,27 @@
@@ -81,7 +114,7 @@ index c12a691..10e29df 100644
 +
 +#include <cerrno>
 +#include <chrono>
-+#include <cstring>
++#include <system_error>
  
  namespace duckdb {
  
@@ -100,7 +133,7 @@ index c12a691..10e29df 100644
  PostgresBinaryReader::PostgresBinaryReader(PostgresConnection &con_p, const vector<column_t> &column_ids,
                                             const PostgresBindData &bind_data)
      : PostgresResultReader(con_p, column_ids, bind_data),
-@@ -11,10 +30,68 @@ PostgresBinaryReader::PostgresBinaryReader(PostgresConnection &con_p, const vect
+@@ -11,10 +30,81 @@ PostgresBinaryReader::PostgresBinaryReader(PostgresConnection &con_p, const vect
  
  PostgresBinaryReader::~PostgresBinaryReader() {
  	FreeBuffer();
@@ -112,8 +145,10 @@ index c12a691..10e29df 100644
 +		return;
 +	}
 +	auto cancel = copy_state == CopyState::RUNNING;
++	auto seq = copy_seq;
 +	copy_state = CopyState::NONE;
-+	con.EndCommand(cancel);
++	copy_seq = 0;
++	con.EndCommand(cancel, seq);
 +}
 +
 +void PostgresBinaryReader::WaitForInput() {
@@ -122,11 +157,16 @@ index c12a691..10e29df 100644
 +		if (context && context->interrupted) {
 +			throw InterruptException();
 +		}
-+		auto ready = PQsocketPoll(PQsocket(conn), 1, 0, PQgetCurrentTimeUSec() + INTERRUPT_CHECK_USEC);
++		int sock = PQsocket(conn);
++		if (sock < 0) {
++			throw IOException("Unable to wait for COPY data from Postgres: connection is closed");
++		}
++		auto ready = PQsocketPoll(sock, 1, 0, PQgetCurrentTimeUSec() + INTERRUPT_CHECK_USEC);
 +		// a signal the thread handled ends the wait early (EINTR), as the runtime of a Go program sends its
 +		// threads: the reader waits again
 +		if (ready < 0 && errno != EINTR) {
-+			throw IOException("Unable to wait for COPY data from Postgres: %s", string(strerror(errno)));
++			throw IOException("Unable to wait for COPY data from Postgres: %s",
++			                  std::system_category().message(errno));
 +		}
 +		if (ready > 0) {
 +			break;
@@ -149,12 +189,18 @@ index c12a691..10e29df 100644
 +	                         .time_since_epoch()
 +	                         .count();
 +	// a command still in flight is one nobody reads any more
-+	con.EndCommand(true);
-+	if (!PQsendQuery(conn, sql.c_str())) {
-+		throw std::runtime_error("Failed to prepare COPY \"" + sql + "\": " + string(PQerrorMessage(conn)));
-+	}
++	copy_seq = con.StartCopy(sql);
 +	copy_state = CopyState::RUNNING;
 +	while (PQisBusy(conn)) {
++		if (context && context->interrupted) {
++			throw InterruptException();
++		}
++		if (!PQconsumeInput(conn)) {
++			throw IOException("Unable to read binary COPY data from Postgres: %s", string(PQerrorMessage(conn)));
++		}
++		if (!PQisBusy(conn)) {
++			break;
++		}
 +		WaitForInput();
 +	}
 +	PostgresResult pg_res(PQgetResult(conn));
@@ -171,13 +217,25 @@ index c12a691..10e29df 100644
  	if (!FetchNextBuffer()) {
  		throw IOException("Failed to fetch header for COPY \"%s\"", sql);
  	}
-@@ -36,11 +113,15 @@ PostgresReadResult PostgresBinaryReader::Read(DataChunk &output) {
+@@ -35,15 +125,30 @@ PostgresReadResult PostgresBinaryReader::Read(DataChunk &output) {
+ }
  
  bool PostgresBinaryReader::FetchNextBuffer() {
++	auto conn = con.GetConn();
  	char *out_buffer;
 -	int len = PQgetCopyData(con.GetConn(), &out_buffer, 0);
 +	int len;
-+	while ((len = PQgetCopyData(con.GetConn(), &out_buffer, 1)) == 0) {
++	while ((len = PQgetCopyData(conn, &out_buffer, 1)) == 0) {
++		if (context && context->interrupted) {
++			throw InterruptException();
++		}
++		if (!PQconsumeInput(conn)) {
++			throw IOException("Unable to read binary COPY data from Postgres: %s", string(PQerrorMessage(conn)));
++		}
++		len = PQgetCopyData(conn, &out_buffer, 1);
++		if (len != 0) {
++			break;
++		}
 +		WaitForInput();
 +	}
  	auto new_buffer = data_ptr_cast(out_buffer);
@@ -187,17 +245,22 @@ index c12a691..10e29df 100644
 +		copy_state = CopyState::ENDED;
  		// consume all available results
  		while (true) {
- 			PostgresResult pg_res(PQgetResult(con.GetConn()));
-@@ -52,6 +133,7 @@ bool PostgresBinaryReader::FetchNextBuffer() {
+-			PostgresResult pg_res(PQgetResult(con.GetConn()));
++			PostgresResult pg_res(PQgetResult(conn));
+ 			auto final_result = pg_res.res;
+ 			if (!final_result) {
+ 				break;
+@@ -52,6 +157,8 @@ bool PostgresBinaryReader::FetchNextBuffer() {
  				throw IOException("Failed to fetch header for COPY: %s", string(PQresultErrorMessage(final_result)));
  			}
  		}
 +		copy_state = CopyState::NONE;
++		copy_seq = 0;
  		return false;
  	}
  
 diff --git a/src/postgres_connection.cpp b/src/postgres_connection.cpp
-index 2f91230..9073016 100644
+index 2f91230..d2b7a6c 100644
 --- a/src/postgres_connection.cpp
 +++ b/src/postgres_connection.cpp
 @@ -7,6 +7,8 @@
@@ -209,7 +272,7 @@ index 2f91230..9073016 100644
  namespace duckdb {
  
  static bool debug_postgres_print_queries = false;
-@@ -61,6 +63,77 @@ static bool ResultHasError(PGresult *result) {
+@@ -61,6 +63,122 @@ static bool ResultHasError(PGresult *result) {
  	}
  }
  
@@ -229,10 +292,35 @@ index 2f91230..9073016 100644
 +	PQcancelFinish(cancel);
 +}
 +
-+void PostgresConnection::EndCommand(bool cancel) noexcept {
++void PostgresConnection::EndCommand(bool cancel, uint64_t expected_seq) noexcept {
++	if (!connection) {
++		return;
++	}
++	lock_guard<mutex> guard(connection->connection_lock);
++	if (expected_seq != 0 && connection->command_seq != expected_seq) {
++		return;
++	}
++	EndCommandLocked(cancel);
++}
++
++uint64_t PostgresConnection::StartCopy(const string &sql) {
++	if (!connection || !connection->connection) {
++		throw InternalException("PostgresConnection::GetConn - no connection available");
++	}
++	lock_guard<mutex> guard(connection->connection_lock);
++	EndCommandLocked(true);
++	auto conn = connection->connection;
++	if (!PQsendQuery(conn, sql.c_str())) {
++		throw std::runtime_error("Failed to prepare COPY \"" + sql + "\": " + string(PQerrorMessage(conn)));
++	}
++	return ++connection->command_seq;
++}
++
++void PostgresConnection::EndCommandLocked(bool cancel) noexcept {
 +	if (!connection || !connection->connection) {
 +		return;
 +	}
++	connection->command_seq++;
 +	auto conn = connection->connection;
 +	if (PQtransactionStatus(conn) != PQTRANS_ACTIVE) {
 +		// no command is in flight
@@ -245,6 +333,9 @@ index 2f91230..9073016 100644
 +		if (cancel && PQgetCurrentTimeUSec() >= cancel_at) {
 +			RequestCancel(conn);
 +			cancel_at = PQgetCurrentTimeUSec() + CANCEL_AGAIN_USEC;
++		}
++		if (!PQconsumeInput(conn)) {
++			return;
 +		}
 +		if (!PQisBusy(conn)) {
 +			auto res = PQgetResult(conn);
@@ -262,8 +353,21 @@ index 2f91230..9073016 100644
 +			}
 +			char *data;
 +			int len;
-+			while ((len = PQgetCopyData(conn, &data, 1)) > 0) {
-+				PQfreemem(data);
++			while (true) {
++				while ((len = PQgetCopyData(conn, &data, 1)) > 0) {
++					PQfreemem(data);
++				}
++				if (len == 0) {
++					if (!PQconsumeInput(conn)) {
++						return;
++					}
++					len = PQgetCopyData(conn, &data, 1);
++					if (len > 0) {
++						PQfreemem(data);
++						continue;
++					}
++				}
++				break;
 +			}
 +			if (len == -1) {
 +				// the COPY has ended: its result follows
@@ -273,12 +377,16 @@ index 2f91230..9073016 100644
 +				return;
 +			}
 +		}
-+		auto ready = PQsocketPoll(PQsocket(conn), 1, 0, PQgetCurrentTimeUSec() + CANCEL_AGAIN_USEC);
++		int sock = PQsocket(conn);
++		if (sock < 0) {
++			return;
++		}
++		auto ready = PQsocketPoll(sock, 1, 0, PQgetCurrentTimeUSec() + CANCEL_AGAIN_USEC);
 +		if (ready < 0 && errno == EINTR) {
 +			// a signal the thread handled ended the wait early
 +			continue;
 +		}
-+		if (ready < 0 || (ready > 0 && !PQconsumeInput(conn))) {
++		if (ready < 0) {
 +			return;
 +		}
 +	}
@@ -287,12 +395,21 @@ index 2f91230..9073016 100644
  PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, const string &query,
                                          const PostgresParameters &params) {
  	if (PostgresConnection::DebugPrintQueries()) {
-@@ -72,6 +145,8 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
+@@ -72,6 +190,8 @@ PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, con
  
  	PGconn *conn = GetConn();
  	PGresult *res = nullptr;
 +	// Igloo: a command still in flight is one nobody reads any more
-+	EndCommand(true);
++	EndCommandLocked(true);
  
  	if (params.Empty()) {
  		res = PQexec(GetConn(), query.c_str());
+@@ -212,6 +332,8 @@ void PostgresConnection::Reset(const std::string &health_check_query) {
+ 	if (!IsOpen()) {
+ 		throw InternalException("Cannot reset a connection that is not open");
+ 	}
++	lock_guard<mutex> guard(connection->connection_lock);
++	EndCommandLocked(true);
+ 	PGconn *conn = GetConn();
+ 	auto tx_status = PQtransactionStatus(conn);
+ 	if (tx_status == PQTRANS_INTRANS || tx_status == PQTRANS_INERROR) {

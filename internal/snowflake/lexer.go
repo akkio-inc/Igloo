@@ -63,7 +63,7 @@ func lex(src string) ([]token, error) {
 			add(kSpace, i, j, "")
 			i = j
 		case strings.HasPrefix(src[i:], "--") || strings.HasPrefix(src[i:], "//"):
-			j := strings.IndexByte(src[i:], '\n')
+			j := strings.IndexAny(src[i:], "\r\n")
 			if j < 0 {
 				j = len(src) - i
 			}

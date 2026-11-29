@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cxxabi.h>
+#include <errno.h>
 #include <exception>
 #include <execinfo.h>
 #include <pthread.h>
@@ -20,7 +21,13 @@ namespace {
 void putTo(int fd, const char *s, size_t n) {
 	while (n > 0) {
 		ssize_t w = write(fd, s, n);
-		if (w <= 0) {
+		if (w < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return;
+		}
+		if (w == 0) {
 			return;
 		}
 		s += w;
