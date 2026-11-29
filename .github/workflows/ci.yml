@@ -190,10 +190,24 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+      # The federation tests read a real MySQL alongside PostgreSQL.
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: igloo_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptest"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
     env:
       # DuckDB is linked through cgo; the runner's gcc builds it.
       CGO_ENABLED: "1"
       IGLOO_TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      IGLOO_TEST_MYSQL_URL: mysql://root:test@localhost:3306/igloo_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,17 +232,19 @@ jobs:
         if: matrix.part == 'packages'
         # third_party keeps its upstream formatting.
         run: |
-          unformatted=$(gofmt -l cmd internal)
+          unformatted=$(gofmt -l cmd internal extensions)
           if [ -n "$unformatted" ]; then
             echo "::error::Run gofmt -w on these files:"
             echo "$unformatted"
             exit 1
           fi
 
-      # duckdb_arrow builds DuckDB's Arrow results, for Arrow Flight SQL.
+      # duckdb_arrow builds DuckDB's Arrow results, for Arrow Flight SQL;
+      # minicore_disabled matches the release build and leaves out Snowflake's
+      # embedded native telemetry library.
       - name: Vet
         if: matrix.part == 'packages'
-        run: go vet -tags duckdb_arrow ./...
+        run: go vet -tags duckdb_arrow,minicore_disabled ./...
 
       # Igloo's own rb extension, against the bindings' DuckDB: the engine
       # tests require it in CI (extensions/rb/build.sh, a minute).
@@ -260,16 +276,31 @@ jobs:
       # The spatial and sketch tests load the extensions the image ships.
       - name: Install DuckDB extensions
         run: |
-          go run -tags duckdb_arrow ./cmd/igloo install-extensions "$RUNNER_TEMP/duckdb-extensions"
+          go run -tags duckdb_arrow,minicore_disabled ./cmd/igloo install-extensions "$RUNNER_TEMP/duckdb-extensions"
           echo "IGLOO_TEST_EXTENSION_DIR=$RUNNER_TEMP/duckdb-extensions" >>"$GITHUB_ENV"
 
       - name: Test
         if: matrix.part == 'packages'
         run: |
-          mapfile -t packages < <(go list -tags duckdb_arrow ./... | grep -v '/internal/pgwire$')
+          mapfile -t packages < <(go list -tags duckdb_arrow,minicore_disabled ./... | grep -v '/internal/pgwire$')
           # internal/distributed alone takes over 10 minutes on these runners,
           # go test's default limit for a package.
-          go test -tags duckdb_arrow -timeout 25m "${packages[@]}"
+          go test -tags duckdb_arrow,minicore_disabled -timeout 25m "${packages[@]}"
+
+      - name: Test third_party/iceberg-go
+        if: matrix.part == 'packages'
+        run: go -C third_party/iceberg-go test ./io/gocloud/...
+
+      - name: Test (race detector)
+        if: matrix.part == 'packages'
+        run: |
+          go test -race -tags duckdb_arrow,minicore_disabled -timeout 10m \
+            ./internal/auth/... ./internal/workload/... ./internal/catalogproxy/... \
+            ./internal/filerewrite/... ./internal/incremental/... ./internal/notify/... \
+            ./internal/sharing/... ./internal/icebergrest/... ./internal/scim/... \
+            ./internal/sso/... ./internal/console/... ./internal/openlineage/... \
+            ./internal/policy/... ./internal/audit/... ./internal/config/... \
+            ./internal/sqllex/...
 
       - name: Test internal/pgwire
         if: matrix.part != 'packages'
@@ -283,13 +314,13 @@ jobs:
         run: |
           shard=${PART#pgwire }
           i=${shard%/*} n=${shard#*/}
-          tests=$(go test -tags duckdb_arrow -list '^Test' ./internal/pgwire/ | grep '^Test')
+          tests=$(go test -tags duckdb_arrow,minicore_disabled -list '^Test' ./internal/pgwire/ | grep '^Test')
           if [ "$i" -lt "$n" ]; then
             select=(-run "^($(awk -v i="$i" -v n="$n" 'NR % n == i' <<<"$tests" | paste -sd '|' -))\$")
           else
             select=(-skip "^($(awk -v n="$n" 'NR % n != 0' <<<"$tests" | paste -sd '|' -))\$")
           fi
-          go test -tags duckdb_arrow -timeout 25m -parallel 4 "${select[@]}" ./internal/pgwire/
+          go test -tags duckdb_arrow,minicore_disabled -timeout 25m -parallel 4 "${select[@]}" ./internal/pgwire/
 
   migrate:
     name: Migration report

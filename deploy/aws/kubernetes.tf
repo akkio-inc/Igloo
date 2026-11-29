@@ -8,7 +8,7 @@ resource "kubernetes_namespace_v1" "igloo" {
     name = var.namespace
     labels = {
       "app.kubernetes.io/part-of"          = "igloo"
-      "pod-security.kubernetes.io/enforce" = "baseline"
+      "pod-security.kubernetes.io/enforce" = "restricted"
       "pod-security.kubernetes.io/warn"    = "restricted"
       "pod-security.kubernetes.io/audit"   = "restricted"
     }
@@ -115,6 +115,12 @@ locals {
       var.igloo_image_repository == "" ? {} : { repository = var.igloo_image_repository },
     )
     replicaCount = var.igloo_replicas
+
+    # With one replica, a PodDisruptionBudget of minAvailable 1 would block
+    # every node drain and upgrade.
+    podDisruptionBudget = {
+      enabled = var.igloo_replicas > 1
+    }
 
     admin = {
       user           = var.admin_user
@@ -242,12 +248,17 @@ resource "helm_release" "igloo" {
 
   depends_on = [
     module.eks, # nodes and add-ons must be up before pods can schedule
+    aws_vpc_security_group_ingress_rule.db_from_nodes,
+    aws_vpc_security_group_ingress_rule.db_from_cluster,
     aws_iam_role_policy.warehouse,
+    aws_iam_role_policy.worker_warehouse,
     aws_iam_role_policy.engines_warehouse,
     aws_iam_role_policy.igloo_assume_engines,
     aws_iam_role_policy_attachment.igloo_additional,
     aws_vpc_endpoint.s3,
+    aws_s3_bucket_server_side_encryption_configuration.warehouse,
     aws_s3_bucket_policy.warehouse,
+    helm_release.cluster_autoscaler,
     time_sleep.load_balancer_cleanup,
   ]
 }

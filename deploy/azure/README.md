@@ -92,7 +92,7 @@ documented in [variables.tf](variables.tf).
 | Managed identities | `<name>-igloo`, `<name>-catalog`, `<name>-aks` | Federated credentials bind the first two to the `igloo` and `igloo-catalog` service accounts. |
 | PostgreSQL Flexible Server 17 | `B_Standard_B2s`, 32 GiB, 7-day backups, no HA | Private access only; TLS required; database `igloo`. |
 | Private DNS zone | `<name>.private.postgres.database.azure.com` | Linked to the VNet. |
-| Kubernetes namespace | `igloo` | Pod Security: `baseline` enforced, `restricted` warned. |
+| Kubernetes namespace | `igloo` | Pod Security: `restricted` enforced, warned and audited. |
 | Kubernetes Secrets | `igloo-admin`, `igloo-database`, `igloo-catalog-encryption` (+ `igloo-tls`) | Generated passwords and keys; the chart reads them by name. |
 | Helm release | `igloo` from `deploy/helm/igloo` | Skipped with `install_chart = false`; the `helm_values` output holds the values. |
 | Public IP | only with `expose_sql` | Static, so the address survives chart reinstalls. |
@@ -174,7 +174,7 @@ Igloo pod is a complete DuckDB engine and benefits more from memory than from
 cores, so Igloo nodes are memory-optimized: one `Standard_E4pds_v6` (4 vCPU,
 32 GiB, 220 GiB local NVMe disk) per pod, with the pod requesting 2 CPUs and
 24 GiB (`igloo_cpu`, `igloo_memory`) and free to use idle cores. DuckDB uses
-about 80% of the memory limit before spilling to `igloo_spill_size` of the
+about 73% of the memory limit before spilling to `igloo_spill_size` of the
 node's OS disk, which is on that NVMe disk ([Spill on local NVMe](#spill-on-local-nvme)).
 
 To change sizes, keep the pod's memory a few GiB below the node's: AKS reserves

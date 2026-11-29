@@ -72,6 +72,7 @@ locals {
       }
       duckdb       = { spillVolume = { sizeLimit = k.spill } }
       cacheVolume  = { sizeLimit = k.cache }
+      podLabels    = local.workload_identity_label
       nodeSelector = { (local.worker_node_label) = k.label }
       tolerations = concat(
         [{ key = k.taint, operator = "Equal", value = "true", effect = "NoSchedule" }],
@@ -100,7 +101,6 @@ locals {
             "azure.workload.identity/client-id" = one(azurerm_user_assigned_identity.worker[*].client_id)
           }
         }
-        podLabels = local.workload_identity_label
         large = merge(
           { enabled = var.large_worker_enabled },
           { for k, v in merge(local.worker_chart_values["large"], { pricePerHour = var.large_worker_price_per_hour, instanceType = var.large_worker_vm_size, spot = var.large_worker_spot }) : k => v if var.large_worker_enabled },

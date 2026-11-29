@@ -450,15 +450,19 @@ pass "PostgreSQL is unreachable from other pods"
 
 WORKER_PODS="app.kubernetes.io/instance=$RELEASE,app.kubernetes.io/component=worker"
 worker_replicas() { k get deployment "$FULLNAME-workers" -o jsonpath='{.spec.replicas}'; }
-# exchanges WHERE: statements that exchanged rows there, on every igloo pod.
-exchanges() {
+# server_metric_sum PREFIX: sum of matching Prometheus counter lines on every igloo pod.
+server_metric_sum() {
   local pod total=0 n
   for pod in $(k get pods --selector "$SERVER_PODS" -o jsonpath='{.items[*].status.podIP}'); do
     n=$(k exec curl-client -- curl -fsS --max-time 10 "http://$pod:8080/metrics" |
-      sed -n "s/^igloo_distributed_exchanging_queries_total{exchanges=\"$1\"} //p")
+      awk -v p="$1" 'index($1, p) == 1 { sum += $2 } END { printf "%.0f\n", sum }')
     total=$((total + ${n:-0}))
   done
   echo "$total"
+}
+# exchanges WHERE: statements that exchanged rows there, on every igloo pod.
+exchanges() {
+  server_metric_sum "igloo_distributed_exchanging_queries_total{exchanges=\"$1\"}"
 }
 # in_mode MODE QUERY: QUERY's rows with distributed execution in MODE.
 in_mode() {
@@ -479,8 +483,15 @@ join="WITH s AS (SELECT id % 200000 AS k, sum(g) AS q FROM e2e_big GROUP BY 1),
   SELECT count(*), sum(q) FROM s JOIN u ON s.k = u.k"
 want="$(in_mode off "$join")"
 before=$(exchanges local)
+ok_before=$(server_metric_sum 'igloo_distributed_queries_total{outcome="ok"}')
+fallbacks_before=$(server_metric_sum 'igloo_distributed_fallbacks_total{')
 expect_eq "a forced join on workers returns the same rows" "$(in_mode on "$join")" "$want"
 [[ "$(worker_replicas)" -ge 1 ]] || fail "the forced statement started no worker"
+ok_after=$(server_metric_sum 'igloo_distributed_queries_total{outcome="ok"}')
+fallbacks_after=$(server_metric_sum 'igloo_distributed_fallbacks_total{')
+[[ "$ok_after" -gt "$ok_before" ]] || fail "the forced join did not succeed on workers: igloo_distributed_queries_total{outcome=\"ok\"} went $ok_before -> $ok_after (fallbacks $fallbacks_before -> $fallbacks_after)"
+[[ "$fallbacks_after" -eq "$fallbacks_before" ]] || fail "the forced join fell back to a replica: igloo_distributed_fallbacks_total went $fallbacks_before -> $fallbacks_after"
+pass "workers completed the forced join without falling back (ok: $ok_before -> $ok_after, fallbacks: $fallbacks_after)"
 after=$(exchanges local)
 [[ "$after" -gt "$before" ]] || fail "its exchanges were not on the workers' disks: $before, then $after local, $(exchanges object) through object storage"
 pass "workers exchanged its rows on their disks, past the NetworkPolicy ($before, then $after)"

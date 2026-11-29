@@ -55,6 +55,37 @@ included: what the catalog, PostgreSQL and the object store accept. */}}
 {{- end }}
 {{- end -}}
 
+{{/* NetworkPolicy peers for every worker pod of the release, its pools' and
+large workers included: what the bundled object store accepts alongside igloo
+pods and the catalog. */}}
+{{- define "igloo.workerPeers" -}}
+{{- if .Values.workers.enabled }}
+- podSelector:
+    matchLabels:
+      {{- include "igloo.selectorLabels" (dict "root" . "component" "worker") | nindent 6 }}
+{{- if .Values.workers.large.enabled }}
+- podSelector:
+    matchLabels:
+      {{- include "igloo.selectorLabels" (dict "root" . "component" "worker-large") | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- range $pool := .Values.pools }}
+{{- if include "igloo.poolRunsWorkers" (list $ $pool) }}
+- podSelector:
+    matchLabels:
+      {{- include "igloo.selectorLabels" (dict "root" $ "component" (printf "pool-%s-worker" $pool.name)) | nindent 6 }}
+{{- $poolLarge := dig "workers" "large" (dict) $pool }}
+{{- $largeEnabled := $.Values.workers.large.enabled }}
+{{- if hasKey $poolLarge "enabled" -}}{{- $largeEnabled = $poolLarge.enabled -}}{{- end }}
+{{- if $largeEnabled }}
+- podSelector:
+    matchLabels:
+      {{- include "igloo.selectorLabels" (dict "root" $ "component" (printf "pool-%s-worker-large" $pool.name)) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{/*
 Refuses pools that cannot work: names must be unique, fit in Kubernetes
 names and differ from "default", the release's own pool.

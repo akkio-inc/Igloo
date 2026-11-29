@@ -60,16 +60,29 @@ fetch() {
 	git -C "$dir" -c advice.detachedHead=false checkout -q -f FETCH_HEAD
 }
 
+# Clean up any temporary fetch directories on exit so interrupted builds never
+# poison persistent caches.
+tmp_dirs=()
+cleanup() {
+	if [ "${#tmp_dirs[@]}" -gt 0 ]; then
+		rm -rf "${tmp_dirs[@]}"
+	fi
+}
+trap cleanup EXIT
+
 fetch "$cache/duckdb-iceberg-$iceberg_commit" https://github.com/duckdb/duckdb-iceberg "$iceberg_commit"
 duckdb="$cache/duckdb-$duckdb_commit"
 if [ "$(git -C "$duckdb" rev-parse HEAD 2>/dev/null)" != "$duckdb_commit" ]; then
-	git -c advice.detachedHead=false clone -q --depth 1 --branch "$duckdb_tag" https://github.com/duckdb/duckdb "$duckdb.tmp"
-	got=$(git -C "$duckdb.tmp" rev-parse HEAD)
+	tmp=$(mktemp -d "$cache/duckdb-fetch.XXXXXX")
+	tmp_dirs+=("$tmp")
+	git -c advice.detachedHead=false clone -q --depth 1 --branch "$duckdb_tag" https://github.com/duckdb/duckdb "$tmp/duckdb"
+	got=$(git -C "$tmp/duckdb" rev-parse HEAD)
 	if [ "$got" != "$duckdb_commit" ]; then
 		echo "iceberg: DuckDB $duckdb_tag is commit $got, not the pinned $duckdb_commit" >&2
 		exit 1
 	fi
-	mv "$duckdb.tmp" "$duckdb"
+	rm -rf "$duckdb"
+	mv "$tmp/duckdb" "$duckdb"
 fi
 # vcpkg reads the ports' older versions from its history.
 vcpkg="$cache/vcpkg-$vcpkg_commit"

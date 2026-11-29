@@ -49,12 +49,23 @@ one. */}}
 {{/*
 The large worker's values, as YAML: workers.large's own (resources, duckdb,
 cacheVolume, scheduling, pricePerHour, ...) in place of the workers', and
-the workers' secret, exchanges and timeouts. Read with fromYaml.
+the workers' secret, exchanges and timeouts. podLabels and podAnnotations
+merge over the workers' so workload-identity labels are preserved when
+workers.large leaves them empty. Read with fromYaml.
 */}}
 {{- define "igloo.largeWorkerValues" -}}
-{{- $w := omit .Values.workers "large" -}}
+{{- $w := deepCopy (omit .Values.workers "large") -}}
 {{- range $k, $v := .Values.workers.large -}}
-{{- if ne $k "enabled" -}}{{- $_ := set $w $k $v -}}{{- end -}}
+{{- if eq $k "enabled" -}}
+{{- else if or (eq $k "podLabels") (eq $k "podAnnotations") -}}
+{{- $merged := deepCopy (get $w $k | default dict) -}}
+{{- range $mk, $mv := ($v | default dict) -}}
+{{- $_ := set $merged $mk $mv -}}
+{{- end -}}
+{{- $_ := set $w $k $merged -}}
+{{- else -}}
+{{- $_ := set $w $k $v -}}
+{{- end -}}
 {{- end -}}
 {{- toYaml $w -}}
 {{- end -}}

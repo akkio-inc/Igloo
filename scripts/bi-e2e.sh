@@ -8,13 +8,17 @@
 # request (.github/workflows/bi-tools.yml). Removes everything afterwards
 # unless KEEP_BI_E2E=1. The tools reach Igloo over the stack's network, so
 # its ports are published on free ones Docker picks; with BI_E2E_PROJECT,
-# several runs can share a Docker host.
+# several runs can share a Docker host; E2E_IMAGE tests an image built already
+# instead of building one.
 #
 #   scripts/bi-e2e.sh [metabase] [superset] [npgsql]   (default: all three)
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 project="${BI_E2E_PROJECT:-igloo-bi-e2e}"
+image="${E2E_IMAGE:-$project:dev}"
+build=--build
+[ -z "${E2E_IMAGE:-}" ] || build=--no-build
 metabase_image=metabase/metabase:v0.64.2.7
 superset_image=apache/superset:6.1.0
 dotnet_image=mcr.microsoft.com/dotnet/sdk:10.0
@@ -55,10 +59,10 @@ wants() { [[ " ${tools[*]} " == *" $1 "* ]]; }
 "$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
 # The ports the stack publishes (not, say, IGLOO_SMTP_PORT, which Igloo reads).
 sed -i.bak -E -e "s/^(IGLOO_((HTTP|CONSOLE|FLIGHT|ICEBERG|SHARING)_)?PORT)=.*/\1=0/" \
-  -e "s/^IGLOO_IMAGE=.*/IGLOO_IMAGE=$project:dev/" "$env_file"
+  -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
 
 echo "starting the stack"
-compose up -d --build --wait --wait-timeout 300 >/dev/null
+compose up -d "$build" --wait --wait-timeout 300 >/dev/null
 # Start the BI tools while the data loads: they take a minute or two.
 if wants metabase; then
   docker run -d --name "$project-metabase" --network "$network" --network-alias metabase -e MB_CHECK_FOR_UPDATES=false \

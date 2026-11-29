@@ -61,6 +61,7 @@ services:
       IGLOO_TLS_CERT_FILE: ${IGLOO_TLS_CERT_FILE:-}
       IGLOO_TLS_KEY_FILE: ${IGLOO_TLS_KEY_FILE:-}
       IGLOO_LOG_FORMAT: ${IGLOO_LOG_FORMAT:-text}
+      IGLOO_MAINTENANCE: ${IGLOO_MAINTENANCE:-true}
       IGLOO_SNAPSHOT_RETENTION: ${IGLOO_SNAPSHOT_RETENTION:-7d}
       IGLOO_MAINTENANCE_INTERVAL: ${IGLOO_MAINTENANCE_INTERVAL:-1h}
       IGLOO_MAINTENANCE_MEMORY: ${IGLOO_MAINTENANCE_MEMORY:-}
@@ -196,6 +197,7 @@ services:
   # catalog through Igloo's port 8181 instead.
   lakekeeper:
     image: quay.io/lakekeeper/catalog:v0.15.1
+    user: "65532:65532"
     restart: unless-stopped
     command: ["serve"]
     environment: *catalog-env
@@ -210,6 +212,7 @@ services:
 
   catalog-migrate:
     image: quay.io/lakekeeper/catalog:v0.15.1
+    user: "65532:65532"
     command: ["migrate"]
     environment: *catalog-env
     depends_on:
@@ -262,17 +265,22 @@ services:
       - |
         set -eu
         url="http://storage:9000/$$S3_BUCKET"
-        auth="--aws-sigv4 aws:amz:$$S3_REGION:s3 --user $$S3_ACCESS_KEY_ID:$$S3_SECRET_ACCESS_KEY"
-        if curl -fs -o /dev/null -I $$auth "$$url"; then
+        sigv4="aws:amz:$$S3_REGION:s3"
+        s3_curl() {
+          printf 'user = "%s:%s"\n' "$$S3_ACCESS_KEY_ID" "$$S3_SECRET_ACCESS_KEY" |
+            curl -q -K - --aws-sigv4 "$$sigv4" "$$@"
+        }
+        if s3_curl -fs -o /dev/null -I "$$url"; then
           echo "bucket $$S3_BUCKET exists"
         else
-          curl -fsS -X PUT $$auth "$$url" && echo "created bucket $$S3_BUCKET"
+          s3_curl -fsS -X PUT "$$url" && echo "created bucket $$S3_BUCKET"
         fi
         # What a stopped write had uploaded can be recovered, and so holds its
-        # rows: Igloo aborts what it can see to, and this the rest.
-        rule='<LifecycleConfiguration><Rule><ID>abort-incomplete-multipart-uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>'
-        curl -fsS -X PUT $$auth -H 'Content-Type: application/xml' --data-binary "$$rule" "$$url?lifecycle" \
-          && echo "set the bucket's lifecycle rule" || echo "could not set the bucket's lifecycle rule; see docs/privacy.md"
+        # rows: Igloo aborts what it can see to, and this the rest. Also expire
+        # leftover shuffle files under warehouse/_igloo_shuffle/ after a day.
+        rule='<LifecycleConfiguration><Rule><ID>abort-incomplete-multipart-uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule><Rule><ID>expire-shuffle</ID><Filter><Prefix>warehouse/_igloo_shuffle/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>'
+        s3_curl -fsS -X PUT -H 'Content-Type: application/xml' --data-binary "$$rule" "$$url?lifecycle" \
+          && echo "set the bucket's lifecycle rules" || echo "could not set the bucket's lifecycle rules; see docs/privacy.md"
     environment:
       S3_BUCKET: ${S3_BUCKET}
       S3_REGION: ${S3_REGION}

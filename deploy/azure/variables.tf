@@ -479,9 +479,14 @@ variable "image_repository" {
 }
 
 variable "image_tag" {
-  description = "Igloo image tag. Empty uses the chart's appVersion."
+  description = "Igloo image tag or sha256 digest. Empty uses the chart's appVersion."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.image_tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.image_tag)) || can(regex("^sha256:[0-9a-f]{64}$", var.image_tag))
+    error_message = "image_tag must be empty, a valid container image tag, or a sha256 digest (sha256:<64 hex characters>)."
+  }
 }
 
 variable "replica_count" {
@@ -529,7 +534,7 @@ variable "igloo_cpu" {
 }
 
 variable "igloo_memory" {
-  description = "Memory request and limit of each Igloo pod. DuckDB uses about 80% of it before spilling to disk. The default fits one pod on each 32 GiB default node."
+  description = "Memory request and limit of each Igloo pod. DuckDB uses about 73% of it before spilling to disk. The default fits one pod on each 32 GiB default node."
   type        = string
   default     = "24Gi"
 
@@ -611,7 +616,7 @@ variable "tls_private_key_pem" {
 # ---------------------------------------------------------------------------
 
 variable "workers_enabled" {
-  description = "Add autoscaling node pools for distributed-execution workers, from zero nodes, and turn workers on in the chart. Also sets the cluster autoscaler's expander to priority. Off by default, so existing deployments are unchanged."
+  description = "Add autoscaling node pools for distributed-execution workers, from zero nodes, and turn workers on in the chart. Also sets the cluster autoscaler's expander to priority. On by default; worker node pools stay at zero nodes until a statement needs workers."
   type        = bool
   default     = true
 }

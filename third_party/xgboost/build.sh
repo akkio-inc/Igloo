@@ -38,18 +38,31 @@ out=$(readlink -f "$out")
 # cache).
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 
+# Clean up any temporary fetch directories on exit so interrupted builds never
+# poison persistent caches.
+tmp_dirs=()
+cleanup() {
+	if [ "${#tmp_dirs[@]}" -gt 0 ]; then
+		rm -rf "${tmp_dirs[@]}"
+	fi
+}
+trap cleanup EXIT
+
 src="$cache/src-$version"
 if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$commit" ]; then
-	git -c advice.detachedHead=false clone -q --depth 1 --branch "v$version" https://github.com/dmlc/xgboost "$src.tmp.$$"
-	got=$(git -C "$src.tmp.$$" rev-parse HEAD)
+	tmp=$(mktemp -d "$cache/src-fetch.XXXXXX")
+	tmp_dirs+=("$tmp")
+	git -c advice.detachedHead=false clone -q --depth 1 --branch "v$version" https://github.com/dmlc/xgboost "$tmp/src"
+	got=$(git -C "$tmp/src" rev-parse HEAD)
 	if [ "$got" != "$commit" ]; then
 		echo "xgboost: v$version is commit $got, not the pinned $commit" >&2
 		exit 1
 	fi
 	# dmlc-core, at the commit the release names; the other submodule is
 	# for CUDA builds.
-	git -C "$src.tmp.$$" submodule update -q --init --depth 1 dmlc-core
-	mv "$src.tmp.$$" "$src"
+	git -C "$tmp/src" submodule update -q --init --depth 1 dmlc-core
+	rm -rf "$src"
+	mv "$tmp/src" "$src"
 fi
 
 openmp=ON

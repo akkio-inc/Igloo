@@ -227,3 +227,12 @@ run "rejects_worker_spill_outside_gi" {
   }
   expect_failures = [var.workers_spill_size]
 }
+
+run "rejects_ephemeral_storage_above_autopilot_boot_cap" {
+  command = plan
+  variables {
+    spill_size       = "80Gi"
+    igloo_cache_size = "50Gi"
+  }
+  expect_failures = [var.igloo_cache_size]
+}

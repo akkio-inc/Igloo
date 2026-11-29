@@ -76,13 +76,22 @@ run "defaults" {
   }
 
   assert {
-    condition     = google_storage_bucket.warehouse.versioning[0].enabled == false && length(google_storage_bucket.warehouse.lifecycle_rule) == 1
-    error_message = "Versioning is off by default, with no lifecycle rule for old versions."
+    condition     = google_storage_bucket.warehouse.versioning[0].enabled == false && length(google_storage_bucket.warehouse.lifecycle_rule) == 2
+    error_message = "Versioning is off by default, with only multipart-abort and shuffle-expiry lifecycle rules."
   }
 
   assert {
     condition     = one(google_storage_bucket.warehouse.lifecycle_rule[0].action).type == "AbortIncompleteMultipartUpload" && one(google_storage_bucket.warehouse.lifecycle_rule[0].condition).age == 1
     error_message = "Unfinished uploads hold rows, so a rule aborts them after a day."
+  }
+
+  assert {
+    condition = (
+      one(google_storage_bucket.warehouse.lifecycle_rule[1].action).type == "Delete" &&
+      one(google_storage_bucket.warehouse.lifecycle_rule[1].condition).age == 1 &&
+      one(google_storage_bucket.warehouse.lifecycle_rule[1].condition).matches_prefix == tolist(["warehouse/_igloo_shuffle/"])
+    )
+    error_message = "Leftover shuffle files under warehouse/_igloo_shuffle/ must be deleted after a day."
   }
 
   assert {
@@ -336,10 +345,13 @@ run "defaults" {
       yamldecode(helm_release.igloo[0].values[0]).replicaCount == 2 &&
       yamldecode(helm_release.igloo[0].values[0]).resources.requests.cpu == "2" &&
       yamldecode(helm_release.igloo[0].values[0]).resources.requests.memory == "8Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "50Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "50Gi"
+      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "101Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "101Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "50Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).cacheVolume.sizeLimit == "50Gi" &&
+      kubernetes_namespace_v1.igloo.metadata[0].labels["pod-security.kubernetes.io/enforce"] == "restricted"
     )
-    error_message = "Default sizing is 2 replicas of 2 CPU / 8Gi with a 50Gi spill volume."
+    error_message = "Default sizing is 2 replicas of 2 CPU / 8Gi with 50Gi spill, 50Gi cache, 101Gi ephemeral storage and restricted PSA."
   }
 
   assert {
@@ -642,11 +654,12 @@ run "spill_on_local_ssd" {
 
   assert {
     condition = (
-      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "200Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "200Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "200Gi"
+      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "251Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "251Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "200Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).cacheVolume.sizeLimit == "50Gi"
     )
-    error_message = "The spill volume and the ephemeral-storage request must both be spill_size."
+    error_message = "Ephemeral storage must equal spill_size + igloo_cache_size + 1Gi."
   }
 }
 
@@ -717,7 +730,7 @@ run "production_options" {
   assert {
     condition = (
       google_storage_bucket.warehouse.versioning[0].enabled &&
-      length(google_storage_bucket.warehouse.lifecycle_rule) == 2
+      length(google_storage_bucket.warehouse.lifecycle_rule) == 3
     )
     error_message = "Versioning must be on, with a rule expiring old versions."
   }
@@ -765,10 +778,14 @@ run "single_replica" {
 
   variables {
     replica_count = 1
+    image_tag     = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   }
 
   assert {
-    condition     = yamldecode(helm_release.igloo[0].values[0]).podDisruptionBudget.enabled == false
-    error_message = "A single replica must not get a PodDisruptionBudget that blocks node drains."
+    condition = (
+      yamldecode(helm_release.igloo[0].values[0]).podDisruptionBudget.enabled == false &&
+      yamldecode(helm_release.igloo[0].values[0]).image.tag == "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    error_message = "A single replica must not get a PodDisruptionBudget that blocks node drains, and sha256 digests must be accepted."
   }
 }

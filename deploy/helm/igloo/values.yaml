@@ -506,8 +506,9 @@ workers:
   # memory, no spill, price) is about as fast as the fastest option and
   # cheaper. It starts at zero pods; igloo starts it when it picks it and
   # stops it when idle, as the other workers. Needs workers.enabled, and
-  # shares the workers' secret, exchanges and timeouts; everything below is
-  # its own, not taken from the workers'. Give it a node pool of its own
+  # shares the workers' secret, exchanges and timeouts; podLabels and
+  # podAnnotations merge over the workers', and everything else below is its
+  # own, not taken from the workers'. Give it a node pool of its own
   # with a minimum size of zero (nodeSelector, tolerations).
   large:
     enabled: false
@@ -553,8 +554,9 @@ metrics:
 
 # Ingress rules only; egress is not restricted (pods need DNS, PostgreSQL,
 # object storage and cloud identity endpoints). Lakekeeper accepts connections
-# only from igloo pods, the bundled PostgreSQL and object store only from igloo
-# and Lakekeeper pods (and the store from objectStorageFrom).
+# only from igloo pods, the bundled PostgreSQL only from igloo and Lakekeeper
+# pods, and the bundled object store only from igloo, worker and Lakekeeper
+# pods (plus objectStorageFrom).
 networkPolicy:
   enabled: true
   # NetworkPolicy peers allowed to reach the SQL, console and Iceberg REST

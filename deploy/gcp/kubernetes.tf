@@ -4,8 +4,11 @@ resource "kubernetes_namespace_v1" "igloo" {
   metadata {
     name = var.namespace
     labels = {
-      "app.kubernetes.io/part-of"    = "igloo"
-      "app.kubernetes.io/managed-by" = "opentofu"
+      "app.kubernetes.io/part-of"          = "igloo"
+      "app.kubernetes.io/managed-by"       = "opentofu"
+      "pod-security.kubernetes.io/enforce" = "restricted"
+      "pod-security.kubernetes.io/warn"    = "restricted"
+      "pod-security.kubernetes.io/audit"   = "restricted"
     }
   }
 
