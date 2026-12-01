@@ -195,7 +195,7 @@ def _report(args, out, now, pricing, f, src, dialect, ex, shapes, igloo, version
         found = igloo.conn().execute("SELECT 1 FROM information_schema.schemata WHERE catalog_name = %s AND "
                                      "schema_name = %s", scratch).fetchone()
         if not found:
-            igloo.conn().execute(f"CREATE SCHEMA {inventory.qualified(scratch)}")
+            igloo.conn().execute(f"CREATE SCHEMA IF NOT EXISTS {inventory.qualified(scratch)}")
     results, chosen, coverages = replay.plan(shapes, mapper, settings, args.sample, args.sample_by, args.seed)
     log(f"replaying {len(chosen)} shapes on Igloo")
     with open(out / "replay.jsonl", "w") as rf:
@@ -270,15 +270,16 @@ def _compare_on_source(args, src, chosen, results, uses_by_key):
         # The re-run may take as long as the budget allows, and that is its
         # timeout, so the budget holds even if it runs longer than before.
         allowed = src.meter.seconds_within(budget, args.timeout)
+        timeout = int(allowed) if allowed is not None else 0
         expect = (s.elapsed_ms_median or 1000) / 1000
-        if allowed is None or allowed < expect:
+        if timeout < max(1, expect):
             why = (f"the cost of {src.name}'s warehouse ({src.warehouse.get('size')}) is not in the pricing file"
                    if allowed is None else f"would pass --source-budget {budget:g} {src.unit}")
             r.comparison["rerun"] = {"method": "re-run on the source", "verdict": "not compared",
                                      "explained_by": [], "notes": [why]}
             continue
         before = src.meter.comparison_cost() or 0.0
-        rr: Rerun = src.rerun(s, max(1, int(allowed)), args.max_compare_rows)
+        rr: Rerun = src.rerun(s, timeout, args.max_compare_rows)
         rr.cost = (src.meter.comparison_cost() or 0.0) - before
         r.comparison["rerun"] = replay.rerun_check(s, b, rr, uses_by_key)
         log(f"  compared {s.id} on {args.source}: {r.comparison['rerun']['verdict']}")

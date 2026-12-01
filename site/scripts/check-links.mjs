@@ -5,8 +5,7 @@
 //   file in dist/, and every #anchor to an id on the target page.
 // - Links to this repository on GitHub (blob, tree and edit URLs on main),
 //   which the docs use for code and scripts, must name a path that exists in
-//   the repository. The repository is private until 1.0, so these are checked
-//   against the checkout rather than fetched.
+//   the repository. These are checked against the local checkout.
 // - Other external links are not fetched.
 // - Until SITE_PUBLIC=1, every page must carry the noindex meta tag and
 //   robots.txt must disallow everything.
@@ -29,10 +28,10 @@ function walk(dir) {
 	});
 }
 
-/** HTML with code, scripts and styles removed, so text in them is not read as markup. */
+/** HTML with script, style and code contents removed, preserving script src attributes. */
 function markupOnly(html) {
 	return html
-		.replace(/<script\b[\s\S]*?<\/script>/gi, '')
+		.replace(/(<script\b[^>]*>)[\s\S]*?(<\/script>)/gi, '$1$2')
 		.replace(/<style\b[\s\S]*?<\/style>/gi, '')
 		.replace(/<pre\b[\s\S]*?<\/pre>/gi, '<pre></pre>')
 		.replace(/<code\b[\s\S]*?<\/code>/gi, '<code></code>');

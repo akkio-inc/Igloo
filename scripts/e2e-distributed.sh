@@ -244,7 +244,7 @@ if [ "$(cat "$work/slow")" = "$want" ]; then
 else
   fail "after a worker died: [$(cat "$work/slow")], want [$want]"
 fi
-if compose logs --no-color igloo | grep -q "trying another"; then
+if compose logs --no-color igloo | grep "trying another" >/dev/null; then
   pass "the dead worker's share ran on another worker"
 else
   echo "        (the worker finished its share before it was killed)"
@@ -264,8 +264,8 @@ docker run -d --rm --name "$gone" --network "$network" -e PGPASSWORD="$admin_pas
 sleep 3
 docker kill "$gone" >/dev/null 2>&1 || true
 deadline=$((SECONDS + 15))
-until compose logs --no-color igloo 2>/dev/null | grep -q "a client went away" || [ "$SECONDS" -ge "$deadline" ]; do sleep 1; done
-if compose logs --no-color igloo 2>/dev/null | grep -q "a client went away"; then
+until compose logs --no-color igloo 2>/dev/null | grep "a client went away" >/dev/null || [ "$SECONDS" -ge "$deadline" ]; do sleep 1; done
+if compose logs --no-color igloo 2>/dev/null | grep "a client went away" >/dev/null; then
   pass "a client killed mid-statement has its statement canceled"
 else
   fail "a client killed mid-statement: its statement was not canceled within 15 s"
@@ -500,13 +500,13 @@ check_distributed "a join of two common table expressions" relations "WITH s AS 
   SELECT count(*), sum(q), sum(sups) FROM s JOIN u ON s.k = u.k"
 
 # Every statement deletes what it exchanged through object storage.
-if compose logs --no-color igloo | grep -q "could not remove exchanged rows"; then
+if compose logs --no-color igloo | grep "could not remove exchanged rows" >/dev/null; then
   fail "exchanged rows were left in object storage: $(compose logs --no-color igloo | grep -m1 "could not remove exchanged rows")"
 else
   pass "statements removed what they exchanged"
 fi
 # A task writes at most one file per partition of an exchange.
-if compose logs --no-color igloo | grep -q "more files than its tasks times its partitions"; then
+if compose logs --no-color igloo | grep "more files than its tasks times its partitions" >/dev/null; then
   fail "an exchange had too many files: $(compose logs --no-color igloo | grep -m1 "more files than its tasks times its partitions")"
 else
   pass "every exchange held at most a file per task and partition"
@@ -682,7 +682,7 @@ s3_uploads() {
     "http://storage:9000/$(grep '^S3_BUCKET=' "$env_file" | cut -d= -f2)?uploads&prefix=warehouse/"
 }
 deadline=$((SECONDS + 90))
-until ! s3_uploads | grep -q '<Key>[^<]*igloo-write-' || [ "$SECONDS" -ge "$deadline" ]; do
+until { got="$(s3_uploads)" && ! grep -q '<Key>[^<]*igloo-write-' <<<"$got"; } || [ "$SECONDS" -ge "$deadline" ]; do
   sleep 3
 done
 got="$(s3_uploads)"

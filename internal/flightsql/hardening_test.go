@@ -20,6 +20,41 @@ import (
 	"github.com/akkio-inc/igloo/internal/auth"
 )
 
+func TestCancelUnfetchedWhileSessionBusy(t *testing.T) {
+	ts := startServer(t, Options{})
+	user, err := ts.users.Get(context.Background(), "igloo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	es, err := ts.sql.OpenEmbedded(context.Background(), user, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer es.Close() //nolint:errcheck
+	sess := &session{es: es, busy: make(chan struct{}, 1), done: make(chan struct{}), stmts: make(map[string]*statement)}
+	if err := sess.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st, handle, err := sess.prepare(context.Background(), "SELECT $1::INTEGER", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, canceled := sess.cancel(string(handle)); !canceled {
+		t.Fatal("cancel did not remove the unfetched statement")
+	}
+	if _, _, ok := sess.lookup(handle); ok || len(sess.pendingClose) != 1 {
+		t.Fatal("canceled statement was not queued for close")
+	}
+	sess.release()
+	if len(sess.pendingClose) != 0 {
+		t.Fatal("release did not drain canceled statements")
+	}
+	params, err := st.ps.ParamArrowSchema()
+	if err != nil || params.NumFields() != 0 {
+		t.Fatalf("canceled statement remains open: schema %v, error %v", params, err)
+	}
+}
+
 // Racing GetFlightInfoPreparedStatement (which executes no-row DML statements
 // immediately) against ClosePreparedStatement on the server must never panic
 // or use a closed prepared statement, because lookup runs inside sess.acquire(ctx).

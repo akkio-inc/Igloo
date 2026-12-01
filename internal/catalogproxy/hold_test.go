@@ -140,3 +140,21 @@ func TestCommitHoldOfAnotherTable(t *testing.T) {
 		t.Errorf("snapshots %v", got)
 	}
 }
+
+func TestMultiTableCommitChecksEachRefreshHold(t *testing.T) {
+	e := newEnv(t)
+	first := e.proxy.HoldCommit([]string{"public"}, "other", "/first")
+	defer first.Release()
+	second := e.proxy.HoldCommit([]string{"public"}, "t", "/second")
+	defer second.Release()
+	second.Arm(10)
+	path, body := e.heldCommit("transaction", 1, 10)
+	body = strings.Replace(body, `"table-changes": [`, `"table-changes": [{"identifier": {"namespace": ["public"], "name": "other"}}, `, 1)
+	status, response := e.do(t, http.MethodPost, path, body)
+	if status != http.StatusConflict || !strings.Contains(response, "a refresh is replacing") {
+		t.Fatalf("multi-table commit: got %d %s, want refresh conflict", status, response)
+	}
+	if _, ok := second.Taken(); ok {
+		t.Fatal("a multi-table commit must not be captured by a refresh")
+	}
+}

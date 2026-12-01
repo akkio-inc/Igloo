@@ -104,13 +104,15 @@ def load_queries(suite: str, platform: str) -> list[tuple[str, str]]:
 def run_query(conn, sql: str) -> tuple[float, int, str | None]:
     """Runs sql; returns client seconds, rows and the server's query id."""
     cur = conn.cursor()
-    start = time.perf_counter()
-    cur.execute(sql)
-    rows = cur.fetchall()
-    elapsed = time.perf_counter() - start
-    query_id = getattr(cur, "sfqid", None) or getattr(cur, "query_id", None)
-    cur.close()
-    return elapsed, len(rows), query_id
+    try:
+        start = time.perf_counter()
+        cur.execute(sql)
+        rows = cur.fetchall()
+        elapsed = time.perf_counter() - start
+        query_id = getattr(cur, "sfqid", None) or getattr(cur, "query_id", None)
+        return elapsed, len(rows), query_id
+    finally:
+        cur.close()
 
 
 def server_seconds(conn, platform: str, query_ids: list[str]) -> dict[str, float]:
@@ -196,9 +198,13 @@ def main() -> None:
                    help="Igloo only: the client connects through the scale-to-zero gateway to a stopped machine, "
                         "so the connect time is the time to resume")
     args = p.parse_args()
+    queries = load_queries(args.suite, args.platform)
+    if not queries:
+        p.error(f"no SQL queries found in suite {args.suite!r}")
 
     # Through Igloo's scale-to-zero gateway, connecting to a stopped
     # machine includes starting it: this is the resume time.
+    started = datetime.datetime.now(datetime.timezone.utc)
     start = time.perf_counter()
     conn, setup = connect(args.platform)
     cur = conn.cursor()
@@ -219,7 +225,7 @@ def main() -> None:
         variant["result_cache"] = igloo_result_cache(conn)
 
     results = []
-    for name, sql in load_queries(args.suite, args.platform):
+    for name, sql in queries:
         entry = {"query": name, "cold": None, "warm": [], "rows": None, "error": None, "ids": []}
         try:
             entry["cold"], entry["rows"], qid = run_query(conn, sql)
@@ -262,7 +268,7 @@ def main() -> None:
         "scale_to_zero": args.scale_to_zero,
         "storage": args.storage,
         **variant,
-        "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "started": started.isoformat(timespec="seconds"),
         "queries": results,
     }, indent=2) + "\n")
     print(f"wrote {out}")

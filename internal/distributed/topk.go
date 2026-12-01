@@ -575,6 +575,9 @@ func (a *aggregation) ownTopK() {
 	for _, part := range []any{sel["select_list"], sel["modifiers"]} {
 		other := false
 		walk(part, func(n node) bool {
+			if other {
+				return false
+			}
 			if str(n["class"]) == "WINDOW" {
 				k, ok := windowKey(n)
 				other = !ok || k != key
