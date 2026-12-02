@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -999,13 +1000,13 @@ func parseAISetting(sess *session, name, value string) (func(), error) {
 		return func() { sess.aiMaxCalls = n }, nil
 	case "ai_max_cost_usd":
 		f, err := strconv.ParseFloat(value, 64)
-		if err != nil || f <= 0 {
+		if err != nil || f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 			return invalid("ai_max_cost_usd takes an amount in US dollars above 0; a session can lower its role's cap, not lift it")
 		}
 		return func() { sess.aiMaxCost = f }, nil
 	}
 	f, err := strconv.ParseFloat(value, 64)
-	if err != nil || f <= 0 || f >= 1 {
+	if err != nil || f <= 0 || f >= 1 || math.IsNaN(f) || math.IsInf(f, 0) {
 		return invalid("ai_decision_threshold takes a probability between 0 and 1")
 	}
 	return func() { sess.aiThreshold = f }, nil

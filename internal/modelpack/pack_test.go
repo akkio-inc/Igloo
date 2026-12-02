@@ -96,6 +96,25 @@ func TestInstallAndLoad(t *testing.T) {
 	}
 }
 
+func TestVerifyRejectsPathsOutsidePack(t *testing.T) {
+	s := newServer(t, map[string][]byte{})
+	m := testManifest(s, "tiny-test")
+	root := t.TempDir()
+	if _, err := Install(context.Background(), root, m, Source{Client: s.srv.Client()}); err != nil {
+		t.Fatal(err)
+	}
+	packDir := filepath.Join(root, "pack")
+	if err := os.Mkdir(packDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Open(packDir).Verify("../tiny-test"); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("Verify outside the pack: got %v, want ErrNotInstalled", err)
+	}
+	if err := Open(root).Verify("tiny-test"); err != nil {
+		t.Fatalf("Verify installed model: %v", err)
+	}
+}
+
 func TestInstallChecksFiles(t *testing.T) {
 	t.Parallel()
 	s := newServer(t, map[string][]byte{})

@@ -72,6 +72,9 @@ func TestTopK(t *testing.T) {
 			QUALIFY rank() OVER (PARTITION BY m ORDER BY count(*) DESC) <= 2 ORDER BY m, c DESC, v`, true},
 		{"own qualify beside a window", `SELECT l_shipmode AS m, l_partkey % 50 AS v, count(*) AS c, sum(count(*)) OVER (PARTITION BY l_shipmode) AS t
 			FROM lineitem GROUP BY 1, 2 QUALIFY rank() OVER (PARTITION BY m ORDER BY count(*) DESC) <= 2 ORDER BY m, c DESC, v`, false},
+		{"own qualify through a later window alias", `SELECT l_shipmode AS m, l_partkey % 50 AS v, count(*) AS c,
+			sum(count(*)) OVER (PARTITION BY l_shipmode) AS t, rank() OVER (PARTITION BY m ORDER BY c DESC) AS r
+			FROM lineitem GROUP BY 1, 2 QUALIFY r <= 2 ORDER BY m, c DESC, v`, false},
 	}
 	for _, mode := range []string{aggByGroup, ""} {
 		h.co.aggregation = mode

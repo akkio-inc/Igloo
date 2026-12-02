@@ -119,7 +119,7 @@ docker run -d --name "$trino" --network "$network" -e ICEBERG_URI=http://igloo:8
   -e IGLOO_CREDENTIAL=tia:tia-password-1 -e READER_CREDENTIAL=rae:rae-password-1 -e S3_ENDPOINT=http://storage:9000 \
   -v "$root/scripts/clients/trino:/etc/trino/catalog:ro" "$trino_image" >/dev/null
 deadline=$((SECONDS + 300))
-until docker logs "$trino" 2>&1 | grep -q "SERVER STARTED"; do
+until docker logs "$trino" 2>&1 | grep "SERVER STARTED" >/dev/null; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     fail "Trino did not start: $(docker logs "$trino" 2>&1 | tail -5)"
     exit 1

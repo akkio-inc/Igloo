@@ -67,6 +67,7 @@ class Match:
 class Mapper:
     def __init__(self, tables: list[IglooTable], lake: str, rules: list[Rule]):
         self.tables = {t.key: t for t in tables}
+        self._namespaces = {key[:2] for key in self.tables}
         self.lake = lake.lower()
         self.rules = rules
 
@@ -98,12 +99,12 @@ class Mapper:
                 # does not have, where the connection attaches only some:
                 # SET search_path to one fails, and the statement with it,
                 # though its own tables may all be named in full.
-                if not any(k[:2] == target[:2] for k in self.tables):
+                if target[:2] not in self._namespaces:
                     return None
                 return f"{target[0]}.{target[1]}"
-        if any(k[0] == self.lake and k[1] == schema.lower() for k in self.tables):
+        if (self.lake, probe[1]) in self._namespaces:
             return f"{self.lake}.{schema.lower()}"
-        if any(k[0] == db.lower() and k[1] == schema.lower() for k in self.tables):
+        if probe[:2] in self._namespaces:
             return f"{db.lower()}.{schema.lower()}"
         return None
 

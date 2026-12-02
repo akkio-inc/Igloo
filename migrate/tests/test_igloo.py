@@ -92,6 +92,33 @@ class _FakeConn:
 
 
 class IglooTest(unittest.TestCase):
+    def test_tables_on_custom_catalog_with_no_managed_tables(self):
+        conn = mock.Mock()
+        managed = mock.Mock()
+        managed.fetchall.return_value = []
+        current = mock.Mock()
+        current.fetchone.return_value = ("warehouse",)
+        visible = mock.Mock()
+        visible.fetchall.return_value = [("warehouse", "public", "view_a"), ("crm", "public", "customers")]
+
+        def execute(sql):
+            if "FROM igloo.tables" in sql:
+                return managed
+            if sql == "SELECT current_database()":
+                return current
+            if "FROM information_schema.tables" in sql:
+                return visible
+            self.fail(f"unexpected query: {sql}")
+
+        conn.execute.side_effect = execute
+        conn.closed = conn.broken = False
+        ig = Igloo("host=localhost", timeout=30)
+        ig.conns[None] = conn
+        tables, lake = ig.tables()
+
+        self.assertEqual(lake, "warehouse")
+        self.assertEqual({t.name: t.kind for t in tables}, {"view_a": "mirrored", "customers": "connection"})
+
     def test_fetchmany_is_capped_at_max_rows_plus_one(self):
         rows = [(i,) for i in range(500)]
         conn = _FakeConn(rows_by_query={"SELECT x FROM big": (["x"], rows)})

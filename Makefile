@@ -78,10 +78,10 @@ load-tpch: ## Load TPC-H data (SF=1 by default; make load-tpch SF=10)
 	$(COMPOSE) run --rm -T psql -v ON_ERROR_STOP=1 -v sf=$(or $(SF),1) -f /sql/load-tpch.sql
 
 tpch: ## Time the 22 TPC-H queries
-	@{ printf '%s\n' '\timing on' '\o /dev/null'; \
+	@timings=$$({ printf '%s\n' '\timing on' '\o /dev/null'; \
 	  for q in $$(seq 1 22); do printf '%s\n' "\\echo Q$$q" "PRAGMA tpch($$q);"; done; } \
-	  | $(COMPOSE) run --rm -T psql -X -v ON_ERROR_STOP=1 2>/dev/null \
-	  | grep -v '^Timing is' | paste - - | awk '{printf "%-4s %9s ms\n", $$1, $$3}'
+	  | $(COMPOSE) run --rm -T psql -X -v ON_ERROR_STOP=1) || exit $$?; \
+	  printf '%s\n' "$$timings" | grep -v '^Timing is' | paste - - | awk '{printf "%-4s %9s ms\n", $$1, $$3}'
 
 # The website runs as you, so site/node_modules and site/dist are yours; npm's
 # download cache stays in site/.npm between runs. SITE_PUBLIC and SITE_URL are

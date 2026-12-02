@@ -297,19 +297,21 @@ func (h *handler) CancelFlightInfo(ctx context.Context, req *flight.CancelFlight
 // session, which is busy running the statement it may cancel.
 func (sess *session) cancel(handle string) (*statement, bool) {
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	if sess.running != nil && sess.runningHandle == handle {
-		return sess.running, sess.es.Cancel()
+		st, canceled := sess.running, sess.es.Cancel()
+		sess.mu.Unlock()
+		return st, canceled
 	}
 	st, ok := sess.stmts[handle]
 	if !ok || !st.once {
+		sess.mu.Unlock()
 		return st, false
 	}
 	sess.forget(handle)
-	// Release it now if the session is free; otherwise it goes when the
-	// session ends.
-	if sess.tryAcquire() {
-		_ = st.ps.Close()
+	sess.pendingClose = append(sess.pendingClose, st)
+	acquired := sess.tryAcquire()
+	sess.mu.Unlock()
+	if acquired {
 		sess.release()
 	}
 	return st, true

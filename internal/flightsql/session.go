@@ -128,6 +128,8 @@ type session struct {
 	// unfetched are the handles of queries waiting for DoGet, oldest
 	// first.
 	unfetched []string
+	// pendingClose holds canceled statements until the session is available.
+	pendingClose []*statement
 	// running is the query DoGet is running now, and runningHandle its
 	// handle, for CancelFlightInfo.
 	running       *statement
@@ -330,7 +332,17 @@ func (sess *session) tryAcquire() bool {
 	}
 }
 
-func (sess *session) release() { <-sess.busy }
+func (sess *session) release() {
+	// Keep mu until releasing busy: a concurrent cancellation must either
+	// join this drain or acquire the now-free session and drain itself.
+	sess.mu.Lock()
+	for _, st := range sess.pendingClose {
+		_ = st.ps.Close()
+	}
+	sess.pendingClose = nil
+	<-sess.busy
+	sess.mu.Unlock()
+}
 
 // prepare prepares query in the session, which the caller holds, and
 // returns the statement's handle. A query that runs once is dropped when
