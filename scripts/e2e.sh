@@ -973,7 +973,9 @@ else
 fi
 # A margin of the table, as a JSON value (a number or a string); a bare 0.30
 # would match the fractions of seconds of the events' timestamps.
-if docker logs "$project-lineage" 2>&1 | grep -iE '"sql"|[:[,][[:space:]]*"?0\.30?"?[[:space:]]*[],}]|globex' >/dev/null; then
+if ! lineage_events="$(docker logs "$project-lineage" 2>&1)"; then
+  fail "could not read the OpenLineage events"
+elif grep -iE '"sql"|[:[,][[:space:]]*"?0\.30?"?[[:space:]]*[],}]|globex' <<<"$lineage_events" >/dev/null; then
   fail "an OpenLineage event carries SQL or data"
 else
   pass "OpenLineage events carry neither SQL nor data"
@@ -2101,9 +2103,21 @@ expect "a grant on one table" "GRANT" igloo "$admin_password" "GRANT SELECT ON T
 expect "lets a writer copy it into the warehouse" "CREATE TABLE" walt walt-password-1 \
   "CREATE TABLE e2e_spend AS SELECT channel, sum(spend) AS spend FROM partner.campaigns.spend GROUP BY 1"
 expect_error "but not the catalog's other tables" 42501 walt walt-password-1 "SELECT count(*) FROM partner.campaigns.private"
-if psql_admin -c "SHOW CONNECTIONS" | grep -q -e "$s3_secret"; then fail "a storage credential is shown"; else pass "storage credentials are never shown"; fi
+if ! shown_connections="$(psql_admin -c "SHOW CONNECTIONS")"; then
+  fail "could not display connections"
+elif grep -Fq -e "$s3_secret" <<<"$shown_connections"; then
+  fail "a storage credential is shown"
+else
+  pass "storage credentials are never shown"
+fi
 expect "nor recorded" "0" igloo "$admin_password" "SELECT count(*) FROM igloo.query_history WHERE query_text LIKE '%$s3_secret%'"
-if compose logs igloo 2>&1 | grep -F -e "$s3_secret" >/dev/null; then fail "a storage credential is in the logs"; else pass "nor logged"; fi
+if ! igloo_logs="$(compose logs igloo 2>&1)"; then
+  fail "could not read Igloo's logs"
+elif grep -Fq -e "$s3_secret" <<<"$igloo_logs"; then
+  fail "a storage credential is in the logs"
+else
+  pass "nor logged"
+fi
 expect_error "its tables are found when Igloo starts, so REFRESH is refused" 22023 igloo "$admin_password" "ALTER CONNECTION partner REFRESH"
 expect "dropping one detaches it" "DROP CONNECTION" igloo "$admin_password" "DROP CONNECTION mine"
 expect "admins join PostgreSQL, MySQL and Iceberg tables" "3|600" igloo "$admin_password" \
@@ -2169,7 +2183,13 @@ expect "and leaves them unnamed to readers without a grant on them" "0|1" rita r
      (SELECT count(*) FROM igloo.lineage WHERE downstream_name = 'e2e_regions' AND upstream_name IS NULL)"
 expect "connection passwords are never recorded" "0" igloo "$admin_password" \
   "SELECT count(*) FROM igloo.query_history WHERE query_text LIKE '%$crm_password%' OR query_text LIKE '%$ops_password%'"
-if compose logs igloo 2>&1 | grep -F -e "$crm_password" -e "$ops_password" >/dev/null; then fail "a connection password is in the logs"; else pass "nor logged"; fi
+if ! igloo_logs="$(compose logs igloo 2>&1)"; then
+  fail "could not read Igloo's logs"
+elif grep -Fq -e "$crm_password" -e "$ops_password" <<<"$igloo_logs"; then
+  fail "a connection password is in the logs"
+else
+  pass "nor logged"
+fi
 # Rotating the password: on the remote database, then in Igloo, no restart.
 crm_sql -c "ALTER ROLE crm PASSWORD 'crm-password-2'" >/dev/null
 warned "credentials rotate without a restart" crmdb "ALTER CONNECTION crmdb SET (password 'crm-password-2')"
