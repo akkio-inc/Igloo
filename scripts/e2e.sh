@@ -162,6 +162,26 @@ expect_soon() {
   if [ "$got" = "$want" ]; then pass "$name"; else fail "$name: got [$got], want [$want]"; fi
 }
 
+echo "the stack's networks and containers"
+if ! docker run --rm --network "$network" curlimages/curl:8.23.0 -s -o /dev/null --max-time 5 http://lakekeeper:8181/health; then
+  pass "clients cannot reach the catalog, which asks for no credentials"
+else
+  fail "a client on the stack's network reached the catalog"
+fi
+if ! docker run --rm --network "$network" postgres:17 pg_isready -q -h postgres -t 5; then
+  pass "nor the metadata database"
+else
+  fail "a client reached the metadata database"
+fi
+got="$(docker network inspect "${project}_metadata" --format '{{.Internal}}')"
+if [ "$got" = true ]; then pass "the metadata database has no way off the machine"; else fail "metadata network internal: [$got]"; fi
+locked="$(compose ps -a -q | xargs docker inspect --format '{{.Name}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}')"
+if [ -n "$locked" ] && ! grep -qv ' true \[ALL\] \[no-new-privileges:true\]$' <<<"$locked"; then
+  pass "every container is read-only, with no capabilities and no way to gain privileges"
+else
+  fail "containers not locked down: $(grep -v ' true \[ALL\] \[no-new-privileges:true\]$' <<<"$locked" | tr '\n' ' ')"
+fi
+
 echo "tables and Iceberg writes"
 # psql prints the result of every statement in a multi-statement -c.
 expect "create, insert, CTAS, update, delete" "CREATE TABLE
@@ -1923,11 +1943,11 @@ expect_error "however its name is written" 22023 igloo "$admin_password" \
   "CREATE CONNECTION meta TYPE postgres WITH (host 'POSTGRES.', port 5432, database 'igloo', user 'igloo', tls 'disable')"
 # Another team's Iceberg catalog: a second warehouse of the stack's
 # Lakekeeper, in the same bucket but apart from Igloo's, written with
-# PyIceberg. It hands out no storage credentials, so the connection brings
-# its own.
+# PyIceberg from the catalog's own network, as only Igloo reaches it. It
+# hands out no storage credentials, so the connection brings its own.
 s3_secret="$(grep '^S3_SECRET_ACCESS_KEY=' "$env_file" | cut -d= -f2)"
 s3_region="$(grep '^S3_REGION=' "$env_file" | cut -d= -f2)"
-if docker run --rm --network "$network" -e LAKEKEEPER=http://lakekeeper:8181 -e BUCKET="$bucket" -e S3_ENDPOINT=http://storage:9000 \
+if docker run --rm --network "${project}_catalog" -e LAKEKEEPER=http://lakekeeper:8181 -e BUCKET="$bucket" -e S3_ENDPOINT=http://storage:9000 \
   -e S3_REGION="$s3_region" -e S3_ACCESS_KEY_ID="$s3_key" -e S3_SECRET_ACCESS_KEY="$s3_secret" \
   -v "$root/scripts/clients:/clients:ro" python:3.12-slim sh -c "
     pip install -q --disable-pip-version-check --root-user-action=ignore 'pyiceberg[pyarrow,s3fs]==$pyiceberg_version' >/dev/null &&

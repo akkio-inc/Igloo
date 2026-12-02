@@ -15,6 +15,14 @@ x-catalog-env: &catalog-env
   LAKEKEEPER__ENABLE_AWS_SYSTEM_CREDENTIALS: "true"
   LAKEKEEPER__S3_ENABLE_DIRECT_SYSTEM_CREDENTIALS: "true"
 
+# Every service but the psql client runs as the Helm chart's pods do: a
+# read-only root filesystem, no Linux capabilities, and no way to gain
+# privileges. What a service writes is a volume or a tmpfs.
+x-locked-down: &locked-down
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 services:
   # The SQL endpoint and web console. Connect with any Postgres client or
   # Arrow Flight SQL client, or open http://127.0.0.1:8443 in a browser.
@@ -25,7 +33,10 @@ services:
     build:
       context: ../..
     image: ${IGLOO_IMAGE:-igloo:dev}
+    <<: *locked-down
     restart: unless-stopped
+    tmpfs: [/tmp]
+    networks: [default, workers, catalog, metadata]
     environment:
       IGLOO_ADMIN_USER: ${IGLOO_ADMIN_USER:-igloo}
       IGLOO_ADMIN_PASSWORD: ${IGLOO_ADMIN_PASSWORD:?}
@@ -158,14 +169,18 @@ services:
   # parts of statements for igloo on its own DuckDB; on one machine they
   # share its cores, so this is for trying distributed execution out and
   # testing it. Their task port (7433) is not published on the host: only
-  # containers of this stack reach it, and it serves only holders of
-  # IGLOO_WORKER_SECRET, over TLS keyed by it.
+  # igloo reaches it, on the workers network, and it serves only holders of
+  # IGLOO_WORKER_SECRET, over TLS keyed by it. Workers reach nothing of the
+  # stack but igloo and object storage.
   worker:
     build:
       context: ../..
     image: ${IGLOO_IMAGE:-igloo:dev}
+    <<: *locked-down
     profiles: ["workers"]
     restart: unless-stopped
+    tmpfs: [/tmp]
+    networks: [workers]
     command: ["worker"]
     deploy:
       replicas: ${IGLOO_WORKER_REPLICAS:-2}
@@ -187,18 +202,25 @@ services:
       IGLOO_S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       IGLOO_S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
       IGLOO_LOG_FORMAT: ${IGLOO_LOG_FORMAT:-text}
+    volumes:
+      # Each worker's own spill directory and read cache, removed with it.
+      - /var/lib/igloo/tmp
+      - /var/lib/igloo/cache
     depends_on:
       create-bucket:
         condition: service_completed_successfully
         required: false
 
-  # Iceberg REST catalog: tracks tables, schemas and snapshots. Only igloo
-  # can reach it; it is not published on the host. Other engines use the
+  # Iceberg REST catalog: tracks tables, schemas and snapshots. It asks
+  # callers for no credentials, so only igloo can reach it, on the catalog
+  # network, and it is not published on the host. Other engines use the
   # catalog through Igloo's port 8181 instead.
   lakekeeper:
     image: quay.io/lakekeeper/catalog:v0.15.1
     user: "65532:65532"
+    <<: *locked-down
     restart: unless-stopped
+    networks: [catalog, metadata]
     command: ["serve"]
     environment: *catalog-env
     healthcheck:
@@ -213,6 +235,8 @@ services:
   catalog-migrate:
     image: quay.io/lakekeeper/catalog:v0.15.1
     user: "65532:65532"
+    <<: *locked-down
+    networks: [metadata]
     command: ["migrate"]
     environment: *catalog-env
     depends_on:
@@ -220,9 +244,16 @@ services:
         condition: service_healthy
 
   # Catalog metadata and Igloo users. Table data lives in object storage.
+  # Only igloo and the catalog reach it, and it reaches nothing: the
+  # metadata network has no way off the machine.
   postgres:
     image: postgres:17
+    # The image's own postgres user, which owns the data directory.
+    user: "999:999"
+    <<: *locked-down
     restart: unless-stopped
+    tmpfs: [/tmp, /var/run/postgresql]
+    networks: [metadata]
     environment:
       POSTGRES_USER: lakekeeper
       POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD}
@@ -239,8 +270,11 @@ services:
   # Enabled by COMPOSE_PROFILES=local-storage in .env.
   storage:
     image: rustfs/rustfs:1.0.6
+    <<: *locked-down
     profiles: ["local-storage"]
     restart: unless-stopped
+    tmpfs: [/tmp]
+    networks: [default, workers, catalog]
     # Not ${VAR:?}: Compose checks every service, even ones whose profile is
     # off, and with Amazon S3 and an IAM role these keys are empty.
     environment:
@@ -249,6 +283,8 @@ services:
       RUSTFS_VOLUMES: /data
       RUSTFS_ADDRESS: 0.0.0.0:9000
       RUSTFS_CONSOLE_ENABLE: "false"
+      # Log to stdout, for `docker compose logs`, rather than files under /logs.
+      RUSTFS_OBS_LOG_DIRECTORY: ""
     volumes:
       - storage-data:/data
     healthcheck:
@@ -259,6 +295,7 @@ services:
 
   create-bucket:
     image: curlimages/curl:8.23.0
+    <<: *locked-down
     profiles: ["local-storage"]
     entrypoint: ["sh", "-c"]
     command:
@@ -313,3 +350,18 @@ volumes:
   igloo-cache:
   catalog-db:
   storage-data:
+
+# Who reaches whom. A service joins only the networks of what it talks to,
+# so a container someone breaks into reaches no more than that.
+networks:
+  # Igloo's ports and object storage, for clients started on this machine
+  # (`docker compose run psql`, BI tools, connections' databases, tests).
+  default:
+  # Igloo and its workers, which read and write object storage.
+  workers:
+  # Igloo and the Iceberg catalog, which reaches object storage too.
+  catalog:
+  # Igloo, the catalog and their PostgreSQL database, with no way off the
+  # machine.
+  metadata:
+    internal: true

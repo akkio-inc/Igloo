@@ -391,8 +391,9 @@ reference for every setting mentioned here.
 - **Catalog.** The Lakekeeper catalog and its PostgreSQL database must not be
   reachable by SQL clients or from the internet. Whoever can reach the catalog
   can change table metadata and may obtain object-storage credentials. Keep it
-  on a private network that only Igloo can reach; other engines use the
-  catalog through Igloo instead. A client that reaches it and asks it to
+  on a private network that only Igloo can reach, as the single-machine
+  stack and the Helm chart do; other engines use the catalog through Igloo
+  instead. A client that reaches it and asks it to
   drop a table with a purge deletes every file under the table's location,
   files that clones of the table read included; Igloo never asks for one,
   and refuses engines' purges of tables whose files clones read. DuckDB
@@ -403,6 +404,14 @@ reference for every setting mentioned here.
   instead of the proxy's. Of a commit the catalog refused, the proxy
   deletes only the files that the commit's own snapshots list as added,
   under the table's location.
+- **Containers.** Igloo, its workers, the catalog, its PostgreSQL database
+  and the bundled object store run with a read-only root filesystem, no
+  Linux capabilities and no way to gain privileges, in the Helm chart and
+  in Docker Compose. Compose gives each service only the networks of what
+  it talks to: clients started on the machine reach Igloo and object
+  storage, workers reach Igloo and object storage, only Igloo reaches the
+  catalog, and only Igloo and the catalog reach their PostgreSQL database,
+  whose network has no way off the machine.
 - **Other engines.** Port 8181 (`IGLOO_ICEBERG_ADDR`) serves the Iceberg REST
   catalog to Spark, Trino and other engines
   ([details](docs/external-engines.md)). Engines get an access token by
@@ -468,10 +477,11 @@ reference for every setting mentioned here.
   networks either. Protect the secret like the object storage keys, since a
   holder can make workers read any table's files. Each
   [compute pool](docs/workload-management.md#compute-pools) has a secret
-  of its own (the Helm chart generates one per pool). The task port is not
-  published in Docker Compose, whose containers are not isolated from each
-  other; in Kubernetes a NetworkPolicy admits only the igloo pods of the
-  workers' own pool, which needs a CNI that enforces it. Workers' port 8080
+  of its own (the Helm chart generates one per pool). In Docker Compose the
+  task port is not published, and only containers on the workers network
+  reach it: igloo and the workers of every pool; in Kubernetes a
+  NetworkPolicy admits only the igloo pods of the workers' own pool, which
+  needs a CNI that enforces it. Workers' port 8080
   serves health checks and metrics only, to pods of the namespace unless
   `networkPolicy.metricsFrom` says otherwise. `SET distributed_execution =
   on` starts workers only for admins; for others it uses workers already

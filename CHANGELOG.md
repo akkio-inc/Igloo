@@ -57,6 +57,23 @@ The release workflow publishes the section whose heading matches the tag
   server and transport bugs, both reachable through the Flight SQL port;
   brotli 1.2.7 against oversized allocations from crafted streams;
   klauspost/compress 1.20.3 and the OpenTelemetry SDK 1.47.0.
+- The single-machine stack keeps its containers apart, as the Helm chart
+  does. Until now every container shared one network, so any of them, or
+  any container started on it, reached the catalog, which asks for no
+  credentials, and its PostgreSQL database: a curl container listed the
+  catalog's warehouses and their storage settings, and could have dropped
+  tables. Now each service joins only the networks of what it talks to.
+  Clients and workers reach Igloo and object storage, only Igloo reaches the
+  catalog, and only Igloo and the catalog reach their database, whose
+  network has no way off the machine (not even to a cloud's instance
+  metadata). Every service but the optional psql client runs with a
+  read-only root filesystem, no Linux capabilities and no way to gain
+  privileges; PostgreSQL runs as its image's
+  `postgres` user, RustFS logs to stdout, and each worker keeps its spill
+  files and read cache on volumes of its own, removed with it, instead of in
+  the container's filesystem. An existing stack moves over
+  with `docker compose up -d`: one with a table, a user and a grant did in
+  17 s, with all three intact.
 
 ## [1.0.0-rc.16] - 2026-11-20
 

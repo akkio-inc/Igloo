@@ -733,10 +733,32 @@ got="$(workers_of "query_text LIKE '/* masked */%'")"
 if [ "${got:-0}" -ge 1 ]; then pass "and runs on workers"; else fail "a protected table ran on $got workers"; fi
 
 echo "worker endpoint"
-if docker run --rm --network "$network" curlimages/curl:8.23.0 -sk --max-time 10 "https://worker:7433/v1/status" >/dev/null 2>&1; then
-  fail "a client without the worker secret reached a worker"
+# reaches NETWORK URL: a container on NETWORK gets an answer from URL.
+reaches() {
+  docker run --rm --network "$1" curlimages/curl:8.23.0 -sk -o /dev/null --max-time 10 "$2" >/dev/null 2>&1
+}
+if reaches "$network" http://worker:8080/healthz; then
+  fail "a client on the stack's network reached a worker"
 else
+  pass "clients on the stack's network cannot reach workers"
+fi
+# On the workers' own network a worker answers its health check, and the
+# secret is what keeps others off its task port.
+if reaches "${project}_workers" http://worker:8080/healthz && ! reaches "${project}_workers" https://worker:7433/v1/status; then
   pass "workers refuse clients without the worker secret"
+else
+  fail "a client without the worker secret reached a worker, or no worker answered its health check"
+fi
+if reaches "${project}_workers" http://lakekeeper:8181/health ||
+  docker run --rm --network "${project}_workers" postgres:17 pg_isready -q -h postgres -t 5; then
+  fail "the workers' network reaches the catalog or its database"
+else
+  pass "workers reach neither the catalog nor its database"
+fi
+if reaches "${project}_workers" http://storage:9000/health; then
+  pass "and do reach object storage"
+else
+  fail "the workers' network does not reach object storage"
 fi
 
 echo
