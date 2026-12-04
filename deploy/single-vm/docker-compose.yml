@@ -269,7 +269,7 @@ services:
   # Local S3-compatible object store, for machines without cloud storage.
   # Enabled by COMPOSE_PROFILES=local-storage in .env.
   storage:
-    image: rustfs/rustfs:1.0.6
+    image: rustfs/rustfs:1.0.7
     <<: *locked-down
     profiles: ["local-storage"]
     restart: unless-stopped
