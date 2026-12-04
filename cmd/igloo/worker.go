@@ -150,7 +150,7 @@ func serveWorker() error {
 		// Coordinators learn whether a worker is busy from its status, on
 		// the TLS port; nothing here says so.
 		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-		httpSrv = &http.Server{Addr: cfg.HTTPAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		httpSrv = newHealthHTTPServer(cfg.HTTPAddr, mux)
 		go func() {
 			if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 				errc <- fmt.Errorf("http: %w", err)

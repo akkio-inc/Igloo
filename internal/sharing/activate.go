@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/akkio-inc/igloo/internal/audit"
@@ -62,8 +63,15 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = fmt.Fprint(w, activationHTML(msg, false))
 	}
+	ip := remoteIP(r)
+	if wait := s.checkAuthLimit(ip); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(wait.Round(time.Second).Seconds()))))
+		fail(http.StatusTooManyRequests, "Too many failed attempts; try again later.")
+		return
+	}
 	id, hash, ok := parseToken(activationPrefix, r.PathValue("code"))
 	if !ok {
+		s.failAuth(r, ip)
 		fail(http.StatusNotFound, "This activation link is not valid. Ask your data provider for a new one.")
 		return
 	}
@@ -72,9 +80,14 @@ func (s *Server) activate(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusInternalServerError, "Could not create a token; try again.")
 		return
 	}
-	a, err := s.store.Activate(r.Context(), id, hash, bearer)
+	redeem := s.redeemCode
+	if redeem == nil {
+		redeem = s.store.Activate
+	}
+	a, err := redeem(r.Context(), id, hash, bearer)
 	if errors.Is(err, ErrNotFound) {
 		s.recordFailure(r, "", "unknown, used or expired activation link")
+		s.failAuth(r, ip)
 		fail(http.StatusNotFound, "This activation link was already used or has expired. Ask your data provider for a new one.")
 		return
 	}

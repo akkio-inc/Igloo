@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,6 +244,14 @@ func (p *proxy) serve() {
 }
 
 func (p *proxy) handle(client net.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			if p.log != nil {
+				p.log.Error("panic in federation proxy session", "panic", r, "stack", string(debug.Stack()))
+			}
+		}
+		_ = client.Close()
+	}()
 	c := p.settings()
 	var err error
 	switch c.Type {
@@ -253,7 +262,6 @@ func (p *proxy) handle(client net.Conn) {
 	default:
 		err = fmt.Errorf("unsupported type %q", c.Type)
 	}
-	_ = client.Close()
 	if err != nil && !errors.Is(err, errClientGone) {
 		p.log.Debug("proxied session ended", "err", err)
 	}

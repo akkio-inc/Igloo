@@ -194,13 +194,13 @@ variable "image_repository" {
 }
 
 variable "image_tag" {
-  description = "Igloo image tag. Empty uses the chart's appVersion."
+  description = "Igloo image tag or sha256 digest. Empty uses the chart's appVersion."
   type        = string
   default     = ""
 
   validation {
-    condition     = var.image_tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.image_tag))
-    error_message = "image_tag must be empty or a valid container image tag."
+    condition     = var.image_tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.image_tag)) || can(regex("^sha256:[0-9a-f]{64}$", var.image_tag))
+    error_message = "image_tag must be empty, a valid container image tag, or a sha256 digest (sha256:<64 hex characters>)."
   }
 }
 
@@ -238,7 +238,7 @@ variable "igloo_cpu" {
 }
 
 variable "igloo_memory" {
-  description = "Memory request and limit per igloo pod (\"8Gi\"). DuckDB uses about 80% of it unless duckdb_memory_limit is set. On Autopilot keep memory between 1 and 6.5 GiB per vCPU, or Autopilot raises the CPU request."
+  description = "Memory request and limit per igloo pod (\"8Gi\"). DuckDB uses about 73% of it unless duckdb_memory_limit is set. On Autopilot keep memory between 1 and 6.5 GiB per vCPU, or Autopilot raises the CPU request."
   type        = string
   default     = "8Gi"
 
@@ -249,7 +249,7 @@ variable "igloo_memory" {
 }
 
 variable "spill_size" {
-  description = "Local disk per igloo pod for queries larger than memory. Requested as ephemeral storage, which Autopilot provisions per pod: on the node's boot disk, 122 GiB at most, on the general-purpose class; on Local SSD, up to its capacity less what GKE reserves, with local_ssd_machine_family."
+  description = "Local disk per igloo pod for queries larger than memory. Requested alongside igloo_cache_size and 1 GiB for /tmp and logs as ephemeral storage, which Autopilot caps at 122 GiB on the general-purpose class (boot disk), or Local SSD capacity less what GKE reserves when local_ssd_machine_family is set."
   type        = string
   default     = "50Gi"
 
@@ -259,8 +259,28 @@ variable "spill_size" {
   }
 }
 
+variable "igloo_cache_size" {
+  description = "Local disk per igloo pod for the read cache. Requested alongside spill_size and 1 GiB for /tmp and logs as ephemeral storage, which Autopilot caps at 122 GiB total unless local_ssd_machine_family is set."
+  type        = string
+  default     = "50Gi"
+
+  validation {
+    condition     = can(regex("^[0-9]+(Mi|Gi)$", var.igloo_cache_size))
+    error_message = "igloo_cache_size must be a quantity in Mi or Gi, e.g. \"50Gi\"."
+  }
+
+  validation {
+    condition = var.local_ssd_machine_family != "" || (
+      try(endswith(var.spill_size, "Gi") ? tonumber(trimsuffix(var.spill_size, "Gi")) * 1024 : tonumber(trimsuffix(var.spill_size, "Mi")), 0) +
+      try(endswith(var.igloo_cache_size, "Gi") ? tonumber(trimsuffix(var.igloo_cache_size, "Gi")) * 1024 : tonumber(trimsuffix(var.igloo_cache_size, "Mi")), 0) +
+      1024 <= 122 * 1024
+    )
+    error_message = "spill_size + igloo_cache_size + 1Gi must not exceed Autopilot's 122Gi boot-disk ephemeral-storage cap unless local_ssd_machine_family is set."
+  }
+}
+
 variable "duckdb_memory_limit" {
-  description = "DuckDB memory limit per pod, e.g. \"6GB\". Empty lets the chart use about 80% of igloo_memory."
+  description = "DuckDB memory limit per pod, e.g. \"6GB\". Empty lets the chart use about 73% of igloo_memory."
   type        = string
   default     = ""
 
@@ -275,7 +295,7 @@ variable "duckdb_memory_limit" {
 # ---------------------------------------------------------------------------
 
 variable "workers_enabled" {
-  description = "Turn on distributed-execution workers, with a GKE compute class that runs them on Spot capacity and falls back to on-demand. Off by default, so existing deployments are unchanged."
+  description = "Turn on distributed-execution workers, with a GKE compute class that runs them on Spot capacity and falls back to on-demand. On by default; no worker nodes run until a statement starts workers."
   type        = bool
   default     = true
 }

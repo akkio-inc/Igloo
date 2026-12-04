@@ -28,7 +28,9 @@ import (
 // (package pgwire writes the calls; see its mlrewrite.go). Workers have it
 // too, and fetch blobs from the warehouse, so a statement that scores rows
 // runs on them like any other. igloo_ml_result is the server's: it reads
-// what a model's method computed for a statement before DuckDB prepared it.
+// what a model's method computed for a statement before DuckDB prepared
+// it, and gives it only to statements of the session that computed it (see
+// Runtime.AddResult).
 const (
 	PredictFunction = "igloo_ml_predict"
 	ResultFunction  = "igloo_ml_result"
@@ -58,9 +60,11 @@ func (r *Runtime) RegisterServer(conn *sql.Conn) error {
 	}
 	return duckdb.RegisterTableUDF(conn, ResultFunction, duckdb.RowTableFunction{
 		Config: duckdb.TableFunctionConfig{Arguments: []duckdb.TypeInfo{varchar}},
-		BindArguments: func(_ map[string]any, args ...any) (duckdb.RowTableSource, error) {
+		// The context is that of the call that has DuckDB prepare or run
+		// the statement, on the connection that binds it.
+		BindArgumentsContext: func(ctx context.Context, _ map[string]any, args ...any) (duckdb.RowTableSource, error) {
 			token, _ := args[0].(string)
-			res, err := r.result(token)
+			res, err := r.result(ctx, token)
 			if err != nil {
 				return nil, err
 			}

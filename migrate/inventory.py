@@ -145,13 +145,17 @@ def coverage(shape, mapper: Mapper) -> Coverage:
     missing, renames = [], {}
     for r in reads + writes:
         if r.kind == "stage":
-            missing.append(f"{r.name} (files in a stage)")
+            msg = f"{r.name} (files in a stage)"
+            if msg not in missing:
+                missing.append(msg)
             continue
         if r.kind != "table":
             continue
         m = mapper.match(r.key)
         if m is None or m.table is None:
-            missing.append(r.name if r.resolved else f"{r.name} (session database or schema unknown)")
+            msg = r.name if r.resolved else f"{r.name} (session database or schema unknown)"
+            if msg not in missing:
+                missing.append(msg)
             continue
         target = m.table.key
         if not r.written:
@@ -191,9 +195,11 @@ def table_uses(shapes, mapper: Mapper, source_info: dict) -> list[TableUse]:
         if s.cls in ("DDL", "other"):
             continue  # SHOW, GRANT and the like name objects without reading their data
         for refs, attr in ((s.reads, "read_by"), (s.writes, "written_by")):
+            seen_keys = set()
             for r in refs:
-                if r.kind != "table":
+                if r.kind != "table" or r.key in seen_keys:
                     continue
+                seen_keys.add(r.key)
                 u = uses.setdefault(r.key, TableUse(r.key, r.name))
                 setattr(u, attr, getattr(u, attr) + 1)
                 u.executions += s.executions

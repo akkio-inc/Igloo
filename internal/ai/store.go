@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -100,6 +101,15 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+const (
+	// defaultMemoryCacheMaxEntries bounds how many entries MemoryStore keeps
+	// in its in-memory AI cache so long-running servers cannot OOM.
+	defaultMemoryCacheMaxEntries = 10_000
+	// defaultMemoryCacheMaxBytes bounds the total bytes of MemoryStore cache
+	// entries.
+	defaultMemoryCacheMaxBytes = 64 << 20
+)
+
 // MemoryStore keeps everything in memory, for one replica without a
 // metadata database.
 type MemoryStore struct {
@@ -107,12 +117,44 @@ type MemoryStore struct {
 	integrations map[string]Integration
 	usage        []Grant
 	cache        map[string]CacheEntry
+	cacheOrder   *list.List // front = MRU, values are string keys
+	cacheElems   map[string]*list.Element
+	cacheBytes   int64
+	maxEntries   int
+	maxBytes     int64
 	epoch        int64
 	version      int64
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{integrations: map[string]Integration{}, cache: map[string]CacheEntry{}, epoch: 1}
+	return &MemoryStore{
+		integrations: map[string]Integration{},
+		cache:        map[string]CacheEntry{},
+		cacheOrder:   list.New(),
+		cacheElems:   map[string]*list.Element{},
+		maxEntries:   defaultMemoryCacheMaxEntries,
+		maxBytes:     defaultMemoryCacheMaxBytes,
+		epoch:        1,
+	}
+}
+
+func cacheEntryBytes(e CacheEntry) int64 {
+	n := int64(len(e.Key) + len(e.Function) + len(e.Model) + len(e.Value))
+	for _, t := range e.Tables {
+		n += int64(len(t))
+	}
+	return n
+}
+
+func (m *MemoryStore) deleteCacheKey(k string) {
+	if old, ok := m.cache[k]; ok {
+		m.cacheBytes -= cacheEntryBytes(old)
+		delete(m.cache, k)
+	}
+	if el, ok := m.cacheElems[k]; ok {
+		m.cacheOrder.Remove(el)
+		delete(m.cacheElems, k)
+	}
 }
 
 func (m *MemoryStore) CreateIntegration(_ context.Context, in Integration, replace bool) error {
@@ -237,6 +279,9 @@ func (m *MemoryStore) Lookup(_ context.Context, keys []string, now time.Time) (m
 	for _, k := range keys {
 		if e, ok := m.cache[k]; ok && now.Before(e.Expires) {
 			out[k] = e
+			if el, ok := m.cacheElems[k]; ok {
+				m.cacheOrder.MoveToFront(el)
+			}
 		}
 	}
 	return out, nil
@@ -248,6 +293,20 @@ func (m *MemoryStore) Put(_ context.Context, epoch int64, entries []CacheEntry) 
 	if epoch != m.epoch {
 		return false, nil
 	}
+	if m.cacheOrder == nil {
+		m.cacheOrder = list.New()
+	}
+	if m.cacheElems == nil {
+		m.cacheElems = map[string]*list.Element{}
+	}
+	maxEntries := m.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMemoryCacheMaxEntries
+	}
+	maxBytes := m.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMemoryCacheMaxBytes
+	}
 	for _, e := range entries {
 		e.Tables = slices.Clone(e.Tables)
 		if old, ok := m.cache[e.Key]; ok {
@@ -257,8 +316,34 @@ func (m *MemoryStore) Put(_ context.Context, epoch int64, entries []CacheEntry) 
 					e.Tables = append(e.Tables, t)
 				}
 			}
+			newSize := cacheEntryBytes(e)
+			if newSize > maxBytes {
+				m.deleteCacheKey(e.Key)
+				continue
+			}
+			m.cacheBytes += newSize - cacheEntryBytes(old)
+			m.cache[e.Key] = e
+			if el, ok := m.cacheElems[e.Key]; ok {
+				m.cacheOrder.MoveToFront(el)
+			} else {
+				m.cacheElems[e.Key] = m.cacheOrder.PushFront(e.Key)
+			}
+		} else {
+			newSize := cacheEntryBytes(e)
+			if newSize > maxBytes {
+				continue
+			}
+			m.cache[e.Key] = e
+			m.cacheElems[e.Key] = m.cacheOrder.PushFront(e.Key)
+			m.cacheBytes += newSize
 		}
-		m.cache[e.Key] = e
+		for len(m.cache) > maxEntries || m.cacheBytes > maxBytes {
+			back := m.cacheOrder.Back()
+			if back == nil {
+				break
+			}
+			m.deleteCacheKey(back.Value.(string))
+		}
 	}
 	return true, nil
 }
@@ -271,7 +356,7 @@ func (m *MemoryStore) Purge(_ context.Context, tables []string) (int64, error) {
 	var n int64
 	for k, e := range m.cache {
 		if e.tagged(set) {
-			delete(m.cache, k)
+			m.deleteCacheKey(k)
 			n++
 		}
 	}
@@ -297,7 +382,7 @@ func (m *MemoryStore) Expire(_ context.Context, before time.Time) (int64, error)
 	var n int64
 	for k, e := range m.cache {
 		if !e.Expires.After(before) {
-			delete(m.cache, k)
+			m.deleteCacheKey(k)
 			n++
 		}
 	}

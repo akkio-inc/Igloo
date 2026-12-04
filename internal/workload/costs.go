@@ -107,11 +107,12 @@ func (c *Controller) Cost(exact, shape string) (expect time.Duration, light bool
 	k := &c.costs
 	k.mu.Lock()
 	runs := k.runs[key]
-	k.mu.Unlock()
 	if len(runs) == 0 {
+		k.mu.Unlock()
 		return 0, false
 	}
 	cpu := slices.Max(runs)
+	k.mu.Unlock()
 	return cpu / time.Duration(c.costs.cores), c.costs.below > 0 && cpu < c.costs.below
 }
 

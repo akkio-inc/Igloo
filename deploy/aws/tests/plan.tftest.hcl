@@ -171,6 +171,19 @@ run "defaults" {
   }
 
   assert {
+    condition = (
+      length(aws_s3_bucket_lifecycle_configuration.warehouse.rule) == 2 &&
+      anytrue([
+        for r in aws_s3_bucket_lifecycle_configuration.warehouse.rule :
+        r.id == "expire-shuffle" && r.status == "Enabled" &&
+        one(r.filter).prefix == "warehouse/_igloo_shuffle/" &&
+        one(r.expiration).days == 1
+      ])
+    )
+    error_message = "The warehouse bucket must expire leftover shuffle files under warehouse/_igloo_shuffle/ after 1 day."
+  }
+
+  assert {
     condition     = aws_vpc_endpoint.s3.vpc_endpoint_type == "Gateway" && aws_vpc_endpoint.s3.service_name == "com.amazonaws.us-east-1.s3"
     error_message = "S3 traffic must use a gateway endpoint, not the NAT gateway."
   }
@@ -271,8 +284,11 @@ run "defaults" {
   # --- Kubernetes secrets ---------------------------------------------------
 
   assert {
-    condition     = kubernetes_namespace_v1.igloo.metadata[0].name == "igloo"
-    error_message = "Namespace must default to igloo."
+    condition = (
+      kubernetes_namespace_v1.igloo.metadata[0].name == "igloo" &&
+      kubernetes_namespace_v1.igloo.metadata[0].labels["pod-security.kubernetes.io/enforce"] == "restricted"
+    )
+    error_message = "Namespace must default to igloo and enforce the restricted Pod Security Standard."
   }
 
   assert {
@@ -388,6 +404,7 @@ run "defaults" {
   assert {
     condition = (
       yamldecode(helm_release.igloo[0].values[0]).replicaCount == 2 &&
+      yamldecode(helm_release.igloo[0].values[0]).podDisruptionBudget.enabled == true &&
       yamldecode(helm_release.igloo[0].values[0]).image.tag == "" &&
       yamldecode(helm_release.igloo[0].values[0]).resources.limits.memory == "12Gi" &&
       yamldecode(helm_release.igloo[0].values[0]).tls.existingSecret == "" &&
@@ -855,7 +872,7 @@ run "generated_bucket_name_kms_and_versioning" {
   }
 
   assert {
-    condition     = length(aws_s3_bucket_versioning.warehouse) == 1 && length(aws_s3_bucket_lifecycle_configuration.warehouse.rule) == 2
+    condition     = length(aws_s3_bucket_versioning.warehouse) == 1 && length(aws_s3_bucket_lifecycle_configuration.warehouse.rule) == 3
     error_message = "Versioning must add the versioning resource and a non-current version expiry rule."
   }
 
@@ -1107,4 +1124,31 @@ run "rejects_session_arn_as_cluster_admin" {
   }
 
   expect_failures = [var.cluster_admin_arns]
+}
+
+run "single_replica_and_digest_image_tag" {
+  command = plan
+
+  variables {
+    igloo_replicas  = 1
+    igloo_image_tag = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.igloo[0].values[0]).podDisruptionBudget.enabled == false &&
+      yamldecode(helm_release.igloo[0].values[0]).image.tag == "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    error_message = "Single replica must disable PDB and sha256 image digests must be accepted."
+  }
+}
+
+run "rejects_bad_image_tag" {
+  command = plan
+
+  variables {
+    igloo_image_tag = "sha256:not-a-valid-digest"
+  }
+
+  expect_failures = [var.igloo_image_tag]
 }

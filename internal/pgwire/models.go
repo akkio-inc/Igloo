@@ -325,6 +325,9 @@ func (s *Server) createModelAs(ctx context.Context, sess *session, user auth.Use
 	m := models.Model{Schema: schema, Name: name, Class: st.Class, Owner: user.Name, TrainingSQL: text, Config: cfg,
 		Metrics: metrics, Blob: sha, BlobSize: int64(len(blob)), Tables: ai.Tables(tables), Epoch: epoch, SearchPath: searchPath,
 		Dialect: sess.sqlDialect(), IfBlob: ifBlob}
+	if st.Replace && user.Role != auth.RoleAdmin {
+		m.OnlyOwner = user.Name
+	}
 	if m.Tables == nil {
 		m.Tables = []string{}
 	}
@@ -337,6 +340,8 @@ func (s *Server) createModelAs(ctx context.Context, sess *session, user auth.Use
 		return w.Complete(tag)
 	case errors.Is(err, models.ErrExists):
 		return pgerror.WithCode(fmt.Errorf("model %s.%s already exists", schema, name), codes.DuplicateObject)
+	case errors.Is(err, models.ErrNotOwner):
+		return denied("%s does not own model %s.%s", user.Name, schema, name)
 	case errors.Is(err, models.ErrStale):
 		return pgerror.WithCode(err, codes.SerializationFailure)
 	case err != nil:
@@ -878,6 +883,10 @@ func (s *Server) showModels(ctx context.Context, sess *session, user auth.User, 
 			inSchema = strings.ToLower(cur)
 		}
 	}
+	var (
+		privByModel  map[string]string
+		loadedGrants bool
+	)
 	for _, m := range all {
 		if m.Class != st.Class || inSchema != "" && m.Schema != inSchema {
 			continue
@@ -885,10 +894,31 @@ func (s *Server) showModels(ctx context.Context, sess *session, user auth.User, 
 		if st.Like != nil && !likeMatch(strings.ToLower(*st.Like), m.Name) {
 			continue
 		}
-		if p, err := s.modelPrivilege(ctx, user, m); err != nil {
-			return err
-		} else if p == "" {
-			continue
+		if user.Role != auth.RoleAdmin && m.Owner != user.Name {
+			if !loadedGrants {
+				grants, err := s.models.Grants(ctx)
+				if err != nil {
+					return err
+				}
+				roles, err := s.customRoles(ctx, user)
+				if err != nil {
+					return err
+				}
+				privByModel = make(map[string]string, len(grants))
+				for _, g := range grants {
+					if g.GranteeType == auth.GranteeUser && g.Grantee == user.Name ||
+						g.GranteeType == auth.GranteeRole && slices.Contains(roles, g.Grantee) {
+						k := strings.ToLower(g.Schema) + "." + strings.ToLower(g.Name)
+						if g.Privilege == models.PrivilegeUsage || privByModel[k] == "" {
+							privByModel[k] = g.Privilege
+						}
+					}
+				}
+				loadedGrants = true
+			}
+			if privByModel[strings.ToLower(m.Schema)+"."+strings.ToLower(m.Name)] == "" {
+				continue
+			}
 		}
 		if err := w.Row([]any{m.CreatedAt, m.Name, s.catalogName(), m.Schema, "1", m.Comment, m.Owner}); err != nil {
 			return err

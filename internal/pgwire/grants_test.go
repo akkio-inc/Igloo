@@ -15,6 +15,7 @@ import (
 	"github.com/akkio-inc/igloo/internal/audit"
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/config"
+	"github.com/akkio-inc/igloo/internal/models"
 )
 
 // catalogServer is a server whose catalog, the one grants apply to, is an
@@ -699,4 +700,109 @@ func TestQueryAndLoginHistory(t *testing.T) {
 	if n := count(t, nina, "SELECT count(*) FROM igloo.login_history WHERE user_name <> 'nina'"); n != 0 {
 		t.Errorf("nina sees %d logins of others", n)
 	}
+}
+
+// TestNoneRoleModels: a user with the none role and grants on one schema
+// trains a model on a table there, scores rows with it and reads its
+// methods as tables, in every protocol mode, and reads no more through the
+// model than their grants cover. Another such user reads nothing of it.
+func TestNoneRoleModels(t *testing.T) {
+	t.Parallel()
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cs := startCatalogServer(t)
+			// The same leads twice: sales.prospects, in the schema granted
+			// to nina, and public.leads, which she has no grant on.
+			mustExec(t, cs.admin, leadsTable)
+			mustExec(t, cs.admin, strings.Replace(leadsTable, "lake.public.leads", "lake.sales.prospects", 1))
+			mustExec(t, cs.admin, "CREATE SCHEMA lake.other")
+			team := func(user, schema string) *pgx.Conn {
+				conn := cs.user(t, user, auth.RoleNone, mode)
+				mustExec(t, cs.admin, "GRANT ALL ON SCHEMA lake."+schema+" TO "+user)
+				mustExec(t, conn, "SET search_path = 'lake."+schema+",memory.main'")
+				mustExec(t, conn, "SET sql_dialect = 'snowflake'")
+				return conn
+			}
+			nina, omar := team("nina", "sales"), team("omar", "other")
+
+			create := `CREATE IGLOO.ML.CLASSIFICATION %s(INPUT_DATA => SYSTEM$QUERY_REFERENCE(
+				'SELECT region, spend, visits, converted FROM %s'), TARGET_COLNAME => 'converted')`
+			mustExec(t, nina, fmt.Sprintf(create, "ninas", "prospects"))
+			// She scores the rows she reads.
+			if n := count(t, nina, `SELECT count(*) FROM prospects
+				WHERE (ninas!PREDICT(INPUT_DATA => {*}):class::STRING = 'True') = converted`); n < 1100 {
+				t.Errorf("%d of 1200 rows predicted right", n)
+			}
+			// A method read as a table, which Igloo computes before the
+			// statement and the statement reads through igloo_ml_result:
+			// the rows CALL gives her.
+			called := texts(t, nina, "CALL ninas!GLOBAL_EXPLAIN()")
+			if got := texts(t, nina, "SELECT * FROM TABLE(ninas!GLOBAL_EXPLAIN())"); len(got) != 3 || !slices.Equal(got, called) {
+				t.Errorf("GLOBAL_EXPLAIN as a table: %q, by CALL: %q", got, called)
+			}
+			// Query history keeps her statement as it ran, with the token
+			// that names the result.
+			token := resultToken(t, newestRun(t, cs.history, models.ResultFunction+"('").Text)
+			if n := count(t, nina, "SELECT count(*) FROM TABLE(ninas!EVALUATE())"); n < 1 {
+				t.Errorf("EVALUATE as a table: %d rows", n)
+			}
+			// On rows of her own, joined with her own tables, and kept in
+			// one, again and again.
+			for range 2 {
+				if n := count(t, nina, "SELECT count(*) FROM TABLE(ninas!EVALUATE(INPUT_DATA => TABLE(prospects)))"); n < 1 {
+					t.Errorf("EVALUATE of her table: %d rows", n)
+				}
+				if n := count(t, nina, `SELECT count(*) FROM TABLE(ninas!GLOBAL_EXPLAIN()) e, prospects p WHERE p.person_id <= 10`); n != 30 {
+					t.Errorf("a method's table joined with her table: %d rows", n)
+				}
+				mustExec(t, nina, "CREATE OR REPLACE TABLE explained AS SELECT * FROM TABLE(ninas!GLOBAL_EXPLAIN())")
+				if n := count(t, nina, "SELECT count(*) FROM explained"); n != 3 {
+					t.Errorf("a table of a method's rows: %d rows", n)
+				}
+			}
+
+			// What her grants do not cover stays out of reach: as a model's
+			// input, as a method's, as the rows scored, and next to a
+			// method's table in one statement.
+			expectDenied(t, nina, fmt.Sprintf(create, "stolen", "lake.public.leads"), "SELECT on table public.leads")
+			expectDenied(t, nina, "SELECT count(*) FROM TABLE(ninas!EVALUATE(INPUT_DATA => TABLE(lake.public.leads)))",
+				"SELECT on table public.leads")
+			expectDenied(t, nina, "SELECT count(*) FROM TABLE(ninas!PREDICT(INPUT_DATA => TABLE(lake.public.leads)))",
+				"SELECT on table public.leads")
+			expectDenied(t, nina, "SELECT count(*) FROM lake.public.leads WHERE ninas!PREDICT(INPUT_DATA => {*}):class = 'True'",
+				"SELECT on table public.leads")
+			expectDenied(t, nina, "SELECT count(*) FROM TABLE(ninas!GLOBAL_EXPLAIN()), lake.public.secrets", "SELECT on table public.secrets")
+			expectDenied(t, nina, "CREATE TABLE lake.public.explained AS SELECT * FROM TABLE(ninas!GLOBAL_EXPLAIN())", "schema public")
+			// Nor may she call the function that reads results herself, or
+			// any other that reads data.
+			expectDenied(t, nina, "SELECT * FROM igloo_ml_result('00')", "Igloo's own")
+			mustExec(t, nina, "SET sql_dialect = 'duckdb'")
+			expectDenied(t, nina, "SELECT * FROM igloo_ml_result('00')", "Igloo's own")
+			expectDenied(t, nina, "SELECT * FROM query_table('lake.public.leads')")
+			expectDenied(t, nina, "SELECT * FROM read_parquet('s3://bucket/x.parquet')")
+
+			// Omar, with the none role and another schema, sees nothing of
+			// her model: not by its name, and not by the token of a result
+			// her session read.
+			expectCode(t, omar, "SELECT * FROM TABLE(lake.sales.ninas!GLOBAL_EXPLAIN())", "42704", "does not exist or not authorized")
+			expectCode(t, omar, "SELECT lake.sales.ninas!PREDICT(INPUT_DATA => {'region': 'south'})", "42704", "does not exist or not authorized")
+			expectDenied(t, omar, "SELECT * FROM igloo_ml_result('"+token+"')", "Igloo's own")
+			mustExec(t, omar, "SET sql_dialect = 'duckdb'")
+			expectDenied(t, omar, "SELECT * FROM igloo_ml_result('"+token+"')", "Igloo's own")
+		})
+	}
+}
+
+// resultToken returns the token of the first result a statement reads, as
+// query history keeps the statement: with igloo_ml_result where it called
+// a model's method as a table.
+func resultToken(t *testing.T, text string) string {
+	t.Helper()
+	_, after, found := strings.Cut(text, models.ResultFunction+"('")
+	token, _, closed := strings.Cut(after, "'")
+	if !found || !closed || len(token) != 32 {
+		t.Fatalf("no result token in %q", text)
+	}
+	return token
 }

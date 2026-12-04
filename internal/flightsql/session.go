@@ -31,6 +31,9 @@ const (
 	// maxUnfetched is how many queries a session keeps that a client
 	// described (GetFlightInfo) but did not fetch; older ones are dropped.
 	maxUnfetched = 64
+	// maxPreparedStmts caps how many prepared statements a single session
+	// may hold open at once via CreatePreparedStatement.
+	maxPreparedStmts = 256
 )
 
 var (
@@ -109,6 +112,10 @@ type session struct {
 	conn   *conn
 	key    [32]byte
 	client string
+	// token is the access token the session authenticated with, if any,
+	// so concurrent metadata sessions enforce the same token revocation
+	// and expiry.
+	token *auth.Token
 	// busy holds a token while a call uses the embedded session, which is
 	// not safe for concurrent use.
 	busy chan struct{}
@@ -257,8 +264,13 @@ func (s *Server) open(ctx context.Context, c *conn, key [32]byte, user auth.User
 	if ua := metadata.ValueFromIncomingContext(ctx, "user-agent"); len(ua) > 0 {
 		es.SetApplicationName(truncate(ua[0], 100))
 	}
+	var tok *auth.Token
+	if token != nil {
+		t := *token
+		tok = &t
+	}
 	sess := &session{
-		s: s, es: es, conn: c, key: key, client: client,
+		s: s, es: es, conn: c, key: key, client: client, token: tok,
 		busy: make(chan struct{}, 1), done: make(chan struct{}),
 		stmts: make(map[string]*statement),
 	}
@@ -324,6 +336,15 @@ func (sess *session) release() { <-sess.busy }
 // returns the statement's handle. A query that runs once is dropped when
 // fetched, or when too many others wait to be.
 func (sess *session) prepare(ctx context.Context, query string, once bool) (*statement, []byte, error) {
+	if !once {
+		sess.mu.Lock()
+		open := len(sess.stmts) - len(sess.unfetched)
+		sess.mu.Unlock()
+		if open >= maxPreparedStmts {
+			return nil, nil, status.Errorf(codes.ResourceExhausted,
+				"too many open prepared statements in this session (limit %d); close unused ones first", maxPreparedStmts)
+		}
+	}
 	ps, err := sess.es.Prepare(ctx, query)
 	if err != nil {
 		return nil, nil, statusOf(err)

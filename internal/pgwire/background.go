@@ -434,7 +434,22 @@ func (s *Server) backgroundConnOf(ctx context.Context, sess *session, eng *engin
 		if err != nil {
 			return nil, err
 		}
-		conn.SetBindHold(eng.CatalogShare)
+		conn.SetBindHold(func() func() {
+			release := eng.CatalogShare()
+			var once sync.Once
+			rel := func() {
+				once.Do(func() {
+					sess.mu.Lock()
+					sess.bgCatRelease = nil
+					sess.mu.Unlock()
+					release()
+				})
+			}
+			sess.mu.Lock()
+			sess.bgCatRelease = rel
+			sess.mu.Unlock()
+			return rel
+		})
 		// A C++ exception that escapes DuckDB in one of its calls ends the
 		// session, as on the session's own connection (see openSession).
 		conn.SetCallGuard(sess.callGuard)
@@ -652,7 +667,20 @@ func (s *Server) prepareInBackground(ctx context.Context, sess *session, query s
 		return nil, nil, nil
 	}
 	s.metrics.backgroundStatement()
-	return fin, bc, opener.UsingBackground(ctx)
+	rawEnd := opener.UsingBackground(ctx)
+	var once sync.Once
+	end = func() {
+		once.Do(func() {
+			sess.mu.Lock()
+			sess.bgEnd = nil
+			sess.mu.Unlock()
+			rawEnd()
+		})
+	}
+	sess.mu.Lock()
+	sess.bgEnd = end
+	sess.mu.Unlock()
+	return fin, bc, end
 }
 
 // setInBackground says whether the session's statement runs in the second DuckDB.

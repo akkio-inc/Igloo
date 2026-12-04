@@ -1,6 +1,9 @@
 import datetime as dt
+import types
 import unittest
+from unittest import mock
 
+from migrate import statements
 from migrate.sources import Filters, Meter, databricks, snowflake
 from migrate.tests import fixture
 
@@ -101,6 +104,203 @@ class SnowflakeTest(unittest.TestCase):
         self.assertEqual(snowflake.size_name("Medium"), "M")
         self.assertIsNone(snowflake.size_name(None))
 
+    def test_account_usage_sql_has_attribution_time_predicate_and_all_failed_statuses(self):
+        sql, _ = snowflake.account_usage_sql(period(), attribution=True, access=False)
+        self.assertIn("a.start_time >= %(start)s::TIMESTAMP_TZ AND a.start_time < %(end)s::TIMESTAMP_TZ", sql)
+        self.assertIn("'FAILED_WITH_ERROR'", sql)
+        self.assertIn("'FAILED_WITH_INCIDENT'", sql)
+
+    def test_self_referencing_ctas_keeps_source_table_in_reads(self):
+        row = {
+            "source_type": "CREATE_TABLE_AS_SELECT",
+            "direct_objects_accessed": '[{"objectDomain": "Table", "objectName": "SHOP.SALES.T"}]',
+            "objects_modified": '[{"objectDomain": "Table", "objectName": "SHOP.SALES.T"}]',
+        }
+        read, written = snowflake.objects_from_access_history(row)
+        self.assertEqual(read, ["SHOP.SALES.T"])
+        self.assertEqual(written, ["SHOP.SALES.T"])
+
+        # Also works when source_type is ambiguous CREATE and text is a CTAS.
+        row2 = {
+            "source_type": "CREATE",
+            "text": "CREATE OR REPLACE TABLE t AS SELECT * FROM t",
+            "direct_objects_accessed": '[{"objectDomain": "Table", "objectName": "SHOP.SALES.T"}]',
+            "objects_modified": '[{"objectDomain": "Table", "objectName": "SHOP.SALES.T"}]',
+        }
+        self.assertEqual(snowflake.objects_from_access_history(row2), (["SHOP.SALES.T"], ["SHOP.SALES.T"]))
+
+    def test_warehouse_info_matches_exact_name_not_like_wildcard(self):
+        class FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+                self.description = [("name",), ("size",), ("state",), ("auto_suspend",), ("generation",), ("type",)]
+
+            def execute(self, sql, params=None, timeout=None):
+                pass
+
+            def fetchall(self):
+                return self._rows
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def __init__(self, rows):
+                self.rows = rows
+                self.closed = False
+
+            def cursor(self):
+                return FakeCursor(self.rows)
+
+            def close(self):
+                self.closed = True
+
+        # MYXWH comes first due to '_' wildcard in SHOW WAREHOUSES LIKE 'MY_WH'.
+        rows = [("MYXWH", "4X-Large", "STARTED", 600, 2, "STANDARD"),
+                ("MY_WH", "X-Small", "SUSPENDED", 60, 1, "STANDARD")]
+        sf = snowflake.Snowflake(FakeConn(rows), "my_wh", 60, {"snowflake": {"credits_per_hour": {"XS": 1, "4XL": 128}}})
+        self.assertEqual(sf.warehouse["name"], "MY_WH")
+        self.assertEqual(sf.warehouse["size"], "XS")
+
+        # If only wildcard-colliding name is returned, do not pick it.
+        sf2 = snowflake.Snowflake(FakeConn([rows[0]]), "my_wh", 60, {})
+        self.assertEqual(sf2.warehouse, {"name": "my_wh"})
+
+    def test_extract_does_not_fall_back_on_timeout_and_guards_old_period(self):
+        class TimeoutErr(RuntimeError):
+            sqlstate = "57014"
+
+        class AccessErr(RuntimeError):
+            sqlstate = "42S02"
+
+        class FakeConn:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        sf = snowflake.Snowflake.__new__(snowflake.Snowflake)
+        sf.conn = FakeConn()
+        sf.warehouse = {"name": "WH"}
+        sf.timeout = 60
+        sf.meter = Meter(1.0, True, 60, 60, "credits")
+
+        # Timeout on ACCOUNT_USAGE must propagate (never silently drop to 7-day INFORMATION_SCHEMA).
+        with mock.patch.object(sf, "_run", side_effect=TimeoutErr("Statement reached its statement timeout")):
+            with self.assertRaises(TimeoutErr):
+                sf.extract(period())
+
+        # Timeout mentioning ACCESS_HISTORY must also propagate instead of stripping ACCESS_HISTORY.
+        with mock.patch.object(sf, "_run", side_effect=TimeoutErr("timeout reading ACCESS_HISTORY")):
+            with self.assertRaises(TimeoutErr):
+                sf.extract(period())
+
+        # Permission/missing-view error falls back to INFORMATION_SCHEMA; period > 7d old guards start >= end.
+        old = Filters(start=dt.datetime(2020, 1, 1, tzinfo=UTC), end=dt.datetime(2020, 1, 10, tzinfo=UTC))
+        with mock.patch.object(sf, "_run", side_effect=AccessErr("Object 'SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY' does not exist or not authorized")), \
+                mock.patch.object(sf, "_info_schema", side_effect=AssertionError("must not query when start >= end")):
+            ex = sf.extract(old)
+        self.assertEqual(ex.meta["history"], "INFORMATION_SCHEMA.QUERY_HISTORY()")
+        self.assertEqual(ex.groups, [])
+        self.assertLessEqual(ex.meta["start"], ex.meta["end"])
+        self.assertTrue(any("ended before the last 7 days" in n for n in ex.meta["notes"]))
+
+    def test_window_deduplicates_query_ids_across_splits(self):
+        sf = snowflake.Snowflake.__new__(snowflake.Snowflake)
+        calls = 0
+
+        def fake_run(sql, params=None, **kw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Hit INFO_SCHEMA_LIMIT to trigger split.
+                return [{"query_id": f"q{i}"} for i in range(snowflake.INFO_SCHEMA_LIMIT)]
+            if calls == 2:
+                return [{"query_id": "a"}, {"query_id": "boundary"}]
+            return [{"query_id": "boundary"}, {"query_id": "b"}]
+
+        sf._run = fake_run
+        out = []
+        sf._window(dt.datetime(2026, 10, 1, 0, tzinfo=UTC), dt.datetime(2026, 10, 1, 2, tzinfo=UTC), out)
+        self.assertEqual([r["query_id"] for r in out], ["a", "boundary", "b"])
+
+    def test_table_info_uses_key_tuple_for_dotted_names(self):
+        sf = snowflake.Snowflake.__new__(snowflake.Snowflake)
+        seen_sql = []
+
+        def fake_run(sql, params=None, **kw):
+            seen_sql.append((sql, params))
+            return [{"table_catalog": "SHOP", "table_schema": "A.B", "table_name": "C.D",
+                     "table_type": "BASE TABLE", "row_count": 7, "bytes": 100, "last_altered": None}]
+
+        sf._run = fake_run
+        ref = statements.TableRef(written=("a.b", "c.d"), key=("shop", "a.b", "c.d"), name="SHOP.A.B.C.D")
+        info = sf.table_info([ref])
+        self.assertIn(("shop", "a.b", "c.d"), info)
+        self.assertEqual(info[("shop", "a.b", "c.d")].rows, 7)
+        self.assertEqual(seen_sql[0][1]["s0"], "A.B")
+
+    def test_snowflake_rerun_resets_session_namespace_when_unset_and_closes_on_init_fail(self):
+        class BadConn:
+            def __init__(self):
+                self.closed = False
+
+            def cursor(self):
+                raise RuntimeError("show failed")
+
+            def close(self):
+                self.closed = True
+
+        bad = BadConn()
+        with self.assertRaises(RuntimeError):
+            snowflake.Snowflake(bad, "WH", 60, {})
+        self.assertTrue(bad.closed)
+
+        executed = []
+
+        class Cur:
+            description = [("x", 0)]
+
+            def execute(self, sql, params=None, timeout=None):
+                executed.append(sql)
+                self._sql = sql
+                self._done = False
+
+            def fetchone(self):
+                if "CURRENT_DATABASE" in self._sql:
+                    return ("INIT_DB", "INIT_SCH")
+                return (1,)
+
+            def fetchmany(self, n):
+                if self._done:
+                    return []
+                self._done = True
+                return [(1,)]
+
+            def close(self):
+                pass
+
+        class Conn:
+            def cursor(self):
+                return Cur()
+
+        sf = snowflake.Snowflake.__new__(snowflake.Snowflake)
+        sf.conn = Conn()
+        sf.timeout = 60
+        sf.meter = Meter(1.0, True, 60, 60, "credits")
+        sf._initial_namespace = None
+        sf._namespace = (None, None)
+
+        s1 = types.SimpleNamespace(text="SELECT 1", database="SHOP", schema="SALES")
+        s2 = types.SimpleNamespace(text="SELECT 1", database="SHOP", schema=None)
+        s3 = types.SimpleNamespace(text="SELECT 1", database=None, schema=None)
+        self.assertTrue(sf.rerun(s1, 30, 100).ok)
+        self.assertTrue(sf.rerun(s2, 30, 100).ok)
+        self.assertTrue(sf.rerun(s3, 30, 100).ok)
+        uses = [q for q in executed if q.startswith("USE ")]
+        self.assertEqual(uses, ['USE SCHEMA "SHOP"."SALES"', 'USE DATABASE "SHOP"', 'USE SCHEMA "INIT_DB"."INIT_SCH"'])
+
 
 class DatabricksTest(unittest.TestCase):
     def test_system_history_groups(self):
@@ -142,6 +342,185 @@ class DatabricksTest(unittest.TestCase):
     def test_sizes(self):
         self.assertEqual(databricks.size_name("2X-Small"), "2XS")
         self.assertEqual(databricks.size_name("Medium"), "M")
+
+    def test_system_history_groups_populate_warehouse_sizes(self):
+        groups, _ = databricks.groups_from_system_history(
+            fixture("databricks_system_history.json"), ("main", "media"), {"abc123": "2XS"})
+        self.assertEqual(groups[0].warehouse_sizes, ["2XS"])
+
+    def test_server_hostname_guards(self):
+        self.assertEqual(databricks._server_hostname("https://adb-1.azuredatabricks.net/"), "adb-1.azuredatabricks.net")
+        self.assertEqual(databricks._server_hostname("http://localhost:8080/"), "localhost:8080")
+        self.assertEqual(databricks._server_hostname("HTTPS://foo.cloud.databricks.com///"), "foo.cloud.databricks.com")
+        for bad in (None, "", "   ", "https://", "http:///"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                databricks._server_hostname(bad)
+
+    def test_extract_lists_warehouses_warns_roles_and_notes_non_serverless(self):
+        class FakeCur:
+            def __init__(self, conn):
+                self.conn = conn
+                self.description = None
+                self._rows = []
+
+            def execute(self, sql, params=None):
+                self.conn.log.append(sql)
+                if "system.query.history" in sql:
+                    if self.conn.fail_history:
+                        raise RuntimeError("permission denied")
+                    data = fixture("databricks_system_history.json")
+                    cols = list(data[0].keys())
+                    self.description = [(c,) for c in cols]
+                    self._rows = [tuple(r[c] for c in cols) for r in data]
+                else:
+                    self.description = None
+                    self._rows = []
+
+            def fetchall(self):
+                return self._rows
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def __init__(self, fail_history=False):
+                self.fail_history = fail_history
+                self.log = []
+                self.closed = False
+
+            def cursor(self):
+                return FakeCur(self)
+
+            def close(self):
+                self.closed = True
+
+        wh1 = types.SimpleNamespace(id="abc123", name="main-wh", cluster_size="Small", state="RUNNING",
+                                    auto_stop_mins=5, enable_serverless_compute=False, warehouse_type="PRO")
+        wh2 = types.SimpleNamespace(id="other", name="other-wh", cluster_size="Medium", state="STOPPED",
+                                    auto_stop_mins=10, enable_serverless_compute=True, warehouse_type="PRO")
+        api_res = types.SimpleNamespace(res=fixture("databricks_api.json"), has_next_page=False, next_page_token=None)
+        w = types.SimpleNamespace(
+            warehouses=types.SimpleNamespace(get=lambda wid: wh1, list=lambda: [wh1, wh2]),
+            query_history=types.SimpleNamespace(list=lambda **kw: api_res),
+        )
+        pricing = {"databricks": {"dbu_per_hour": {"S": 12}, "minimum_seconds": 0}}
+        db = databricks.Databricks(FakeConn(), w, "abc123", 60, pricing, ("main", "media"))
+        ex = db.extract(period(roles=["ANALYST"]))
+        self.assertEqual(ex.meta["history"], "system.query.history")
+        self.assertEqual(ex.groups[0].warehouse_sizes, ["S"])
+        self.assertTrue(any("--roles was ignored" in n for n in ex.meta["notes"]), "must warn on normal path too")
+        self.assertTrue(any("not serverless" in n for n in ex.meta["notes"]))
+
+        # When pro_dbu_per_hour is supplied, enable_serverless_compute=False uses it without fallback note.
+        pricing_pro = {"databricks": {"dbu_per_hour": {"S": 12}, "pro_dbu_per_hour": {"S": 8}, "minimum_seconds": 0}}
+        db_pro = databricks.Databricks(FakeConn(), w, "abc123", 60, pricing_pro, ("main", "media"))
+        self.assertEqual(db_pro.meter.rate, 8)
+        ex_pro = db_pro.extract(period())
+        self.assertFalse(any("not serverless" in n for n in ex_pro.meta["notes"]))
+
+        # API fallback also gets sizes for ALL workspace warehouses (including "other" -> "M").
+        db_api = databricks.Databricks(FakeConn(fail_history=True), w, "abc123", 60, pricing_pro, ("main", "media"))
+        fake_sdk = types.SimpleNamespace(QueryFilter=lambda **kw: kw, TimeRange=lambda **kw: kw)
+        with mock.patch.dict("sys.modules", {"databricks": types.SimpleNamespace(),
+                                             "databricks.sdk": types.SimpleNamespace(),
+                                             "databricks.sdk.service": types.SimpleNamespace(),
+                                             "databricks.sdk.service.sql": fake_sdk}):
+            ex_api = db_api.extract(period(roles=["ANALYST"]))
+        self.assertEqual(ex_api.meta["history"], "Query History API")
+        self.assertTrue(any("--roles was ignored" in n for n in ex_api.meta["notes"]))
+        all_sizes = {sz for g in ex_api.groups for sz in g.warehouse_sizes}
+        self.assertEqual(all_sizes, {"S", "M"})
+
+    def test_databricks_init_closes_conn_on_failure_and_rerun_resets_ns_and_uses_toomany(self):
+        class BadConn:
+            def __init__(self):
+                self.closed = False
+
+            def cursor(self):
+                raise RuntimeError("boom")
+
+            def close(self):
+                self.closed = True
+
+        bad = BadConn()
+        with self.assertRaises(RuntimeError):
+            databricks.Databricks(bad, None, "abc", 60, {}, ("main", "media"), warehouse={"name": "w"})
+        self.assertTrue(bad.closed)
+
+        executed = []
+
+        class Cur:
+            def __init__(self, mode="ok"):
+                self.mode = mode
+                self.description = None
+                self._sent = 0
+
+            def execute(self, sql, params=None):
+                executed.append(sql)
+                self._sql = sql
+                self._sent = 0
+                if self.mode == "overflow" and sql == "SELECT 1":
+                    raise OverflowError("numeric overflow in driver")
+                self.description = [("x",)] if "SELECT" in sql else None
+
+            def fetchone(self):
+                if "current_catalog" in self._sql:
+                    return ("init_cat", "init_sch")
+                return (1,)
+
+            def fetchmany(self, n):
+                if self.mode == "too_many":
+                    return [(i,) for i in range(n)]
+                if self._sent:
+                    return []
+                self._sent = 1
+                return [(1,)]
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                pass
+
+        class Conn:
+            def __init__(self):
+                self.mode = "ok"
+
+            def cursor(self):
+                return Cur(self.mode)
+
+            def close(self):
+                pass
+
+        conn = Conn()
+        db = databricks.Databricks(conn, None, "abc", 60, {}, ("main", "media"), warehouse={"name": "w"})
+        executed.clear()
+
+        # Reset catalog/schema when switching to unset schema or unset namespace.
+        s1 = types.SimpleNamespace(text="SELECT 1", database="cat1", schema="sch1")
+        s2 = types.SimpleNamespace(text="SELECT 1", database="cat1", schema=None)
+        s3 = types.SimpleNamespace(text="SELECT 1", database=None, schema=None)
+        self.assertTrue(db.rerun(s1, 30, 10).ok)
+        self.assertTrue(db.rerun(s2, 30, 10).ok)
+        self.assertTrue(db.rerun(s3, 30, 10).ok)
+        uses = [q for q in executed if q.startswith("USE ")]
+        self.assertEqual(uses, [
+            "USE CATALOG `cat1`", "USE SCHEMA `sch1`",
+            "USE CATALOG `cat1`", "USE SCHEMA `default`",
+            "USE CATALOG `init_cat`", "USE SCHEMA `init_sch`",
+        ])
+
+        # Exceeding max_rows triggers private _TooMany -> skipped, whereas real OverflowError -> error.
+        conn.mode = "too_many"
+        rr_many = db.rerun(s3, 30, 5)
+        self.assertFalse(rr_many.ok)
+        self.assertEqual(rr_many.skipped, "returned more than 5 rows")
+
+        conn.mode = "overflow"
+        rr_ovf = db.rerun(s3, 30, 5)
+        self.assertFalse(rr_ovf.ok)
+        self.assertIsNone(rr_ovf.skipped)
+        self.assertIn("numeric overflow", rr_ovf.error)
 
 
 class MeterTest(unittest.TestCase):

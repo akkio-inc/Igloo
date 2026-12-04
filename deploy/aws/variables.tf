@@ -139,7 +139,7 @@ variable "node_min_size" {
 }
 
 variable "node_max_size" {
-  description = "Maximum number of nodes. No cluster autoscaler is installed, so this is an upper bound for manual scaling."
+  description = "Maximum number of nodes in the default node group. The cluster autoscaler installed with workers_enabled scales only the worker node groups, so this is an upper bound for manual scaling."
   type        = number
   default     = 4
 
@@ -327,13 +327,13 @@ variable "igloo_image_repository" {
 }
 
 variable "igloo_image_tag" {
-  description = "Igloo image tag. Empty uses the chart's appVersion."
+  description = "Igloo image tag or sha256 digest. Empty uses the chart's appVersion."
   type        = string
   default     = ""
 
   validation {
-    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.igloo_image_tag)) || var.igloo_image_tag == ""
-    error_message = "igloo_image_tag must be empty or a valid image tag."
+    condition     = var.igloo_image_tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.igloo_image_tag)) || can(regex("^sha256:[0-9a-f]{64}$", var.igloo_image_tag))
+    error_message = "igloo_image_tag must be empty, a valid image tag, or a sha256 digest (sha256:<64 hex characters>)."
   }
 }
 
@@ -360,7 +360,7 @@ variable "igloo_cpu_request" {
 }
 
 variable "igloo_memory" {
-  description = "Memory request and limit per igloo pod. DuckDB uses about 80% of it unless duckdb_memory_limit is set."
+  description = "Memory request and limit per igloo pod. DuckDB uses about 73% of it unless duckdb_memory_limit is set."
   type        = string
   default     = "12Gi"
 
@@ -371,7 +371,7 @@ variable "igloo_memory" {
 }
 
 variable "duckdb_memory_limit" {
-  description = "DuckDB memory limit per pod, e.g. 10GB. Empty lets the chart use about 80% of igloo_memory."
+  description = "DuckDB memory limit per pod, e.g. 10GB. Empty lets the chart use about 73% of igloo_memory."
   type        = string
   default     = ""
 
@@ -487,7 +487,7 @@ variable "tls_private_key_pem" {
 ################################################################################
 
 variable "workers_enabled" {
-  description = "Provision node groups for distributed-execution workers, which scale from zero, install the Kubernetes cluster autoscaler to scale them, and turn workers on in the chart. Off by default, so existing deployments are unchanged."
+  description = "Provision node groups for distributed-execution workers, which scale from zero, install the Kubernetes cluster autoscaler to scale them, and turn workers on in the chart. On by default; worker node groups stay at zero nodes until a statement needs workers."
   type        = bool
   default     = true
 }

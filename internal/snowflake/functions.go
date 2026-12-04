@@ -435,8 +435,8 @@ func init() {
 	add(tmpl(1, "coalesce(", 0, ", 0)"), "ZEROIFNULL")
 	add(tmpl(1, "nullif(", 0, ", 0)"), "NULLIFZERO")
 	add(tmpl(2, "(", 0, " IS NOT DISTINCT FROM ", 1, ")"), "EQUAL_NULL")
-	add(tmpl(2, "CASE WHEN ", 1, " = 0 THEN 0 ELSE sf_div(", 0, ", ", 1, ") END"), "DIV0")
-	add(tmpl(2, "CASE WHEN ", 1, " = 0 OR ", 1, " IS NULL THEN 0 ELSE sf_div(", 0, ", ", 1, ") END"), "DIV0NULL")
+	add(tmpl(2, "CASE WHEN ", 0, " IS NULL THEN NULL WHEN ", 1, " = 0 THEN 0 ELSE sf_div(", 0, ", ", 1, ") END"), "DIV0")
+	add(tmpl(2, "CASE WHEN ", 0, " IS NULL THEN NULL WHEN ", 1, " = 0 OR ", 1, " IS NULL THEN 0 ELSE sf_div(", 0, ", ", 1, ") END"), "DIV0NULL")
 	add(simple(decode), "DECODE")
 	add(simple(greatestLeast), "GREATEST", "LEAST")
 	add(rename("greatest", 1, -1), "GREATEST_IGNORE_NULLS")
@@ -786,7 +786,7 @@ func dateAdd(c *call) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.args[1][0].kind == kVariant {
+	if len(c.args[1]) > 0 && c.args[1][0].kind == kVariant {
 		c.args[1][0].v.mode = vNumber
 	}
 	return addParts(c, part, c.args[2], c.arg(1))
@@ -1343,6 +1343,9 @@ func castTo(c *call, typ string, try bool) (*node, error) {
 	if err := c.argc(1, 2); err != nil {
 		return nil, err
 	}
+	if len(trim(c.args[0])) == 0 {
+		return nil, &Error{Code: CodeSyntax, Message: "expected a value in " + c.name}
+	}
 	return castExpr(c.args[0], sqlType{duck: typ}, try), nil
 }
 
@@ -1360,6 +1363,9 @@ func castCall(c *call, try bool) (*node, error) {
 		}
 	}
 	if as < 0 {
+		return nil, &Error{Code: CodeSyntax, Message: "expected " + c.name + "(value AS type)"}
+	}
+	if len(trim(a[:as])) == 0 {
 		return nil, &Error{Code: CodeSyntax, Message: "expected " + c.name + "(value AS type)"}
 	}
 	q := nextSig(a, as)
@@ -1513,6 +1519,11 @@ func stringOperand(c *call, k int) *node {
 func concatWS(c *call) (*node, error) {
 	if err := c.argc(2, -1); err != nil {
 		return nil, err
+	}
+	if len(c.args) == 2 {
+		n := c.out("CASE WHEN ", stringOperand(c, 0), " IS NULL THEN NULL ELSE ", stringOperand(c, 1), " END")
+		n.str = true
+		return n, nil
 	}
 	parts := []any{"("}
 	for k := 1; k < len(c.args); k++ {

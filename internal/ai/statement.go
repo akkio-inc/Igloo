@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+)
+
+const (
+	// defaultStatementMaxFlights bounds how many completed flights a Statement
+	// retains for within-statement deduplication so huge queries cannot OOM.
+	defaultStatementMaxFlights = 16_384
+	// defaultStatementMaxFlightBytes bounds the total bytes of retained
+	// completed flight keys and values in a Statement.
+	defaultStatementMaxFlightBytes = 64 << 20
 )
 
 // Statement runs the AI functions of one statement. DuckDB calls them on
@@ -25,9 +35,13 @@ type Statement struct {
 	usable []*binding
 	sent   atomic.Int64
 
-	mu      sync.Mutex
-	flights map[string]*flight
-	spend   Spend
+	mu             sync.Mutex
+	flights        map[string]*flight
+	flightLRU      *list.List // completed flights, front = MRU, values are string keys
+	flightBytes    int64
+	maxFlights     int
+	maxFlightBytes int64
+	spend          Spend
 	// reserved is the estimated cost of the calls in flight.
 	reserved float64
 	// byModel is what was sent to each model, as integration/model.
@@ -43,6 +57,8 @@ type flight struct {
 	done  chan struct{}
 	value []byte
 	err   error
+	elem  *list.Element
+	bytes int64
 }
 
 // call is a call a function makes for one distinct input.
@@ -64,6 +80,8 @@ type call struct {
 	// group, when set, sends calls with the same group together: run
 	// then takes the group's calls (see batch).
 	group string
+	// batchSize, when positive, caps this call's group batch size.
+	batchSize int
 	// input is the call's input, for a batch that sends several calls'
 	// inputs in one request; payload, when the input is not text.
 	input   string
@@ -171,6 +189,8 @@ func (s *Statement) do(calls []*call, batch batchRunner, batchSize int) ([][]byt
 			s.flights[c.key] = f
 			owned = append(owned, c)
 			ownedFlights = append(ownedFlights, f)
+		} else if f.elem != nil && s.flightLRU != nil {
+			s.flightLRU.MoveToFront(f.elem)
 		}
 		waits[i] = f
 	}
@@ -196,12 +216,56 @@ func (s *Statement) do(calls []*call, batch batchRunner, batchSize int) ([][]byt
 	return values, errs, nil
 }
 
+// recordCompletedFlight adds a completed flight to the statement's bounded
+// LRU and evicts the oldest completed flights beyond the entry or byte cap.
+// In-flight entries are never in flightLRU and are never evicted.
+func (s *Statement) recordCompletedFlight(key string, f *flight) {
+	maxEntries := s.maxFlights
+	if maxEntries <= 0 {
+		maxEntries = defaultStatementMaxFlights
+	}
+	maxBytes := s.maxFlightBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultStatementMaxFlightBytes
+	}
+	size := int64(len(key) + len(f.value))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flights[key] != f {
+		return
+	}
+	if size > maxBytes {
+		delete(s.flights, key)
+		return
+	}
+	if s.flightLRU == nil {
+		s.flightLRU = list.New()
+	}
+	f.bytes = size
+	f.elem = s.flightLRU.PushFront(key)
+	s.flightBytes += size
+	for s.flightLRU.Len() > maxEntries || s.flightBytes > maxBytes {
+		back := s.flightLRU.Back()
+		if back == nil {
+			break
+		}
+		evictKey := back.Value.(string)
+		s.flightLRU.Remove(back)
+		if ef, ok := s.flights[evictKey]; ok {
+			s.flightBytes -= ef.bytes
+			ef.elem = nil
+			delete(s.flights, evictKey)
+		}
+	}
+}
+
 // resolve answers the owned calls: from the cache, then from providers,
 // and puts what providers answered in the cache.
 func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner, batchSize int) {
-	finish := func(f *flight, value []byte, err error) {
+	finish := func(key string, f *flight, value []byte, err error) {
 		f.value, f.err = value, err
 		close(f.done)
+		s.recordCompletedFlight(key, f)
 	}
 	// The cache first.
 	var misses []int
@@ -222,7 +286,7 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 				s.mu.Lock()
 				s.spend.CacheHits++
 				s.mu.Unlock()
-				finish(flights[i], e.Value, nil)
+				finish(c.key, flights[i], e.Value, nil)
 				continue
 			}
 			misses = append(misses, i)
@@ -246,7 +310,7 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 		}
 		s.mu.Unlock()
 		for _, i := range misses {
-			finish(flights[i], nil, errDryRun)
+			finish(calls[i].key, flights[i], nil, errDryRun)
 		}
 		return
 	}
@@ -267,8 +331,12 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 		}
 		for _, g := range order {
 			idx := groups[g]
-			for start := 0; start < len(idx); start += max(batchSize, 1) {
-				jobs = append(jobs, job{idx[start:min(start+max(batchSize, 1), len(idx))]})
+			step := max(batchSize, 1)
+			if calls[idx[0]].batchSize > 0 {
+				step = min(step, calls[idx[0]].batchSize)
+			}
+			for start := 0; start < len(idx); start += step {
+				jobs = append(jobs, job{idx[start:min(start+step, len(idx))]})
 			}
 		}
 	} else {
@@ -291,7 +359,7 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 		}
 		if err := s.reserve(first.b, first.model, est); err != nil {
 			for _, i := range j.idx {
-				finish(flights[i], nil, err)
+				finish(calls[i].key, flights[i], nil, err)
 			}
 			continue
 		}
@@ -335,14 +403,14 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 			for k, i := range j.idx {
 				c := calls[i]
 				if err != nil {
-					finish(flights[i], nil, err)
+					finish(c.key, flights[i], nil, err)
 					continue
 				}
 				var v []byte
 				if k < len(values) {
 					v = values[k]
 				}
-				finish(flights[i], v, nil)
+				finish(c.key, flights[i], v, nil)
 				if s.rt.opts.Cache && v != nil {
 					entMu.Lock()
 					entries = append(entries, CacheEntry{Key: c.key, Function: c.fn, Model: c.b.in.Name + "/" + c.model, Value: v,
@@ -424,8 +492,10 @@ func cost(in Integration, model string, u Usage) float64 {
 	if !ok {
 		return 0
 	}
-	fresh := float64(u.InputTokens - u.CachedInputTokens)
-	return (fresh*p.Input + float64(u.CachedInputTokens)*p.Input/10 + float64(u.OutputTokens)*p.Output) / 1e6
+	fresh := max(float64(u.InputTokens-u.CachedInputTokens), 0)
+	cached := max(float64(u.CachedInputTokens), 0)
+	out := max(float64(u.OutputTokens), 0)
+	return (fresh*p.Input + cached*p.Input/10 + out*p.Output) / 1e6
 }
 
 // binding returns the integration that serves fn with model, as SQL names

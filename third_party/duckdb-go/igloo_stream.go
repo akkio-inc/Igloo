@@ -119,6 +119,9 @@ type streamRows struct {
 // Next reads the next row, which DuckDB may compute now. At the end of the
 // rows, it returns io.EOF, or the error that ended them.
 func (r *streamRows) Next(dst []driver.Value) error {
+	if r.closed {
+		return io.EOF
+	}
 	err := r.rows.Next(dst)
 	if !errors.Is(err, io.EOF) {
 		return err

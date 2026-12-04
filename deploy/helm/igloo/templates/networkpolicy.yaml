@@ -53,10 +53,10 @@ spec:
 {{- end }}
 {{- if .Values.objectStorage.enabled }}
 ---
-# Bundled object store: igloo (table data) and Lakekeeper (metadata files),
-# and networkPolicy.objectStorageFrom: engines that read and write table
-# files with the credentials for one table that the Iceberg REST catalog
-# hands them.
+# Bundled object store: igloo and its workers (table data), Lakekeeper
+# (metadata files), and networkPolicy.objectStorageFrom: engines that read
+# and write table files with the credentials for one table that the Iceberg
+# REST catalog hands them.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -72,6 +72,9 @@ spec:
   ingress:
     - from:
         {{- include "igloo.enginePeers" . | nindent 8 }}
+        {{- with (include "igloo.workerPeers" .) }}
+        {{- . | nindent 8 }}
+        {{- end }}
         - podSelector:
             matchLabels:
               {{- $catalog | nindent 14 }}

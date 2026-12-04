@@ -54,3 +54,25 @@ resource "azurerm_storage_container" "warehouse" {
   storage_account_id    = azurerm_storage_account.this.id
   container_access_type = "private"
 }
+
+# Partitioned joins exchange rows under _igloo_shuffle/; Igloo deletes them
+# when a statement ends, and this deletes anything a stopped pod left behind.
+resource "azurerm_storage_management_policy" "warehouse" {
+  storage_account_id = azurerm_storage_account.this.id
+
+  rule {
+    name    = "expire-shuffle"
+    enabled = true
+
+    filters {
+      prefix_match = ["${var.filesystem_name}/warehouse/_igloo_shuffle/"]
+      blob_types   = ["blockBlob"]
+    }
+
+    actions {
+      base_blob {
+        delete_after_days_since_modification_greater_than = 1
+      }
+    }
+  }
+}

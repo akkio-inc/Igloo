@@ -249,6 +249,40 @@ class RunTest(unittest.TestCase):
         self.assertIsNone(elt.begin("rollup"))
         self.assertEqual(elt.skipped["rollup"], 1)
 
+    def test_listings_strip_catalog_prefix_for_qualified_schema(self):
+        log, lock = [], threading.Lock()
+        args = mixed.parse(["run", "--schema", "lake.mixed", "--dashboard-users", "0", "--elt-streams", "0",
+                            "--listing-streams", "4", "--duration", "0.15", "--warmup", "0", "--run-id", "ls"])
+        mixed.run(args, lambda cls: FakeConn(log, lock, delay=0.0))
+        tables_q = [q for q in log if "information_schema.tables" in q]
+        cols_q = [q for q in log if "information_schema.columns" in q]
+        desc_q = [q for q in log if "DESCRIBE " in q]
+        self.assertTrue(tables_q and all("table_schema = 'mixed'" in q for q in tables_q), tables_q)
+        self.assertTrue(cols_q and all("table_schema = 'mixed'" in q for q in cols_q), cols_q)
+        self.assertTrue(desc_q and all("DESCRIBE lake.mixed.daily_delivery" in q for q in desc_q), desc_q)
+
+    def test_sampler_stops_before_draining_slow_post_window_threads_and_cancels_timer(self):
+        log, lock = [], threading.Lock()
+        # A heavy query that takes 0.45s runs past the 0.15s window; sampler must stop at until, not after drain.
+        args = mixed.parse(["run", "--dashboard-users", "0", "--elt-streams", "0", "--heavy-sessions", "1",
+                            "--duration", "0.15", "--warmup", "0", "--run-id", "sw"])
+        sampler = mixed.WorkerSampler("http://x", fetch=lambda u: "igloo_distributed_workers 4\n")
+        t_start = time.time()
+        res = mixed.run(args, lambda cls: FakeConn(log, lock, delay=0.45), sampler)
+        self.assertFalse(sampler.is_alive())
+        self.assertGreaterEqual(res["end"] - t_start, 0.4)
+        # All sampler samples must have been recorded before draining completed (near t1, well before res["end"]).
+        self.assertTrue(sampler.stop.is_set())
+        self.assertLess(sampler.last_t, res["end"] - 0.15)
+
+        # Warmup longer than threads: timer must be canceled so counting never flips after run() returns.
+        args2 = mixed.parse(["run", "--dashboard-users", "0", "--elt-streams", "0", "--duration", "0.05",
+                             "--warmup", "10.0", "--run-id", "tm"])
+        sampler2 = mixed.WorkerSampler("http://x", fetch=lambda u: "igloo_distributed_workers 4\n")
+        mixed.run(args2, lambda cls: FakeConn(log, lock, delay=0.0), sampler2)
+        self.assertFalse(sampler2.counting)
+        self.assertFalse(sampler2.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,9 @@ func withoutOrder(n node) error {
 		switch str(mod["type"]) {
 		case "ORDER_MODIFIER":
 		case "DISTINCT_MODIFIER":
+			if len(list(mod["distinct_on_targets"])) > 0 {
+				return refuse("it has DISTINCT ON")
+			}
 			kept = append(kept, m)
 		default:
 			return refuse("it has LIMIT or OFFSET")
@@ -456,6 +459,8 @@ func (p *Plan) promote(ctx context.Context, root node) (node, error) {
 	}
 	var groups []any
 	switch {
+	case hasDistinctOn(inner):
+		return nil, refuse("it has DISTINCT ON")
 	case hasDistinct(inner):
 		groups = append(groups, selects...)
 		inner["modifiers"] = []any{}
@@ -574,6 +579,15 @@ func (p *Plan) aggregates(n node) bool {
 func hasDistinct(n node) bool {
 	for _, m := range list(n["modifiers"]) {
 		if mod, _ := m.(node); str(mod["type"]) == "DISTINCT_MODIFIER" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDistinctOn(n node) bool {
+	for _, m := range list(n["modifiers"]) {
+		if mod, _ := m.(node); str(mod["type"]) == "DISTINCT_MODIFIER" && len(list(mod["distinct_on_targets"])) > 0 {
 			return true
 		}
 	}

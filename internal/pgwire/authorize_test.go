@@ -18,6 +18,9 @@ func TestRequiredRole(t *testing.T) {
 		{duckdb.STATEMENT_TYPE_SELECT, "SELECT 1", auth.RoleReader},
 		{duckdb.STATEMENT_TYPE_SELECT, "SELECT * FROM duckdb_secrets()", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_SELECT, `SELECT * FROM "DuckDB_Secrets"()`, auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, `SELECT * FROM U&"\0064uckdb_secrets"()`, auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, `SELECT * FROM U&"!0064uckdb_secrets" UESCAPE '!'()`, auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, "SELECT 1 -- comment\rSELECT * FROM duckdb_secrets()", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_SELECT, "SELECT which_secret('s3://b/x', 's3')", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_SELECT, "SELECT 'duckdb_secrets' AS note", auth.RoleReader},
 		{duckdb.STATEMENT_TYPE_SELECT, "SELECT * FROM set_iceberg_table_properties(t, {'history.expire.max-snapshot-age-ms': '1'})", auth.RoleWriter},
@@ -45,7 +48,12 @@ func TestRequiredRole(t *testing.T) {
 		{duckdb.STATEMENT_TYPE_EXPLAIN, "EXPLAIN (ANALYSE) DELETE FROM t", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_EXPLAIN, "EXPLAIN ANALYZE SET memory_limit = '1GB'", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA table_info('t')", auth.RoleReader},
-		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA tpch(1)", auth.RoleReader},
+		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA tpch(1)", auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, "PRAGMA tpch(1)", auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, "CALL tpch(1)", auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA tpcds(1)", auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, "PRAGMA tpcds(1)", auth.RoleAdmin},
+		{duckdb.STATEMENT_TYPE_SELECT, "CALL tpcds(1)", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA threads=4", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA enable_profiling", auth.RoleAdmin},
 		{duckdb.STATEMENT_TYPE_PRAGMA, "PRAGMA /*table_info*/ enable_profiling", auth.RoleAdmin},
@@ -141,6 +149,10 @@ func TestForbidden(t *testing.T) {
 		"SELECT * FROM query_table((SELECT 'lake.public.t'))",
 		"SELECT * FROM query_table(['a.' || 'fgb'])",
 		"SELECT * FROM t, query_table(format('{}', x))",
+		// Unicode-escaped identifiers are refused as defense-in-depth.
+		`SELECT * FROM U&"\0064uckdb_secrets"()`,
+		`SELECT * FROM u&"contacts"`,
+		`SELECT * FROM U&"!0071uery" UESCAPE '!'('SELECT 1')`,
 	}
 	for _, q := range refused {
 		for _, role := range []auth.Role{auth.RoleAdmin, auth.RoleReader} {

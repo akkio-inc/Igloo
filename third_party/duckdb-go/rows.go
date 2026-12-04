@@ -20,6 +20,8 @@ type rows struct {
 	chunk DataChunk
 	// closeChunk is true after the first iteration of Next.
 	closeChunk bool
+	// closed is true after Close has run (Igloo patch).
+	closed bool
 	// rowCount is the number of scanned rows.
 	rowCount int
 	// cached column metadata to avoid repeated CGO calls
@@ -60,6 +62,9 @@ func (r *rows) Columns() []string {
 // returns io.EOF. (Igloo patch: Next's loop, which NextChunk runs too; see
 // igloo_rowchunk.go.)
 func (r *rows) advance() error {
+	if r.closed {
+		return io.EOF
+	}
 	for r.rowCount == r.chunk.size {
 		if r.closeChunk {
 			r.chunk.close()
@@ -80,6 +85,9 @@ func (r *rows) advance() error {
 }
 
 func (r *rows) Next(dst []driver.Value) error {
+	if r.closed {
+		return io.EOF
+	}
 	if err := r.advance(); err != nil {
 		return err
 	}
@@ -178,9 +186,15 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 }
 
 func (r *rows) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
 	if r.closeChunk {
 		r.chunk.close()
+		r.closeChunk = false
 	}
+	r.rowCount = r.chunk.size
 	r.guard(func() { mapping.DestroyResult(&r.res) })
 
 	var err error

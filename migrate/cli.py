@@ -79,9 +79,27 @@ def filters(args, now) -> Filters:
     for c in classes:
         if c not in statements.CLASSES:
             raise SystemExit(f"--statement-types: {c} is not one of {', '.join(statements.CLASSES)}")
-    return Filters(start=parse_time(args.since, now), end=parse_time(args.until, now) if args.until else now,
+    try:
+        start = parse_time(args.since, now)
+    except ValueError as e:
+        raise SystemExit(f"--since {args.since!r}: {e}") from None
+    try:
+        end = parse_time(args.until, now) if args.until else now
+    except ValueError as e:
+        raise SystemExit(f"--until {args.until!r}: {e}") from None
+    if start >= end:
+        raise SystemExit(f"--since ({start.isoformat()}) must be before --until ({end.isoformat()})")
+    return Filters(start=start, end=end,
                    users=csv(args.users), roles=csv(args.roles), warehouses=csv(args.warehouses), classes=classes,
                    max_groups=args.max_groups)
+
+
+def validate_maps(maps: list[str]) -> None:
+    for m in maps:
+        try:
+            inventory.Rule.parse(m, "lake")
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
 
 
 def save_extract(out: pathlib.Path, ex: Extract):
@@ -109,9 +127,10 @@ def log(msg: str):
 def cmd_extract(args):
     out = check_out(args.out)
     pricing = load_pricing(args.pricing, args.set)
+    f = filters(args, dt.datetime.now(dt.timezone.utc))
     src = connect_source(args, pricing)
     try:
-        ex = src.extract(filters(args, dt.datetime.now(dt.timezone.utc)))
+        ex = src.extract(f)
     finally:
         src.close()
     save_extract(out, ex)
@@ -123,6 +142,7 @@ def cmd_report(args):
     now = dt.datetime.now(dt.timezone.utc)
     pricing = load_pricing(args.pricing, args.set)
     f = filters(args, now)
+    validate_maps(args.map)
     # Both ends before the history is read, which takes minutes: a wrong
     # password should not cost them.
     igloo = Igloo(args.igloo, args.timeout)

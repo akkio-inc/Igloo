@@ -22,7 +22,7 @@ func (sc *scanner) skip() {
 		case strings.ContainsRune(" \t\r\n\f", rune(sc.s[sc.i])):
 			sc.i++
 		case strings.HasPrefix(sc.s[sc.i:], "--"):
-			if n := strings.IndexByte(sc.s[sc.i:], '\n'); n >= 0 {
+			if n := strings.IndexAny(sc.s[sc.i:], "\r\n"); n >= 0 {
 				sc.i += n
 			} else {
 				sc.i = len(sc.s)

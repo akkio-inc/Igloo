@@ -102,11 +102,13 @@ func (p *Proxy) SetGuard(g Guard) {
 }
 
 var (
-	tablePath     = regexp.MustCompile(`^v1/[^/?]+/namespaces/([^/?]+)/tables/([^/?]+)$`)
-	tablesPath    = regexp.MustCompile(`^v1/[^/?]+/namespaces/([^/?]+)/tables$`)
-	registerPath  = regexp.MustCompile(`^v1/[^/?]+/namespaces/([^/?]+)/register$`)
-	namespacePath = regexp.MustCompile(`^v1/[^/?]+/namespaces/([^/?]+)$`)
-	renamePath    = regexp.MustCompile(`^v1/[^/?]+/tables/rename$`)
+	tablePath       = regexp.MustCompile(`^v1/(?:[^/?]+/)?namespaces/([^/?]+)/tables/([^/?]+)$`)
+	tablesPath      = regexp.MustCompile(`^v1/(?:[^/?]+/)?namespaces/([^/?]+)/tables$`)
+	registerPath    = regexp.MustCompile(`^v1/(?:[^/?]+/)?namespaces/([^/?]+)/register$`)
+	namespacePath   = regexp.MustCompile(`^v1/(?:[^/?]+/)?namespaces/([^/?]+)$`)
+	renamePath      = regexp.MustCompile(`^v1/(?:[^/?]+/)?tables/rename$`)
+	viewPath        = regexp.MustCompile(`^v1/(?:[^/?]+/)?namespaces/([^/?]+)/views/([^/?]+)$`)
+	oauthTokensPath = regexp.MustCompile(`^v1/(?:[^/?]+/)?oauth/tokens$`)
 )
 
 // check has the Guard, if there is one, check c. It returns the answer
@@ -127,7 +129,7 @@ func (p *Proxy) check(c *change) *result {
 	defer cancel()
 	for _, ch := range changes {
 		if ch.Op == OpDrop {
-			ch.Location = p.location(ctx, c.rest)
+			ch.Location = p.location(ctx, c.rest, c.header)
 		}
 		v, err := g.Check(ctx, ch)
 		var r *Refusal
@@ -172,9 +174,9 @@ func withPurge(rest string) string {
 }
 
 // location is the location of the table at path, or "".
-func (p *Proxy) location(ctx context.Context, rest string) string {
+func (p *Proxy) location(ctx context.Context, rest string, header http.Header) string {
 	path, _, _ := strings.Cut(rest, "?")
-	res, err := p.get(ctx, path)
+	res, err := p.get(ctx, path, header)
 	if err != nil || res.status != http.StatusOK {
 		return ""
 	}
@@ -206,8 +208,9 @@ func unescape(s string) string {
 }
 
 // parseChanges reads what change c does; ok is false for a change the
-// proxy cannot read, which it refuses. Changes to views and namespaces'
-// properties pass.
+// proxy cannot read or does not recognize, which it refuses (fail closed).
+// Known non-table changes (creating namespaces, setting namespace properties,
+// views, scan metrics, and OAuth token exchanges) pass.
 func (p *Proxy) parseChanges(c *change) (out []*Change, ok bool) {
 	path, query, _ := strings.Cut(c.rest, "?")
 	switch {
@@ -220,9 +223,12 @@ func (p *Proxy) parseChanges(c *change) (out []*Change, ok bool) {
 		if m := namespacePath.FindStringSubmatch(path); m != nil {
 			return []*Change{{Op: OpDropNamespace, Namespace: namespace(m[1])}}, true
 		}
-		return nil, true
+		if viewPath.MatchString(path) {
+			return nil, true
+		}
+		return nil, false
 	case c.method != http.MethodPost:
-		return nil, true
+		return nil, false
 	case renamePath.MatchString(path):
 		var req struct {
 			Source      *jsonIdent `json:"source"`
@@ -256,8 +262,15 @@ func (p *Proxy) parseChanges(c *change) (out []*Change, ok bool) {
 		return []*Change{{Op: OpRegister, Namespace: namespace(m[1]), Name: req.Name}}, true
 	case commitPath.MatchString(c.rest):
 		return parseCommitChanges(path, c.body)
+	case namespacesPath.MatchString(path),
+		namespacePropertiesPath.MatchString(path),
+		metricsPath.MatchString(path),
+		viewsPath.MatchString(path),
+		renameViewPath.MatchString(path),
+		oauthTokensPath.MatchString(path):
+		return nil, true
 	}
-	return nil, true
+	return nil, false
 }
 
 type jsonIdent struct {

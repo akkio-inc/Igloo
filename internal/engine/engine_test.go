@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akkio-inc/igloo/internal/catalogproxy"
 	"github.com/akkio-inc/igloo/internal/config"
 	"github.com/akkio-inc/igloo/internal/memlimit"
 )
@@ -392,5 +393,23 @@ func TestObjectStorageConnectionsAreReused(t *testing.T) {
 	defer conn.Close() //nolint:errcheck
 	if got := queryOne(t, conn, "SELECT current_setting('httpfs_connection_caching')::VARCHAR"); got != "true" {
 		t.Fatalf("httpfs_connection_caching is %s", got)
+	}
+}
+
+func TestHoldCommitNestedNamespace(t *testing.T) {
+	proxy, err := catalogproxy.New(catalogproxy.Options{Catalog: "http://127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close() //nolint:errcheck
+	e := &Engine{proxy: proxy}
+	h := e.HoldCommit("org.sales", "orders", "/tmp/refresh")
+	if h == nil {
+		t.Fatal("expected CommitHold for nested namespace")
+	}
+	defer h.Release()
+	// A direct hold on []string{"org", "sales"} must collide with e.HoldCommit("org.sales", ...).
+	if proxy.HoldCommit([]string{"org", "sales"}, "orders", "/tmp/refresh2") != nil {
+		t.Error("Engine.HoldCommit did not split nested schema on '.'")
 	}
 }

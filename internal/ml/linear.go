@@ -59,6 +59,11 @@ func FitLinearLevels(x *Frame, y []float64, logistic bool, lambda float64, maxLe
 	if x.N == 0 || len(y) != x.N {
 		return nil, errors.New("a linear model needs rows, and a label for each")
 	}
+	for _, v := range y {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, errors.New("a linear model's targets must be finite numbers")
+		}
+	}
 	if lambda <= 0 {
 		lambda = 1e-6 * float64(x.N)
 	}
@@ -382,7 +387,7 @@ func solveSPD(A, b []float64, p int) ([]float64, []float64, error) {
 				s -= L[i*p+k] * L[j*p+k]
 			}
 			if i == j {
-				if s <= 0 {
+				if !(s > 0) || math.IsInf(s, 0) {
 					return nil, nil, errors.New("the features are collinear")
 				}
 				L[i*p+i] = math.Sqrt(s)

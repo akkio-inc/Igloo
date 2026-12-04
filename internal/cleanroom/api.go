@@ -99,6 +99,12 @@ func (api *API) handle(h func(*http.Request, Actor) (any, error)) http.HandlerFu
 		start := time.Now()
 		recipient, err := api.recipients.Recipient(r)
 		if err != nil {
+			var blocked *sharing.AuthBlockedError
+			if errors.As(err, &blocked) {
+				w.Header().Set("Retry-After", strconv.Itoa(max(1, int(blocked.Wait.Round(time.Second).Seconds()))))
+				writeError(w, http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", err.Error())
+				return
+			}
 			w.Header().Set("WWW-Authenticate", `Bearer realm="clean-rooms"`)
 			writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", err.Error())
 			return
@@ -254,7 +260,7 @@ type runJSON struct {
 
 func toRunJSON(r *Run) *runJSON {
 	out := &runJSON{ID: r.ID, Template: r.Template, Version: r.Version, Requester: r.Requester, RequestedBy: r.RequestedBy,
-		Parameters: r.Parameters, Approvals: r.Approvals, Datasets: r.Datasets, Status: r.Status, Error: r.Error,
+		Parameters: r.Parameters, Approvals: r.Approvals, Datasets: r.Datasets, Status: r.Status, Error: sanitizeRunError(r.Status, r.Error),
 		Rows: r.Rows, Truncated: r.Truncated, Noise: r.Noise, Started: r.Started, Finished: r.Finished}
 	if r.Columns != nil {
 		out.Result = &resultJSON{Columns: r.Columns, Rows: r.Result}

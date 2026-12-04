@@ -1,7 +1,8 @@
 import decimal
 import unittest
+from unittest import mock
 
-from migrate import compare, inventory, replay, workload
+from migrate import compare, inventory, replay, statements, workload
 from migrate.igloo import Attempt, IglooTable
 from migrate.sources import Rerun
 
@@ -144,6 +145,69 @@ class ReplayTest(unittest.TestCase):
                             settings(replay_writes=True), source_type="CREATE_TABLE_AS_SELECT")
         self.assertEqual(r.outcome, "unchanged")
         self.assertTrue(igloo.setup[0].startswith("DROP TABLE IF EXISTS lake.igloo_migrate_scratch.summary__"))
+
+    def test_bad_sqlglot_write_translation_never_runs_on_igloo(self):
+        # If sqlglot produces a write outside the scratch schema, write_target_problem
+        # must reject it BEFORE igloo.run() is called.
+        igloo = FakeIgloo(works=("CASE WHEN",))
+        bad = statements.Translation("INSERT INTO lake.sales.orders SELECT CASE WHEN a > 1 THEN 1 ELSE 0 END FROM regions", [])
+        with mock.patch.object(statements, "translate", return_value=bad):
+            _, r = self.run_one("INSERT INTO orders SELECT IFF(a > 1, 1, 0) FROM regions", igloo,
+                                settings(replay_writes=True), source_type="INSERT")
+        self.assertEqual([a[0] for a in igloo.ran], ["as written"], "sqlglot must never execute outside scratch")
+        self.assertEqual(r.outcome, "failed")
+        self.assertEqual(r.attempts[-1].how, "sqlglot")
+        self.assertEqual(r.attempts[-1].error_class, "translation")
+        self.assertIn("outside the scratch schema", r.attempts[-1].error)
+
+    def test_write_attempts_reprepare_scratch_table_each_time(self):
+        igloo = FakeIgloo(works=("CASE WHEN",))
+        s, r = self.run_one("INSERT INTO orders SELECT IFF(a > 1, 1, 0) FROM regions", igloo,
+                            settings(replay_writes=True, native="snowflake"), source_type="INSERT")
+        self.assertEqual(r.outcome, "translated")
+        target = f"lake.igloo_migrate_scratch.orders__{s.id}"
+        clone = f"CREATE OR REPLACE TABLE {target} CLONE lake.sales.orders"
+        drop = f"DROP TABLE IF EXISTS {target}"
+        # Cloned before as written, before native dialect, and before sqlglot; dropped at the end.
+        self.assertEqual(igloo.setup, [clone, clone, clone, drop])
+        self.assertEqual([a[0] for a in igloo.ran], ["as written", "native dialect", "sqlglot"])
+
+    def test_ctas_attempts_reprepare_with_drop_each_time(self):
+        igloo = FakeIgloo(works=("CASE WHEN",))
+        s, r = self.run_one("CREATE TABLE summary AS SELECT IFF(a > 1, 1, 0) FROM orders", igloo,
+                            settings(replay_writes=True, native="snowflake"), source_type="CREATE_TABLE_AS_SELECT")
+        self.assertEqual(r.outcome, "translated")
+        target = f"lake.igloo_migrate_scratch.summary__{s.id}"
+        drop = f"DROP TABLE IF EXISTS {target}"
+        self.assertEqual(igloo.setup, [drop, drop, drop, drop])
+
+    def test_write_rename_and_scratch_errors_are_handled_and_redacted(self):
+        igloo = FakeIgloo(works=("INSERT",))
+        with mock.patch("migrate.sqltext.rename_tables", side_effect=RuntimeError("bad token 'secret@example.com'\nLINE 1: INSERT")):
+            _, r = self.run_one("INSERT INTO orders SELECT id FROM regions", igloo,
+                                settings(replay_writes=True), source_type="INSERT")
+        self.assertEqual(r.outcome, "not replayed")
+        self.assertNotIn("secret@example.com", r.reason)
+        self.assertNotIn("LINE 1", r.reason)
+
+        class FailingConn:
+            def execute(self, sql):
+                raise RuntimeError("clone failed on 'top-secret'\nLINE 1: CREATE TABLE")
+
+        igloo_bad = FakeIgloo(works=("INSERT",))
+        igloo_bad.conn = lambda dialect=None: FailingConn()
+        _, r = self.run_one("INSERT INTO orders SELECT id FROM regions", igloo_bad,
+                            settings(replay_writes=True), source_type="INSERT")
+        self.assertEqual(r.outcome, "not replayed")
+        self.assertIn("could not prepare the scratch table", r.reason)
+        self.assertNotIn("top-secret", r.reason)
+        self.assertNotIn("LINE 1", r.reason)
+
+    def test_multiple_spellings_of_same_table_are_all_renamed(self):
+        igloo = FakeIgloo(works=("SELECT",))
+        _, r = self.run_one("SELECT * FROM orders JOIN SHOP.SALES.ORDERS o2 ON orders.id = o2.id", igloo)
+        self.assertEqual(r.outcome, "unchanged")
+        self.assertEqual(igloo.ran[0][1], "SELECT * FROM orders JOIN lake.sales.orders o2 ON orders.id = o2.id")
 
 
 class CompareTest(unittest.TestCase):

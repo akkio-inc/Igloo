@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
+	"sync"
 	"time"
 
 	wire "github.com/jeroenrinzema/psql-wire"
@@ -48,7 +49,9 @@ func (sess *session) watchStuck(ctx context.Context) (stop func()) {
 	sess.watched = ctx
 	sess.mu.Unlock()
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		for {
 			sess.mu.Lock()
 			watched := sess.watched
@@ -72,6 +75,11 @@ func (sess *session) watchStuck(ctx context.Context) (stop func()) {
 				// It runs again, as it may after running out of memory.
 				continue
 			}
+			select {
+			case <-done:
+				return
+			default:
+			}
 			sum := sha256.Sum256([]byte(text))
 			percent, rows, total := sess.conn.Progress()
 			w.log.Warn("a statement canceled or past its timeout has not stopped; closed its client's connection, and the session "+
@@ -84,5 +92,11 @@ func (sess *session) watchStuck(ctx context.Context) (stop func()) {
 			return
 		}
 	}()
-	return func() { close(done) }
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(done)
+			<-exited
+		})
+	}
 }

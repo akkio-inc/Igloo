@@ -1236,7 +1236,9 @@ give the workers more memory.
   workers read any table. The task port is TLS only, on private networks
   too. The Helm chart generates the secret and lets only the igloo pods of
   the workers' own compute pool reach the task port; Docker Compose does
-  not publish it. Workers' port 8080 serves only health checks and metrics,
+  not publish it and puts workers on a network of their own with igloo and
+  object storage, so they reach neither the catalog nor its database.
+  Workers' port 8080 serves only health checks and metrics,
   like the server's.
 - **What crosses the network.** Tasks carry the statement's SQL fragments
   and file lists, and results carry aggregated or filtered rows, over TLS.
@@ -1295,9 +1297,9 @@ give the workers more memory.
   workers have a secret of their own (the Helm chart generates one per
   pool), so one pool's igloo pods cannot use another's workers; the
   NetworkPolicy keeps them apart too, and is only as good as the cluster's
-  CNI enforcing it: with several pools, use one that does. Docker Compose
-  has no network isolation between its containers; give a pool's workers
-  their own `IGLOO_WORKER_SECRET`.
+  CNI enforcing it: with several pools, use one that does. In Docker
+  Compose every pool's workers share the workers network; give a pool's
+  workers their own `IGLOO_WORKER_SECRET`.
 
 ## Exchanges on workers' disks
 

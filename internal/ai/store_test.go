@@ -136,3 +136,84 @@ func TestStore(t *testing.T) {
 		}
 	})
 }
+
+func TestMemoryStoreCacheCaps(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	mk := func(k string, val []byte) CacheEntry {
+		return CacheEntry{
+			Key:      k,
+			Function: "ai_complete",
+			Model:    "main/m",
+			Value:    val,
+			Tables:   []string{"demo.t"},
+			Epoch:    1,
+			Created:  now,
+			Expires:  now.Add(time.Hour),
+		}
+	}
+
+	// Entry count cap with LRU eviction.
+	ms := NewMemoryStore()
+	ms.maxEntries = 3
+	if ok, err := ms.Put(ctx, 1, []CacheEntry{mk("k1", []byte("a")), mk("k2", []byte("b")), mk("k3", []byte("c"))}); err != nil || !ok {
+		t.Fatalf("put initial: %v %v", ok, err)
+	}
+	// Touch k1 so k2 becomes LRU.
+	if hits, err := ms.Lookup(ctx, []string{"k1"}, now); err != nil || len(hits) != 1 {
+		t.Fatalf("lookup k1: %v %v", hits, err)
+	}
+	if ok, err := ms.Put(ctx, 1, []CacheEntry{mk("k4", []byte("d"))}); err != nil || !ok {
+		t.Fatalf("put k4: %v %v", ok, err)
+	}
+	hits, err := ms.Lookup(ctx, []string{"k1", "k2", "k3", "k4"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hits["k2"]; ok {
+		t.Errorf("k2 should have been evicted as LRU, got %v", hits)
+	}
+	for _, want := range []string{"k1", "k3", "k4"} {
+		if _, ok := hits[want]; !ok {
+			t.Errorf("%s missing after LRU eviction", want)
+		}
+	}
+
+	// Byte cap: evicts oldest entries and skips single entries larger than maxBytes.
+	ms2 := NewMemoryStore()
+	ms2.maxEntries = 100
+	e1 := mk("b1", bytes.Repeat([]byte("a"), 100))
+	e2 := mk("b2", bytes.Repeat([]byte("b"), 100))
+	e3 := mk("b3", bytes.Repeat([]byte("c"), 100))
+	ms2.maxBytes = cacheEntryBytes(e1) + cacheEntryBytes(e2)
+	if ok, err := ms2.Put(ctx, 1, []CacheEntry{e1, e2, e3}); err != nil || !ok {
+		t.Fatalf("put byte-capped: %v %v", ok, err)
+	}
+	ms2.mu.Lock()
+	gotLen, gotBytes := len(ms2.cache), ms2.cacheBytes
+	ms2.mu.Unlock()
+	if gotLen != 2 || gotBytes > ms2.maxBytes {
+		t.Errorf("after byte cap: len=%d bytes=%d maxBytes=%d", gotLen, gotBytes, ms2.maxBytes)
+	}
+	if hits, _ := ms2.Lookup(ctx, []string{"b1", "b2", "b3"}, now); len(hits) != 2 || hits["b1"].Key != "" {
+		t.Errorf("expected b1 evicted under byte cap, got %v", hits)
+	}
+	// Oversized entry is not cached and does not wipe existing entries.
+	huge := mk("huge", bytes.Repeat([]byte("z"), int(ms2.maxBytes)+10))
+	if _, err := ms2.Put(ctx, 1, []CacheEntry{huge}); err != nil {
+		t.Fatal(err)
+	}
+	if hits, _ := ms2.Lookup(ctx, []string{"huge", "b2", "b3"}, now); len(hits) != 2 || hits["huge"].Key != "" {
+		t.Errorf("oversized entry should be skipped while preserving b2/b3, got %v", hits)
+	}
+	// Purge resets tracked cacheBytes to 0.
+	if _, err := ms2.Purge(ctx, []string{"demo.t"}); err != nil {
+		t.Fatal(err)
+	}
+	ms2.mu.Lock()
+	afterPurgeLen, afterPurgeBytes := len(ms2.cache), ms2.cacheBytes
+	ms2.mu.Unlock()
+	if afterPurgeLen != 0 || afterPurgeBytes != 0 {
+		t.Errorf("after purge: len=%d bytes=%d, want 0/0", afterPurgeLen, afterPurgeBytes)
+	}
+}

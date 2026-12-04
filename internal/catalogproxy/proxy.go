@@ -137,6 +137,8 @@ type Proxy struct {
 	wg     sync.WaitGroup
 
 	mu      sync.Mutex
+	closed  bool
+	auth    string
 	changes map[[sha256.Size]byte]*change
 
 	filesOnce sync.Once
@@ -255,9 +257,45 @@ func (p *Proxy) URL() string { return p.url }
 func (p *Proxy) Close() error {
 	p.cancel()
 	err := p.srv.Close()
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 	p.wg.Wait()
 	proxies.Delete(p.url)
 	return err
+}
+
+// noteAuth remembers the latest Authorization header seen on a request, for
+// background catalog calls that have no caller request of their own.
+func (p *Proxy) noteAuth(h http.Header) {
+	if v := h.Get("Authorization"); v != "" {
+		p.mu.Lock()
+		p.auth = v
+		p.mu.Unlock()
+	}
+}
+
+// cachedAuth returns the latest Authorization header seen, or "".
+func (p *Proxy) cachedAuth() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.auth
+}
+
+// goTracked runs fn in a goroutine tracked by p.wg unless Close has begun.
+func (p *Proxy) goTracked(fn func()) bool {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	p.wg.Add(1)
+	p.mu.Unlock()
+	go func() {
+		defer p.wg.Done()
+		fn()
+	}()
+	return true
 }
 
 // proxies maps the URLs of this process's proxies to their catalogs'.
@@ -297,6 +335,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.notePrefix(rest)
+	p.noteAuth(r.Header)
 	if p.forgotten(w, r, rest) {
 		return
 	}
@@ -377,9 +416,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	changed()
 	pkey, pnote := p.notePending(r, rest, body)
 	c := p.begin(r, rest, body)
-	settled := func() {
+	settled := func(method string, header http.Header) {
 		if c.res != nil {
-			p.settlePending(r, rest, body, c.res.status, pkey, pnote)
+			p.settlePending(method, header, rest, body, c.res.status, pkey, pnote)
 		}
 		if fn := p.onChange.Load(); fn != nil && known && !none && len(tables) > 0 {
 			(*fn)(tables)
@@ -388,16 +427,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-c.done:
 		changed()
-		settled()
+		settled(r.Method, r.Header)
 		c.res.write(w)
 	case <-r.Context().Done():
 		// DuckDB gave up waiting; it sends the change again, which joins
 		// this one.
-		go func() {
+		method, header := r.Method, r.Header.Clone()
+		p.goTracked(func() {
 			<-c.done
 			changed()
-			settled()
-		}()
+			settled(method, header)
+		})
 	}
 }
 
@@ -570,7 +610,7 @@ func (p *Proxy) resolve(c *change) *result {
 				// Refused, but an attempt may have landed first: one
 				// whose answer was lost, or one sent again on the way
 				// without the proxy knowing (by a load balancer, say).
-				landed, err := p.landed(ctx, c.commit)
+				landed, err := p.landed(ctx, c.commit, c.header)
 				switch {
 				case err == nil && landed != nil:
 					log.Warn("the catalog refused a commit it had already applied; answering that it was applied",
@@ -623,7 +663,7 @@ func (p *Proxy) giveUp(c *change, log *slog.Logger) *result {
 	if c.commit.addsSnapshots() && p.ctx.Err() == nil {
 		ctx, cancel := context.WithTimeout(p.ctx, p.opts.AttemptTimeout)
 		defer cancel()
-		if landed, err := p.landed(ctx, c.commit); err == nil && landed != nil {
+		if landed, err := p.landed(ctx, c.commit, c.header); err == nil && landed != nil {
 			log.Warn("the catalog applied a commit it did not confirm")
 			return landed
 		}
@@ -653,13 +693,25 @@ func (p *Proxy) send(ctx context.Context, c *change) (*result, error) {
 	return p.do(req)
 }
 
-// get reads from the catalog.
-func (p *Proxy) get(ctx context.Context, rest string) (*result, error) {
+// get reads from the catalog, forwarding header (and falling back to the
+// latest observed Authorization header if none was supplied).
+func (p *Proxy) get(ctx context.Context, rest string, header http.Header) (*result, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.opts.AttemptTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base+"/"+rest, nil)
 	if err != nil {
 		return nil, err
+	}
+	if header != nil {
+		req.Header = forwardHeader(header)
+		req.Header.Del("Content-Type")
+		req.Header.Del("If-None-Match")
+		req.Header.Del("If-Modified-Since")
+	}
+	if req.Header.Get("Authorization") == "" {
+		if auth := p.cachedAuth(); auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
 	}
 	req.Header.Set("Accept", "application/json")
 	return p.do(req)
@@ -704,14 +756,14 @@ var errTableGone = errors.New("the table does not exist")
 // landed checks whether the snapshots a commit adds are in its tables. It
 // returns the answer for DuckDB if they are, nil if none is, and an error
 // if it cannot tell.
-func (p *Proxy) landed(ctx context.Context, c *commit) (*result, error) {
+func (p *Proxy) landed(ctx context.Context, c *commit, header http.Header) (*result, error) {
 	found, missing := 0, 0
 	var single *result
 	for _, t := range c.tables {
 		if len(t.snapshots) == 0 {
 			continue
 		}
-		res, err := p.get(ctx, t.path)
+		res, err := p.get(ctx, t.path, header)
 		if err != nil {
 			return nil, err
 		}
@@ -789,7 +841,7 @@ func (p *Proxy) discard(ctx context.Context, c *change, log *slog.Logger) {
 		}
 		location := t.location
 		if location == "" {
-			res, err := p.get(ctx, t.path)
+			res, err := p.get(ctx, t.path, c.header)
 			if err != nil || res.status != http.StatusOK {
 				log.Warn("cannot delete a refused commit's files; the orphan cleanup will", "table", t.path, "err", err)
 				continue
@@ -852,7 +904,7 @@ type snapshot struct {
 
 // commitPath matches the paths commits are posted to: a table's, or the
 // warehouse's transactions/commit.
-var commitPath = regexp.MustCompile(`^(v1/[^/?]+/)(?:namespaces/[^/?]+/tables/[^/?]+|transactions/commit)(?:\?|$)`)
+var commitPath = regexp.MustCompile(`^(v1/(?:[^/?]+/)?)(?:namespaces/[^/?]+/tables/[^/?]+|transactions/commit)(?:\?|$)`)
 
 // parseCommit reads a commit, or returns nil for another change.
 func parseCommit(rest string, body []byte) *commit {

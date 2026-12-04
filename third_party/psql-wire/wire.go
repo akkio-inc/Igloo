@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -207,7 +208,7 @@ func (srv *Server) Serve(listener net.Listener) error {
 
 		srv.connWg.Go(func() {
 			ctx := context.Background()
-			err = srv.serve(ctx, conn)
+			err := srv.serve(ctx, conn)
 			if err != nil {
 				if srv.isNormalConnectionClosure(err) {
 					srv.logger.Debug("client connection closed", "err", err)
@@ -228,7 +229,14 @@ func (srv *Server) newTypeMap() *pgtype.Map {
 	return m
 }
 
-func (srv *Server) serve(ctx context.Context, conn net.Conn) error {
+func (srv *Server) serve(ctx context.Context, conn net.Conn) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			srv.logger.Error("panic while serving client connection", "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic while serving client connection: %v", r)
+		}
+	}()
+
 	// Create a per-connection pgx Map to avoid concurrent map writes
 	// Each connection gets its own type map instance to prevent race conditions
 	// when multiple goroutines access the same map concurrently during query execution

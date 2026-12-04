@@ -748,9 +748,13 @@ func (a *aggregation) choose() error {
 	// are applied by the coordinator, over the finest groups.
 	single := a.singleSet()
 	additive := true
+	hasMoments := false
 	for _, ac := range a.aggs {
 		if ac.distinct >= 0 && !additiveDistinct[ac.name] {
 			additive = false
+		}
+		if isMoments(ac.name) {
+			hasMoments = true
 		}
 	}
 	anchor := a.anchor()
@@ -796,7 +800,7 @@ func (a *aggregation) choose() error {
 		a.mode, a.regroup = aggInPlace, complete
 	case a.pl.opts.aggregation == aggGather:
 		a.mode = aggGather
-	case additive && anchor >= 0 && a.pl.opts.aggregation != aggByGroup:
+	case additive && !hasMoments && anchor >= 0 && a.pl.opts.aggregation != aggByGroup:
 		a.mode, a.regroup = aggByValue, complete
 	case len(a.groups) > 0:
 		a.mode = aggByGroup
@@ -1404,18 +1408,22 @@ func (a *aggregation) valueStage() (*secondStage, error) {
 			e["children"] = []any{ref}
 		} else {
 			name := strings.ToLower(str(p["function_name"]))
-			text := combinable[name] + "(" + quoteIdent("__a"+strconv.Itoa(i)) + ")"
-			if collecting[name] {
-				text = combineLists(quoteIdent("__a" + strconv.Itoa(i)))
-			}
-			if combinable[name] == "sum" && name != "sum" {
-				// Counts stay BIGINT, as one machine has them.
-				text = "CAST(" + text + " AS BIGINT)"
-			}
-			if sketches[name] {
+			var text string
+			switch {
+			case sketches[name]:
 				e, err = a.pl.sketchCall(p, "__a"+strconv.Itoa(i))
-			} else {
+			case collecting[name]:
+				text = combineLists(quoteIdent("__a" + strconv.Itoa(i)))
 				e, err = a.pl.p.expr(text)
+			case combinable[name] != "":
+				text = combinable[name] + "(" + quoteIdent("__a"+strconv.Itoa(i)) + ")"
+				if combinable[name] == "sum" && name != "sum" {
+					// Counts stay BIGINT, as one machine has them.
+					text = "CAST(" + text + " AS BIGINT)"
+				}
+				e, err = a.pl.p.expr(text)
+			default:
+				return nil, unsupported("%s() cannot be combined in a value stage", name)
 			}
 			if err != nil {
 				return nil, err
@@ -2340,10 +2348,10 @@ func (a *aggregation) mergeOrder() ([]mergeKey, node) {
 		if k, ok := intConstant(e); ok && k >= 1 && int(k) <= len(a.items) {
 			e, staged = bare(a.items[k-1]), int(k-1)
 		} else if str(e["class"]) == "COLUMN_REF" && len(columnNames(e)) == 1 {
+			// ORDER BY binds a bare name to the select list's alias before a
+			// column of FROM by that name.
 			if i, isAlias := a.aliases[strings.ToLower(columnNames(e)[0])]; isAlias {
-				if has, _ := a.c.scope.hasColumn(strings.ToLower(columnNames(e)[0])); !has {
-					e, staged = bare(a.items[i]), i
-				}
+				e, staged = bare(a.items[i]), i
 			}
 		}
 		col := ""

@@ -698,7 +698,7 @@ func (e *Engine) HoldCommit(schema, name, dir string) *catalogproxy.CommitHold {
 	if e.proxy == nil {
 		return nil
 	}
-	return e.proxy.HoldCommit([]string{schema}, name, dir)
+	return e.proxy.HoldCommit(strings.Split(schema, "."), name, dir)
 }
 
 // Close shuts DuckDB down. Sessions must be closed first: DuckDB's database

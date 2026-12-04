@@ -29,10 +29,29 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 namespace duckdb {
 namespace rb {
+
+static bool HasCollation(const LogicalType &type) {
+	return type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty();
+}
+
+static bool IsLogicalJoin(LogicalOperatorType type) {
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		return true;
+	default:
+		return false;
+	}
+}
 
 class ImpossibleComparisons : public LogicalOperatorVisitor {
 public:
@@ -43,14 +62,43 @@ public:
 		// From the bottom up, so that a column's results are known above it.
 		VisitOperatorChildren(op);
 		VisitOperatorExpressions(op);
-		if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &projection = op.Cast<LogicalProjection>();
+			for (idx_t i = 0; i < projection.expressions.size(); i++) {
+				vector<Value> results;
+				if (ResultsOf(*projection.expressions[i], results)) {
+					columns[ColumnBinding(projection.table_index, i)] = std::move(results);
+				}
+			}
 			return;
 		}
-		auto &projection = op.Cast<LogicalProjection>();
-		for (idx_t i = 0; i < projection.expressions.size(); i++) {
-			vector<Value> results;
-			if (ResultsOf(*projection.expressions[i], results)) {
-				columns[ColumnBinding(projection.table_index, i)] = std::move(results);
+		if (op.type == LogicalOperatorType::LOGICAL_POSITIONAL_JOIN) {
+			for (auto &child : op.children) {
+				Invalidate(*child);
+			}
+			return;
+		}
+		if (IsLogicalJoin(op.type)) {
+			auto &join = op.Cast<LogicalJoin>();
+			switch (join.join_type) {
+			case JoinType::LEFT:
+			case JoinType::SINGLE:
+				if (op.children.size() >= 2) {
+					Invalidate(*op.children[1]);
+				}
+				break;
+			case JoinType::RIGHT:
+				if (!op.children.empty()) {
+					Invalidate(*op.children[0]);
+				}
+				break;
+			case JoinType::OUTER:
+				for (auto &child : op.children) {
+					Invalidate(*child);
+				}
+				break;
+			default:
+				break;
 			}
 		}
 	}
@@ -61,11 +109,12 @@ protected:
 			return nullptr;
 		}
 		const auto *results = ResultsOfColumn(*expr.left);
+		auto &col = results ? *expr.left : *expr.right;
 		auto &other = results ? *expr.right : *expr.left;
 		if (!results) {
 			results = ResultsOfColumn(*expr.right);
 		}
-		if (!results || !Impossible(*results, other)) {
+		if (!results || !Impossible(*results, col, other)) {
 			return nullptr;
 		}
 		return make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
@@ -80,7 +129,7 @@ protected:
 			return nullptr;
 		}
 		for (idx_t i = 1; i < expr.children.size(); i++) {
-			if (!Impossible(*results, *expr.children[i])) {
+			if (!Impossible(*results, *expr.children[0], *expr.children[i])) {
 				return nullptr;
 			}
 		}
@@ -88,6 +137,16 @@ protected:
 	}
 
 private:
+	//! Drop columns from a nullable join side: unmatched rows turn them NULL.
+	void Invalidate(LogicalOperator &op) {
+		for (auto &binding : op.GetColumnBindings()) {
+			columns.erase(binding);
+		}
+		for (auto &child : op.children) {
+			Invalidate(*child);
+		}
+	}
+
 	//! The results of a column known to be a CASE of constants, or nullptr.
 	const vector<Value> *ResultsOfColumn(const Expression &expr) const {
 		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
@@ -110,13 +169,16 @@ private:
 	}
 
 	//! Whether expr is a constant of the results' type that is none of them.
-	bool Impossible(const vector<Value> &results, const Expression &expr) const {
+	bool Impossible(const vector<Value> &results, const Expression &col, const Expression &expr) const {
+		if (HasCollation(col.return_type) || HasCollation(expr.return_type)) {
+			return false;
+		}
 		Value value;
-		if (!Constant(expr, value)) {
+		if (!Constant(expr, value) || HasCollation(value.type())) {
 			return false;
 		}
 		for (auto &result : results) {
-			if (result.type() != value.type() || result == value) {
+			if (HasCollation(result.type()) || result.type() != value.type() || result == value) {
 				return false;
 			}
 		}

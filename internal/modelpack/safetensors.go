@@ -94,9 +94,15 @@ func parseTensors(data []byte) (*Tensors, error) {
 			if d < 0 {
 				return nil, fmt.Errorf("tensor %s has a negative dimension", name)
 			}
+			if d > 0 && count > math.MaxInt64/d {
+				return nil, fmt.Errorf("tensor %s's shape overflows", name)
+			}
 			count *= d
 		}
-		if info.Offsets[0] < 0 || info.Offsets[1] > int64(len(t.data)) || info.Offsets[1]-info.Offsets[0] != count*size {
+		if count > math.MaxInt64/size {
+			return nil, fmt.Errorf("tensor %s's byte size overflows", name)
+		}
+		if info.Offsets[0] < 0 || info.Offsets[0] > info.Offsets[1] || info.Offsets[1] > int64(len(t.data)) || info.Offsets[1]-info.Offsets[0] != count*size {
 			return nil, fmt.Errorf("tensor %s's bytes do not fit its shape", name)
 		}
 		t.header[name] = info

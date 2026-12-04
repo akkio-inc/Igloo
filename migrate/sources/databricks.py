@@ -81,9 +81,12 @@ LIMIT {int(f.max_groups)}"""
     return sql, params
 
 
-def groups_from_system_history(rows: list[dict], namespace: tuple[str | None, str | None]) -> tuple[list, dict]:
+def groups_from_system_history(rows: list[dict], namespace: tuple[str | None, str | None],
+                               sizes: dict[str, str] | None = None) -> tuple[list, dict]:
     groups, totals = [], {}
     for r in rows:
+        warehouses = json_list(r.get("warehouses"))
+        warehouse_sizes = sorted({sizes[w] for w in warehouses if sizes and sizes.get(w)})
         groups.append(workload.Group(
             key=str(r["key"]), text=r["text"] or "", query_id=r.get("query_id"), source_type=r.get("source_type"),
             database=namespace[0], schema=namespace[1], executions=int(r["executions"]), succeeded=int(r["succeeded"]),
@@ -92,7 +95,7 @@ def groups_from_system_history(rows: list[dict], namespace: tuple[str | None, st
             rows_median=num(r.get("rows_median")),
             rows_last=None if r.get("rows_last") is None else int(r["rows_last"]),
             bytes_scanned_total=num(r.get("bytes_scanned_total")), users=json_list(r.get("users")),
-            warehouses=json_list(r.get("warehouses")), first_seen=iso(r.get("first_seen")),
+            warehouses=warehouses, warehouse_sizes=warehouse_sizes, first_seen=iso(r.get("first_seen")),
             last_seen=iso(r.get("last_seen")), rep_start=iso(r.get("rep_start")),
             error=r.get("error") if not int(r["succeeded"]) else None,
         ))
@@ -157,6 +160,44 @@ GROUP BY 1""", {"start": start.astimezone(dt.timezone.utc).replace(tzinfo=None),
                "end": end.astimezone(dt.timezone.utc).replace(tzinfo=None)}
 
 
+_UNSET_NS = object()
+
+
+class _TooMany(Exception):
+    pass
+
+
+def _server_hostname(host: str | None) -> str:
+    if not host or not host.strip():
+        raise SystemExit("set DATABRICKS_HOST (or DATABRICKS_CONFIG_PROFILE with a host)")
+    h = host.strip()
+    for prefix in ("https://", "http://"):
+        if h.lower().startswith(prefix):
+            h = h[len(prefix):]
+            break
+    h = h.rstrip("/")
+    if not h:
+        raise SystemExit("set DATABRICKS_HOST (or DATABRICKS_CONFIG_PROFILE with a host)")
+    return h
+
+
+def _dbu_rate(pricing: dict, warehouse: dict) -> tuple[float | None, bool]:
+    """DBUs/hour for warehouse, respecting enable_serverless_compute when Pro or
+    Classic rate tables exist in pricing; second element is True if a
+    non-serverless warehouse fell back to the default Serverless table."""
+    p = pricing.get("databricks", {})
+    size = warehouse.get("size")
+    serverless = warehouse.get("serverless")
+    if serverless is False:
+        wh_type = str(warehouse.get("warehouse_type") or "").upper()
+        if wh_type == "CLASSIC" and isinstance(p.get("classic_dbu_per_hour"), dict):
+            return p["classic_dbu_per_hour"].get(size), False
+        if isinstance(p.get("pro_dbu_per_hour"), dict):
+            return p["pro_dbu_per_hour"].get(size), False
+        return p.get("dbu_per_hour", {}).get(size), True
+    return p.get("dbu_per_hour", {}).get(size), False
+
+
 class Databricks:
     name = "databricks"
     dialect = DIALECT
@@ -170,17 +211,26 @@ class Databricks:
         self.timeout = timeout
         self.pricing = pricing
         self.meter = None
-        self._namespace_in_use = None
-        self.warehouse = warehouse or self._warehouse_info()
-        p = pricing.get("databricks", {})
-        rate = p.get("dbu_per_hour", {}).get(self.warehouse.get("size"))
-        self.meter = Meter(rate, self.warehouse.get("state") == "RUNNING", float(p.get("minimum_seconds", 0)),
-                           60.0 * float(self.warehouse.get("auto_stop_mins") or 0), UNIT)
-        self._run(f"/* {MARKER} */ SET STATEMENT_TIMEOUT = {int(timeout)}", meter=False)
-        if namespace is None:
-            row = self._run(f"/* {MARKER} */ SELECT current_catalog() AS c, current_schema() AS s")[0]
-            namespace = (row["c"], row["s"])
-        self.namespace = namespace
+        self._initial_namespace: tuple[str | None, str | None] | None = None
+        self._namespace_in_use: tuple[str | None, str | None] | object = (None, None)
+        try:
+            self.warehouse = warehouse or self._warehouse_info()
+            p = pricing.get("databricks", {})
+            rate, self._used_serverless_fallback = _dbu_rate(pricing, self.warehouse)
+            self.meter = Meter(rate, self.warehouse.get("state") == "RUNNING", float(p.get("minimum_seconds", 0)),
+                               60.0 * float(self.warehouse.get("auto_stop_mins") or 0), UNIT)
+            self._run(f"/* {MARKER} */ SET STATEMENT_TIMEOUT = {int(timeout)}", meter=False)
+            if namespace is None:
+                row = self._run(f"/* {MARKER} */ SELECT current_catalog() AS c, current_schema() AS s")[0]
+                namespace = (row["c"], row["s"])
+                self._initial_namespace = namespace
+            self.namespace = namespace
+        except BaseException:
+            try:
+                self.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     @classmethod
     def connect(cls, timeout: int, pricing: dict, warehouse: str | None = None,
@@ -199,11 +249,12 @@ class Databricks:
             warehouse = http_path.rstrip("/").split("/")[-1]
         else:
             raise SystemExit("set DATABRICKS_WAREHOUSE_ID or DATABRICKS_HTTP_PATH (or --source-warehouse)")
+        host = _server_hostname(cfg.host)
         w = WorkspaceClient(config=cfg)
         # Its state before connecting starts it: whether the tool pays for
         # starting it and for its idle time after.
         info = cls._warehouse_info_of(w, warehouse)
-        conn = sql.connect(server_hostname=cfg.host.removeprefix("https://"), http_path=http_path,
+        conn = sql.connect(server_hostname=host, http_path=http_path,
                            credentials_provider=lambda: cfg.authenticate, _socket_timeout=timeout + 60)
         return cls(conn, w, warehouse, timeout, pricing, namespace, info)
 
@@ -227,6 +278,20 @@ class Databricks:
     def _warehouse_info(self) -> dict:
         return self._warehouse_info_of(self.w, self.warehouse_id)
 
+    def _warehouse_sizes(self) -> dict[str, str]:
+        sizes: dict[str, str] = {}
+        if self.warehouse.get("size"):
+            sizes[self.warehouse_id] = self.warehouse["size"]
+        try:
+            for wh in self.w.warehouses.list() or []:
+                wid = getattr(wh, "id", None)
+                sz = size_name(getattr(wh, "cluster_size", None))
+                if wid and sz:
+                    sizes[wid] = sz
+        except Exception:  # noqa: BLE001
+            pass
+        return sizes
+
     @staticmethod
     def _warehouse_info_of(w, warehouse_id: str) -> dict:
         try:
@@ -234,25 +299,32 @@ class Databricks:
         except Exception as e:  # noqa: BLE001
             return {"name": warehouse_id, "error": str(e)[:200]}
         state = getattr(wh.state, "value", wh.state)
+        wh_type = getattr(wh, "warehouse_type", None)
+        wh_type = getattr(wh_type, "value", wh_type)
         return {"name": wh.name, "id": warehouse_id, "size": size_name(wh.cluster_size), "state": state,
-                "auto_stop_mins": wh.auto_stop_mins, "serverless": wh.enable_serverless_compute}
+                "auto_stop_mins": wh.auto_stop_mins, "serverless": wh.enable_serverless_compute,
+                "warehouse_type": wh_type}
 
     def extract(self, f: Filters) -> Extract:
         meta = {"source": "databricks", "warehouse": self.warehouse, "notes": [],
                 "default_namespace": ".".join(p for p in self.namespace if p)}
         meta["notes"].append("Databricks' history does not record each statement's session catalog and schema: "
                              f"unqualified names were resolved in {meta['default_namespace'] or 'no namespace'}.")
+        if f.roles:
+            meta["notes"].append("Databricks has no roles: --roles was ignored.")
+        if self.warehouse.get("serverless") is False and self._used_serverless_fallback:
+            meta["notes"].append(f"Warehouse {self.warehouse.get('name') or self.warehouse_id} is not serverless "
+                                 "(enable_serverless_compute is false); pricing.toml's default Databricks rates are "
+                                 "for SQL Serverless.")
+        sizes = self._warehouse_sizes()
         try:
             rows = self._run(*system_history_sql(f))
-            groups, totals = groups_from_system_history(rows, self.namespace)
+            groups, totals = groups_from_system_history(rows, self.namespace, sizes)
             meta.update(history="system.query.history", start=iso(f.start), end=iso(f.end), totals=totals)
         except Exception as e:  # noqa: BLE001 - not granted: the API
             meta["notes"].append(f"system.query.history could not be read ({_short(e)}); used the Query History API, "
                                  "which lists the statements this user may see.")
-            if f.roles:
-                meta["notes"].append("Databricks has no roles: --roles was ignored.")
-            execs = executions_from_api(self._api_queries(f), f, self.namespace,
-                                        {self.warehouse_id: self.warehouse.get("size")})
+            execs = executions_from_api(self._api_queries(f), f, self.namespace, sizes)
             groups = workload.aggregate_rows(execs)
             groups.sort(key=lambda g: -g.elapsed_ms_total)
             totals = {"groups": len(groups), "executions": sum(g.executions for g in groups),
@@ -304,24 +376,36 @@ class Databricks:
         start = time.perf_counter()
         try:
             ns = (shape.database, shape.schema)
-            if ns != self._namespace_in_use and shape.database:
-                cur.execute(f"USE CATALOG {_tick(shape.database)}")
+            if ns != self._namespace_in_use:
+                if self._initial_namespace is None:
+                    try:
+                        cur.execute(f"/* {MARKER} */ SELECT current_catalog(), current_schema()")
+                        row = cur.fetchone()
+                        self._initial_namespace = (row[0], row[1]) if row and len(row) >= 2 else self.namespace
+                    except Exception:  # noqa: BLE001
+                        self._initial_namespace = self.namespace
+                self._namespace_in_use = _UNSET_NS
+                init_cat, init_sch = self._initial_namespace or (None, None)
+                cat = shape.database or init_cat
+                if cat:
+                    cur.execute(f"USE CATALOG {_tick(cat)}")
                 if shape.schema:
                     cur.execute(f"USE SCHEMA {_tick(shape.schema)}")
+                elif not shape.database and init_sch:
+                    cur.execute(f"USE SCHEMA {_tick(init_sch)}")
+                else:
+                    cur.execute("USE SCHEMA `default`")
                 self._namespace_in_use = ns
             cur.execute(f"/* {MARKER} */ SET STATEMENT_TIMEOUT = {int(timeout)}")
 
             def go():
                 cur.execute(shape.text)
                 cols = [c[0] for c in cur.description]
-                rows = cur.fetchmany(max_rows + 1)
-                if len(rows) > max_rows:
-                    raise OverflowError
-                return compare.digest(rows, cols)
+                return compare.digest(_fetch_capped(cur, max_rows), cols)
             d, seconds = timed(go)
             return Rerun(ok=True, seconds=seconds, rows=d.rows, checksum=d.checksum, loose=d.loose, columns=d.columns,
                          values=d.values)
-        except OverflowError:
+        except _TooMany:
             return Rerun(ok=False, skipped=f"returned more than {max_rows} rows")
         except Exception as e:  # noqa: BLE001
             return Rerun(ok=False, error=_short(e))
@@ -333,6 +417,18 @@ class Databricks:
             except Exception:  # noqa: BLE001
                 pass
             cur.close()
+
+
+def _fetch_capped(cur, max_rows: int):
+    n = 0
+    while True:
+        batch = cur.fetchmany(min(10000, max_rows + 1 - n))
+        if not batch:
+            return
+        n += len(batch)
+        if n > max_rows:
+            raise _TooMany()
+        yield from batch
 
 
 def _tick(name: str) -> str:

@@ -5,7 +5,9 @@ import io
 import json
 import pathlib
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 import overmemory
 
@@ -22,6 +24,34 @@ class FingerprintTest(unittest.TestCase):
 
     def test_rows_differ(self):
         self.assertNotEqual(overmemory.fingerprint([(1,), (1,)]), overmemory.fingerprint([(1,)]))
+
+    def test_negative_zero_normalizes_to_positive_zero(self):
+        self.assertEqual(json.dumps([overmemory.norm(-0.0)]), "[0.0]")
+        self.assertEqual(json.dumps([overmemory.norm(decimal.Decimal("-0.00"))]), "[0.0]")
+        self.assertEqual(overmemory.fingerprint([(-0.0,)]), overmemory.fingerprint([(0.0,)]))
+
+    def test_exchange_bytes_clamped_non_negative_on_counter_reset(self):
+        class Cursor:
+            description = [("x",)]
+
+            def fetchall(self):
+                return [(1,)]
+
+        class Conn:
+            def execute(self, sql, params=None):
+                return Cursor()
+
+            def cancel_safe(self):
+                pass
+
+        a = types.SimpleNamespace(label="lbl", timeout=10, hosts=["w1"],
+                                  coordinator_metrics="http://127.0.0.1:1/m", worker_spill_cmd="")
+        sent_vals = iter([5000.0, 100.0])  # worker counter reset mid-query
+        with mock.patch.object(overmemory, "igloo", side_effect=OSError("no admin")), \
+                mock.patch.object(overmemory.Sampler, "sent", lambda self: next(sent_vals)), \
+                mock.patch.object(overmemory, "history", return_value={}):
+            rec, _ = overmemory.measure(a, Conn(), Conn(), "q1", "SELECT 1")
+        self.assertEqual(rec["exchange_bytes"], 0)
 
 
 class TimedTest(unittest.TestCase):

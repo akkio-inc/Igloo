@@ -873,19 +873,29 @@ func (f *rowFilter) apply(ctx context.Context, rec arrow.RecordBatch, stats *fil
 			continue
 		}
 		if c.null {
-			nulls[idx[0]] = hit
+			if prev, ok := nulls[idx[0]]; ok {
+				for i, h := range hit {
+					prev[i] = prev[i] || h
+				}
+			} else {
+				nulls[idx[0]] = hit
+			}
 			continue
 		}
 		for i, h := range hit {
 			drop[i] = drop[i] || h
 		}
 	}
+	mem := compute.GetAllocator(ctx)
 	cols := rec.Columns()
 	out := make([]arrow.Array, len(cols))
 	for i, col := range cols {
 		if hit, ok := nulls[i]; ok {
 			var err error
-			if out[i], err = withNulls(col, hit, drop); err != nil {
+			if out[i], err = withNulls(mem, col, hit, drop); err != nil {
+				for _, a := range out[:i] {
+					a.Release()
+				}
 				return nil, err
 			}
 			for j, h := range hit {
@@ -914,7 +924,7 @@ func (f *rowFilter) apply(ctx context.Context, rec arrow.RecordBatch, stats *fil
 	}
 	defer nulled.Release()
 	stats.dropped += int64(dropped)
-	keep := array.NewBooleanBuilder(memory.DefaultAllocator)
+	keep := array.NewBooleanBuilder(mem)
 	defer keep.Release()
 	for _, d := range drop {
 		keep.Append(!d)
@@ -950,15 +960,15 @@ func valueText(col arrow.Array, i int) (string, error) {
 }
 
 // withNulls is col with NULL where hit says, except in rows to drop.
-func withNulls(col arrow.Array, hit, drop []bool) (arrow.Array, error) {
-	flat, err := array.Concatenate([]arrow.Array{col}, memory.DefaultAllocator)
+func withNulls(mem memory.Allocator, col arrow.Array, hit, drop []bool) (arrow.Array, error) {
+	flat, err := array.Concatenate([]arrow.Array{col}, mem)
 	if err != nil {
 		return nil, err
 	}
 	defer flat.Release()
 	data := flat.Data()
 	n := data.Len()
-	valid := memory.NewResizableBuffer(memory.DefaultAllocator)
+	valid := memory.NewResizableBuffer(mem)
 	valid.Resize(int(bitutil.BytesForBits(int64(n))))
 	bits := valid.Bytes()
 	nullCount := 0

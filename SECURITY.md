@@ -314,10 +314,10 @@ reference for every setting mentioned here.
   15 minutes from a replica, and cannot use the queue or rate limit the
   other alerts need.
 - **Outbound connections for notifications.** Besides the catalog, object
-  storage, the identity provider, and the databases and Delta Sharing
-  servers admins connect it to, Igloo connects out only to send
-  notifications. These connections reach only public addresses: Igloo
-  resolves the host for
+  storage, the identity provider, AI providers, the OpenLineage endpoint,
+  and the databases and Delta Sharing servers admins connect it to, Igloo
+  connects out only to send notifications. These connections reach only
+  public addresses: Igloo resolves the host for
   every connection, refuses it if any address is loopback, private,
   link-local (which holds cloud metadata endpoints), multicast, reserved or
   an IPv6 form of one, connects to the address it checked, and checks it
@@ -328,6 +328,32 @@ reference for every setting mentioned here.
   then be private and unencrypted; list only hosts meant to receive
   notifications. The Helm chart's network policies restrict ingress only;
   restrict egress there too if you need a second line.
+- **AI functions** ([details](docs/ai-functions.md)). Off until an admin
+  creates an AI integration and grants `USAGE` on it. Provider credentials
+  (`API_KEY`, `HEADERS`, AWS keys and `SERVICE_ACCOUNT`) are stored
+  encrypted (AES-256-GCM, under a key every replica shares) in the metadata
+  database (`igloo_ai`), scrubbed from errors, logs and the query history,
+  and never shown by `SHOW AI INTEGRATIONS`. Requests go out from the
+  coordinator through Igloo's egress guard (never through a DuckDB
+  extension, and workers hold no provider keys), reaching only public
+  addresses over HTTPS unless `IGLOO_AI_ALLOW_HOSTS` names the host (no
+  wildcards). Each statement is bounded by call and cost caps
+  (`IGLOO_AI_MAX_CALLS`, `IGLOO_AI_MAX_COST_USD`, or a role's limits) and
+  fails before sending calls that would exceed them. Masking and row access
+  policies rewrite statements before AI functions run, so providers receive
+  only what the user may see; statements calling AI functions on tables
+  confined by a clean room are refused, admins included. Cached answers in
+  `igloo_ai` are tagged with the tables read and purged by
+  [erasure requests](docs/privacy.md) before an erasure completes.
+- **Model pack** ([details](docs/models.md)). Open-weight models run
+  offline in Go inside Igloo's server and worker processes from
+  `IGLOO_MODEL_DIR`; nothing is downloaded at query time and no Python or
+  external runtime library is invoked. Every model file is pinned by
+  SHA-256 and byte size in the catalog or an admin-supplied `--manifest`,
+  checked on install (`igloo models install`, optionally from
+  `IGLOO_MODEL_MIRROR` or `--from`) and verified again before a process
+  first loads it; modified or unverified files are refused. Only models
+  with `Apache-2.0` or `MIT` weights are accepted.
 - **Query sandbox.** Queries run in an embedded DuckDB that cannot read or
   write files on the server's local disk and cannot reach any URL outside the
   warehouse location and the prefixes in `IGLOO_ALLOWED_LOCATIONS`. DuckDB
@@ -365,8 +391,9 @@ reference for every setting mentioned here.
 - **Catalog.** The Lakekeeper catalog and its PostgreSQL database must not be
   reachable by SQL clients or from the internet. Whoever can reach the catalog
   can change table metadata and may obtain object-storage credentials. Keep it
-  on a private network that only Igloo can reach; other engines use the
-  catalog through Igloo instead. A client that reaches it and asks it to
+  on a private network that only Igloo can reach, as the single-machine
+  stack and the Helm chart do; other engines use the catalog through Igloo
+  instead. A client that reaches it and asks it to
   drop a table with a purge deletes every file under the table's location,
   files that clones of the table read included; Igloo never asks for one,
   and refuses engines' purges of tables whose files clones read. DuckDB
@@ -377,6 +404,14 @@ reference for every setting mentioned here.
   instead of the proxy's. Of a commit the catalog refused, the proxy
   deletes only the files that the commit's own snapshots list as added,
   under the table's location.
+- **Containers.** Igloo, its workers, the catalog, its PostgreSQL database
+  and the bundled object store run with a read-only root filesystem, no
+  Linux capabilities and no way to gain privileges, in the Helm chart and
+  in Docker Compose. Compose gives each service only the networks of what
+  it talks to: clients started on the machine reach Igloo and object
+  storage, workers reach Igloo and object storage, only Igloo reaches the
+  catalog, and only Igloo and the catalog reach their PostgreSQL database,
+  whose network has no way off the machine.
 - **Other engines.** Port 8181 (`IGLOO_ICEBERG_ADDR`) serves the Iceberg REST
   catalog to Spark, Trino and other engines
   ([details](docs/external-engines.md)). Engines get an access token by
@@ -442,10 +477,11 @@ reference for every setting mentioned here.
   networks either. Protect the secret like the object storage keys, since a
   holder can make workers read any table's files. Each
   [compute pool](docs/workload-management.md#compute-pools) has a secret
-  of its own (the Helm chart generates one per pool). The task port is not
-  published in Docker Compose, whose containers are not isolated from each
-  other; in Kubernetes a NetworkPolicy admits only the igloo pods of the
-  workers' own pool, which needs a CNI that enforces it. Workers' port 8080
+  of its own (the Helm chart generates one per pool). In Docker Compose the
+  task port is not published, and only containers on the workers network
+  reach it: igloo and the workers of every pool; in Kubernetes a
+  NetworkPolicy admits only the igloo pods of the workers' own pool, which
+  needs a CNI that enforces it. Workers' port 8080
   serves health checks and metrics only, to pods of the namespace unless
   `networkPolicy.metricsFrom` says otherwise. `SET distributed_execution =
   on` starts workers only for admins; for others it uses workers already

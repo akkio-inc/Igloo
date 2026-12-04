@@ -26,7 +26,7 @@ func TestTranslate(t *testing.T) {
 			`SELECT coalesce(a, 0) "N", CASE WHEN a IS NOT NULL THEN 1 ELSE 2 END "N2", coalesce(a, 0) "Z", nullif(a, 0) "NZ", (a IS NOT DISTINCT FROM b) "E" FROM t`},
 		{`SELECT DECODE(x, 1, 'one', NULL, 'none', 'other') AS d FROM t`,
 			`SELECT CASE WHEN x IS NOT DISTINCT FROM 1 THEN 'one' WHEN x IS NOT DISTINCT FROM NULL THEN 'none' ELSE 'other' END AS "D" FROM t`},
-		{`SELECT DIV0(a, b) AS q FROM t`, `SELECT CASE WHEN b = 0 THEN 0 ELSE sf_div(a, b) END AS "Q" FROM t`},
+		{`SELECT DIV0(a, b) AS q FROM t`, `SELECT CASE WHEN a IS NULL THEN NULL WHEN b = 0 THEN 0 ELSE sf_div(a, b) END AS "Q" FROM t`},
 		// Division: the dividend is the operands that *, / and % before it
 		// join, from the left, with their unary signs.
 		{`SELECT a / b, a * b / c % d / e AS m, x - a / -b + 1 AS s, x * -a / b AS u, -a / 2 AS n, 1 / 3 * 3 AS t FROM t ORDER BY a / b DESC`,

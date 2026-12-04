@@ -17,6 +17,13 @@ locals {
     effect   = "NoSchedule"
   }] : []
 
+  # Autopilot caps emptyDir volumes at the pod's ephemeral-storage request, so
+  # request spill + read cache + 1Gi for /tmp and logs (matching workers.tf).
+  igloo_spill_mib         = endswith(var.spill_size, "Gi") ? tonumber(trimsuffix(var.spill_size, "Gi")) * 1024 : tonumber(trimsuffix(var.spill_size, "Mi"))
+  igloo_cache_mib         = endswith(var.igloo_cache_size, "Gi") ? tonumber(trimsuffix(var.igloo_cache_size, "Gi")) * 1024 : tonumber(trimsuffix(var.igloo_cache_size, "Mi"))
+  igloo_ephemeral_mib     = local.igloo_spill_mib + local.igloo_cache_mib + 1024
+  igloo_ephemeral_storage = local.igloo_ephemeral_mib % 1024 == 0 ? "${local.igloo_ephemeral_mib / 1024}Gi" : "${local.igloo_ephemeral_mib}Mi"
+
   helm_values = merge(local.helm_base_values, local.workers_helm_values, local.no_workers_helm_values)
 
   helm_base_values = {
@@ -56,6 +63,10 @@ locals {
       }
     }
 
+    cacheVolume = {
+      sizeLimit = var.igloo_cache_size
+    }
+
     tls = {
       existingSecret = local.tls_enabled ? local.secret_names.tls : ""
     }
@@ -72,16 +83,17 @@ locals {
     tolerations  = local.spot_tolerations
 
     # Autopilot sizes each pod from its requests and caps emptyDir volumes at
-    # the pod's ephemeral-storage request, so the spill volume is requested here.
+    # the pod's ephemeral-storage request, so spill, read cache and 1Gi for
+    # /tmp and logs are requested here.
     resources = {
       requests = {
         cpu                 = var.igloo_cpu
         memory              = var.igloo_memory
-        "ephemeral-storage" = var.spill_size
+        "ephemeral-storage" = local.igloo_ephemeral_storage
       }
       limits = {
         memory              = var.igloo_memory
-        "ephemeral-storage" = var.spill_size
+        "ephemeral-storage" = local.igloo_ephemeral_storage
       }
     }
 
@@ -132,6 +144,8 @@ resource "helm_release" "igloo" {
     google_service_account_iam_member.worker_workload_identity,
     kubernetes_secret_v1.tls,
     google_storage_bucket_iam_member.warehouse,
+    google_storage_bucket_iam_member.worker_read,
+    google_storage_bucket_iam_member.worker_write,
     google_service_account_iam_member.igloo_workload_identity,
     google_service_account_iam_member.catalog_workload_identity,
     google_sql_user.igloo,

@@ -57,6 +57,10 @@ type Server struct {
 	sessions sync.WaitGroup
 }
 
+// maxConcurrentStreams bounds how many HTTP/2 streams a single Flight SQL
+// connection may open concurrently.
+const maxConcurrentStreams = 256
+
 // New builds the server; call Serve to accept connections.
 func New(opts Options) (*Server, error) {
 	if opts.SQL == nil {
@@ -72,6 +76,7 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 	grpcOpts := []grpc.ServerOption{
+		grpc.MaxConcurrentStreams(maxConcurrentStreams),
 		grpc.StatsHandler(connStats{s}),
 		grpc.ChainUnaryInterceptor(s.unaryAuth),
 		grpc.ChainStreamInterceptor(s.streamAuth),

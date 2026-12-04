@@ -148,7 +148,8 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
             "rows_last": s.rows_last, "users": len(s.users), "roles": len(s.roles), "warehouses": s.warehouses,
             "warehouse_sizes": s.warehouse_sizes, "first_seen": s.first_seen, "last_seen": s.last_seen,
             "groups": s.groups, "namespace": ".".join(p for p in (s.database, s.schema) if p) or None,
-            "reads": [t.name for t in s.reads], "writes": [t.name for t in s.writes], "tables_from": s.tables_from,
+            "reads": list(dict.fromkeys(t.name for t in s.reads)),
+            "writes": list(dict.fromkeys(t.name for t in s.writes)), "tables_from": s.tables_from,
             "volatility": s.volatility, "outcome": r.outcome, "reason": r.reason, "works_with": r.works_with,
             "coverage": r.coverage,
             "error_class": fail.error_class if fail else None, "error": red_msg(fail.error) if fail else None,
@@ -253,8 +254,23 @@ def markdown(rep: dict) -> str:
                f"({dur_ms(sm['elapsed_ms'])} of source time).")
     tot = src.get("totals") or {}
     if tot.get("executions") and tot["executions"] != sm["executions"]:
-        out.append(f"The period had {n(tot['executions'])} executions; the report covers the "
-                   f"{n(sm['executions'])} in the {s['max_groups']:,} costliest groups.")
+        stmt_types = s.get("statement_types") or []
+        max_groups = s.get("max_groups")
+        tot_groups = tot.get("groups")
+        capped = (tot_groups > max_groups) if (tot_groups is not None and max_groups) else (
+            not stmt_types and bool(max_groups))
+        if stmt_types and capped:
+            out.append(f"The period had {n(tot['executions'])} executions; after taking the {max_groups:,} costliest "
+                       f"groups and filtering by --statement-types ({', '.join(stmt_types)}), the report covers "
+                       f"{n(sm['executions'])}.")
+        elif stmt_types:
+            out.append(f"The period had {n(tot['executions'])} executions; after filtering by --statement-types "
+                       f"({', '.join(stmt_types)}), the report covers {n(sm['executions'])}.")
+        elif capped:
+            out.append(f"The period had {n(tot['executions'])} executions; the report covers the "
+                       f"{n(sm['executions'])} in the {max_groups:,} costliest groups.")
+        else:
+            out.append(f"The period had {n(tot['executions'])} executions; the report covers {n(sm['executions'])}.")
     out.append("")
     for note in src.get("notes") or []:
         out.append(f"- {note}")

@@ -128,6 +128,9 @@ func parked(r *os.File) {
 		id, _ := strconv.ParseInt(tid, 10, 64)
 		statementsMu.Lock()
 		ended, known := statements[id]
+		if known {
+			delete(statements, id)
+		}
 		statementsMu.Unlock()
 		notifyMu.Lock()
 		n := notify

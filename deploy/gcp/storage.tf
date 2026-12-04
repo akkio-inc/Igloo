@@ -40,6 +40,18 @@ resource "google_storage_bucket" "warehouse" {
     }
   }
 
+  # Partitioned joins exchange rows under _igloo_shuffle/; Igloo deletes them
+  # when a statement ends, and this deletes anything a stopped pod left behind.
+  lifecycle_rule {
+    condition {
+      age            = 1
+      matches_prefix = ["warehouse/_igloo_shuffle/"]
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
   dynamic "lifecycle_rule" {
     for_each = var.bucket_versioning ? [1] : []
     content {

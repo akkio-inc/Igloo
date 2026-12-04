@@ -55,7 +55,7 @@ func (p *Proxy) notePending(r *http.Request, rest string, body []byte) (string, 
 	}
 	note := catalog.NewPending(catalog.PendingStaged, c.Name, "")
 	path, _, _ := strings.Cut(rest, "?")
-	if !p.setProperties(r, strings.TrimSuffix(path, "tables")+"properties", map[string]string{note.Key: note.Value()}, nil) {
+	if !p.setProperties(r.Header, strings.TrimSuffix(path, "tables")+"properties", map[string]string{note.Key: note.Value()}, nil) {
 		return "", catalog.Pending{}
 	}
 	key := tableKey(namespace(m[1]), c.Name)
@@ -71,16 +71,16 @@ func (p *Proxy) notePending(r *http.Request, rest string, body []byte) (string, 
 // settlePending forgets notes once a change went through with status: the
 // note of a staged create the catalog refused, and those of the tables a
 // commit made (its requirement assert-create).
-func (p *Proxy) settlePending(r *http.Request, rest string, body []byte, status int, key string, note catalog.Pending) {
+func (p *Proxy) settlePending(method string, header http.Header, rest string, body []byte, status int, key string, note catalog.Pending) {
 	ok := status >= 200 && status < 300
 	path, _, _ := strings.Cut(rest, "?")
 	if key != "" {
 		if !ok {
-			p.forgetPending(r, strings.TrimSuffix(path, "tables")+"properties", key, note)
+			p.forgetPending(header, strings.TrimSuffix(path, "tables")+"properties", key, note)
 		}
 		return
 	}
-	if !ok || r.Method != http.MethodPost {
+	if !ok || method != http.MethodPost {
 		return
 	}
 	var prefix string
@@ -118,26 +118,26 @@ func (p *Proxy) settlePending(r *http.Request, rest string, body []byte, status 
 		p.pending.mu.Unlock()
 		if creates && found {
 			ns := url.PathEscape(strings.Join(c.Identifier.Namespace, "\x1f"))
-			p.forgetPending(r, prefix+"namespaces/"+ns+"/properties", k, n)
+			p.forgetPending(header, prefix+"namespaces/"+ns+"/properties", k, n)
 		}
 	}
 }
 
 // forgetPending removes the note of the table key from the properties at
 // path.
-func (p *Proxy) forgetPending(r *http.Request, path, key string, note catalog.Pending) {
+func (p *Proxy) forgetPending(header http.Header, path, key string, note catalog.Pending) {
 	p.pending.mu.Lock()
 	if n, ok := p.pending.byTable[key]; ok && n.Key == note.Key {
 		delete(p.pending.byTable, key)
 	}
 	p.pending.mu.Unlock()
-	p.setProperties(r, path, nil, []string{note.Key})
+	p.setProperties(header, path, nil, []string{note.Key})
 }
 
 // setProperties sets and removes properties of the namespace whose
-// properties' path under the proxy is path, with r's headers; it reports
+// properties' path under the proxy is path, with header; it reports
 // whether the catalog did.
-func (p *Proxy) setProperties(r *http.Request, path string, updates map[string]string, removals []string) bool {
+func (p *Proxy) setProperties(header http.Header, path string, updates map[string]string, removals []string) bool {
 	if updates == nil {
 		updates = map[string]string{}
 	}
@@ -148,11 +148,13 @@ func (p *Proxy) setProperties(r *http.Request, path string, updates map[string]s
 	if err != nil {
 		return false
 	}
-	req, err := http.NewRequestWithContext(context.WithoutCancel(r.Context()), http.MethodPost, p.base+"/"+path, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(p.ctx, p.opts.AttemptTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/"+path, bytes.NewReader(body))
 	if err != nil {
 		return false
 	}
-	req.Header = forwardHeader(r.Header)
+	req.Header = forwardHeader(header)
 	req.Header.Del("Accept-Encoding")
 	req.Header.Del("Idempotency-Key")
 	req.Header.Set("Content-Type", "application/json")

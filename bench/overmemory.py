@@ -88,7 +88,10 @@ def norm(v):
         return v
     if isinstance(v, (int, float, decimal.Decimal)):
         x = float(v)
-        return float(f"{x:.6g}") if x == x else "nan"
+        if x != x:
+            return "nan"
+        r = float(f"{x:.6g}")
+        return 0.0 if r == 0.0 else r
     if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
         return v.isoformat()
     return str(v)
@@ -294,7 +297,7 @@ def measure(a, conn, meta, label: str, sql: str):
     rec = {"seconds": round(secs, 2), "error": err,
            "coordinator_peak_bytes": int(s.coord_rss), "coordinator_spill_bytes": s.coord_spill,
            "worker_peak_bytes": int(s.worker_rss), "worker_spill_bytes": s.worker_spill if a.worker_spill_cmd else None,
-           "exchange_bytes": int(s.sent() - sent0) if a.hosts else None}
+           "exchange_bytes": max(int(s.sent() - sent0), 0) if a.hosts else None}
     rec.update(history(meta, tag))
     return rec, rows
 

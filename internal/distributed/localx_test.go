@@ -742,6 +742,57 @@ func TestExchangeWaits(t *testing.T) {
 		t.Error("waited for room that is not there")
 	}
 
+	// Fetched-in-flight bytes (hold) cause reserveWait to wait under limit, and
+	// succeed once released; query-lifetime written bytes (register) do not.
+	w.local.limit = 100
+	w.local.hold(60)
+	gotFetched := make(chan error, 1)
+	go func() {
+		release, err := w.local.reserveWait(context.Background(), 60)
+		release()
+		gotFetched <- err
+	}()
+	select {
+	case err := <-gotFetched:
+		t.Fatalf("did not wait for fetched bytes held by another task: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	w.local.hold(-60)
+	if err := <-gotFetched; err != nil {
+		t.Errorf("after fetched bytes released: %v", err)
+	}
+
+	// Query-lifetime written bytes exceeding limit-n with nothing in flight fail immediately.
+	w.local.register("qheld", map[string]int64{"s1/0/a0/__b=0/data_0.parquet": 60})
+	if _, err := w.local.reserveWait(context.Background(), 60); err == nil {
+		t.Error("waited when query-lifetime written bytes leave no room under limit")
+	}
+	_ = w.local.remove("qheld")
+	w.local.limit = 0
+
+	// Fetched-in-flight bytes reducing free space also wait rather than failing immediately.
+	var freeBytes atomic.Int64
+	freeBytes.Store(340) // 400 total minus 60 fetched on disk; 340/4=85 < 90, (340+60)/4=100 >= 90
+	w.local.free = func(string) (int64, error) { return freeBytes.Load(), nil }
+	w.local.hold(60)
+	gotFree := make(chan error, 1)
+	go func() {
+		release, err := w.local.reserveWait(context.Background(), 90)
+		release()
+		gotFree <- err
+	}()
+	select {
+	case err := <-gotFree:
+		t.Fatalf("did not wait while fetched files lowered free disk space: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	freeBytes.Store(400)
+	w.local.hold(-60)
+	if err := <-gotFree; err != nil {
+		t.Errorf("after fetched files removed from disk: %v", err)
+	}
+	w.local.free = func(string) (int64, error) { return 400, nil }
+
 	defer func(d time.Duration) { servingWait = d }(servingWait)
 	servingWait = 50 * time.Millisecond
 	const name = "s1/0/a0/__b=0/data_0.parquet"

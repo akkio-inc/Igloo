@@ -159,6 +159,51 @@ func paramRows(rec arrow.RecordBatch) ([][]any, error) {
 	return rows, nil
 }
 
+// paramRowsBounded is paramRows enforcing remaining row and byte caps before
+// allocating or retaining values.
+func paramRowsBounded(rec arrow.RecordBatch, maxRows, maxBytes int64) ([][]any, int64, error) {
+	nRows := rec.NumRows()
+	if nRows > maxRows {
+		return nil, 0, status.Errorf(codes.ResourceExhausted, "too many bound parameter rows (limit %d)", maxBoundParamRows)
+	}
+	var used int64
+	rows := make([][]any, nRows)
+	cols := rec.Columns()
+	for i := range rows {
+		used += 24 // slice header per row
+		if used > maxBytes {
+			return nil, 0, status.Errorf(codes.ResourceExhausted, "bound parameters exceed %d bytes", maxBoundParamBytes)
+		}
+		rows[i] = make([]any, len(cols))
+		for j, col := range cols {
+			v, err := paramValue(col, i)
+			if err != nil {
+				return nil, 0, status.Errorf(codes.InvalidArgument, "parameter $%d: %v", j+1, err)
+			}
+			used += paramValueBytes(v)
+			if used > maxBytes {
+				return nil, 0, status.Errorf(codes.ResourceExhausted, "bound parameters exceed %d bytes", maxBoundParamBytes)
+			}
+			rows[i][j] = v
+		}
+	}
+	return rows, used, nil
+}
+
+// paramValueBytes estimates the retained heap footprint of a bound parameter.
+func paramValueBytes(v any) int64 {
+	switch x := v.(type) {
+	case nil:
+		return 16
+	case string:
+		return int64(len(x)) + 16
+	case []byte:
+		return int64(len(x)) + 24
+	default:
+		return 32
+	}
+}
+
 // paramValue converts a parameter to a Go value, which the statement then
 // encodes for the parameter's type (see pgwire.PreparedStatement.Run).
 // Values that do not have a natural Go type go as their text.

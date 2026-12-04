@@ -779,13 +779,25 @@ func (m *Maintainer) rewriteGroups(ctx context.Context, tbl *table.Table, groups
 	budget := m.memory()
 	rctx, meter, stop := metered(ctx, budget)
 	defer stop(nil)
+	var written []string
+	cleanup := func() {
+		for _, p := range written {
+			if err := fs.Remove(p); err != nil && !errors.Is(err, iofs.ErrNotExist) {
+				m.log.Debug("could not remove uncommitted rewrite file", "table", name(tbl.Identifier()), "file", p, "err", err)
+			}
+		}
+	}
 	for _, g := range groups {
 		if len(g.Tasks) == 0 {
 			continue
 		}
 		added, lay, err := write(rctx, tbl, fs, g, budget)
+		for _, df := range added {
+			written = append(written, df.FilePath())
+		}
 		res.peak = meter.Peak()
 		if err != nil {
+			cleanup()
 			return tbl, res, err
 		}
 		m.log.Debug("rewrote files", "table", name(tbl.Identifier()), "operation", operation, "files", len(g.Tasks),
@@ -816,17 +828,22 @@ func (m *Maintainer) rewriteGroups(ctx context.Context, tbl *table.Table, groups
 	}
 	res.deletes = len(removed)
 	if err := rw.Commit(ctx); err != nil {
+		cleanup()
 		return tbl, res, fmt.Errorf("commit the rewrite: %w", err)
 	}
 	// A user's transaction that began using the table while its files
 	// were written wins, as a writer that committed first would.
 	release, ok := m.hold(ctx, tbl.Identifier())
 	if !ok {
+		cleanup()
 		return tbl, res, fmt.Errorf("%w: a user's transaction uses the table", table.ErrCommitFailed)
 	}
 	committed, err := tx.CommitWithoutRetry(ctx)
 	release()
 	if err != nil {
+		if errors.Is(err, table.ErrCommitFailed) {
+			cleanup()
+		}
 		return tbl, res, err
 	}
 	return committed, res, nil

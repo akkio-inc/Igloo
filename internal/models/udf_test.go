@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -118,4 +119,65 @@ func TestPredictFunction(t *testing.T) {
 	}
 	_ = c
 	_ = ml.MissingBin
+}
+
+// TestResultFunctionReaders: igloo_ml_result gives a method's result to
+// the statements of the reader it was kept for, and to no others, whoever
+// names its token.
+func TestResultFunctionReaders(t *testing.T) {
+	r := NewRuntime()
+	connector, err := duckdb.NewConnector("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterServer(conn); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+
+	// A statement's reader is whoever its context says.
+	type readerKey struct{}
+	as := func(reader any) context.Context { return context.WithValue(context.Background(), readerKey{}, reader) }
+	ana, bob := new(int), new(int)
+	token := r.AddResult(ana, &Result{Columns: columns("FEATURE", KindText, "SCORE", KindDouble), Rows: [][]any{{"spend", 0.75}}})
+	read := func(ctx context.Context) (string, error) {
+		var feature string
+		var score float64
+		err := db.QueryRowContext(ctx, "SELECT feature, score FROM igloo_ml_result('"+token+"')").Scan(&feature, &score)
+		return fmt.Sprint(feature, " ", score), err
+	}
+	gone := func(who string, ctx context.Context) {
+		t.Helper()
+		if got, err := read(ctx); err == nil || !strings.Contains(err.Error(), "results are gone") {
+			t.Errorf("%s read %q, %v", who, got, err)
+		}
+	}
+
+	// Until the runtime can tell readers apart, no one reads.
+	gone("a reader, before readers are told apart,", as(ana))
+	r.SetReaderOf(func(ctx context.Context) any { return ctx.Value(readerKey{}) })
+	if got, err := read(as(ana)); err != nil || got != "spend 0.75" {
+		t.Errorf("its reader read %q, %v", got, err)
+	}
+	gone("another reader", as(bob))
+	gone("a statement with no reader", context.Background())
+	// A result kept for no one is no one's, a statement with no reader's
+	// included.
+	token = r.AddResult(nil, &Result{Columns: columns("FEATURE", KindText, "SCORE", KindDouble), Rows: [][]any{{"spend", 0.75}}})
+	gone("a statement with no reader, of a result kept for no one,", context.Background())
+	gone("a reader, of a result kept for no one,", as(ana))
+
+	// Dropped, it is gone for its reader too.
+	token = r.AddResult(ana, &Result{Columns: columns("FEATURE", KindText, "SCORE", KindDouble), Rows: [][]any{{"spend", 0.75}}})
+	if _, err := read(as(ana)); err != nil {
+		t.Errorf("its reader, of a second result: %v", err)
+	}
+	r.DropResult(token)
+	gone("its reader, once dropped,", as(ana))
 }

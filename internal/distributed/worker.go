@@ -163,15 +163,14 @@ type Worker struct {
 	// boot tells this run of the worker from others at its address: one
 	// that restarted holds no exchange files.
 	boot string
-	// httpfsOnce finds whether DuckDB has the httpfs extension loaded,
-	// whose settings storageRetries are; without it, the worker reads no
-	// object storage.
-	httpfsOnce sync.Once
-	httpfs     bool
-	// rbOnce finds whether DuckDB has Igloo's rb extension loaded, which
-	// the Snowflake macros divide with (see snowflake.MacrosFor).
-	rbOnce sync.Once
-	rb     bool
+	// httpfs caches whether DuckDB has the httpfs extension loaded (0 unknown,
+	// 1 absent, 2 loaded), whose settings storageRetries are; without it, the
+	// worker reads no object storage.
+	httpfs atomic.Int32
+	// rb caches whether DuckDB has Igloo's rb extension loaded (0 unknown,
+	// 1 absent, 2 loaded), which the Snowflake macros divide with (see
+	// snowflake.MacrosFor).
+	rb atomic.Int32
 	// erasureMu serializes purges for erasure requests and the admission
 	// of tasks; admitted is the latest deletion, in Unix nanoseconds, below
 	// which tasks' statements are refused, and purged the one the worker
@@ -396,6 +395,10 @@ type runningTask struct {
 	task    int
 	started time.Time
 	cancel  context.CancelCauseFunc
+	// shed says ShedMemory already canceled this task; it stays in
+	// w.running until done() runs so concurrent erasure purges still wait
+	// on <-t.done.
+	shed bool
 	// erased is its statement's epoch (taskRequest.Erased); done is
 	// closed once it ends.
 	erased int64
@@ -415,6 +418,9 @@ func (w *Worker) ShedMemory(available int64) bool {
 	w.runningMu.Lock()
 	var longest *runningTask
 	for t := range w.running {
+		if t.shed {
+			continue
+		}
 		if longest == nil || t.started.Before(longest.started) {
 			longest = t
 		}
@@ -424,8 +430,9 @@ func (w *Worker) ShedMemory(available int64) bool {
 		w.log.Warn("memory is running out, and no task is running to cancel", "available", memlimit.Format(available))
 		return false
 	}
-	// The next shed, if memory keeps running out, picks another.
-	delete(w.running, longest)
+	// The next shed, if memory keeps running out, picks another, while
+	// keeping this one in w.running until done() runs so purges wait for it.
+	longest.shed = true
 	t := *longest
 	w.runningMu.Unlock()
 	t.cancel(errTaskMemory)
@@ -654,18 +661,49 @@ func (w *Worker) fail(rw http.ResponseWriter, status int, te *taskErr) {
 }
 
 // extensionLoaded reports whether DuckDB has the extension name loaded.
-func extensionLoaded(ctx context.Context, conn *duckdb.Conn, name string) bool {
-	rows, err := conn.QueryContext(ctx, "SELECT count(*) FROM duckdb_extensions() WHERE extension_name = "+quoteLiteral(name)+" AND loaded", nil)
+// For httpfs and rb it probes in-memory settings/functions catalogs rather
+// than duckdb_extensions(), which scans the extensions directory and fails
+// under enable_external_access = false.
+func extensionLoaded(ctx context.Context, conn *duckdb.Conn, name string) (bool, error) {
+	var query string
+	switch name {
+	case "httpfs":
+		query = "SELECT CASE WHEN count(*) = 3 THEN 1 ELSE 0 END FROM duckdb_settings() WHERE name IN ('http_retries', 'http_retry_wait_ms', 'http_retry_backoff')"
+	case "rb":
+		query = "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'rb_agg'"
+	default:
+		query = "SELECT count(*) FROM duckdb_extensions() WHERE extension_name = " + quoteLiteral(name) + " AND loaded"
+	}
+	rows, err := conn.QueryContext(ctx, query, nil)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer rows.Close() //nolint:errcheck
 	dest := make([]driver.Value, 1)
-	if rows.Next(dest) != nil {
-		return false
+	if err := rows.Next(dest); err != nil {
+		return false, err
 	}
 	n, _ := dest[0].(int64)
-	return n > 0
+	return n > 0, nil
+}
+
+// hasExtension reports whether DuckDB has extension name loaded, caching the
+// answer in cache (0 unknown, 1 absent, 2 loaded) only when the probe succeeds
+// so a canceled task context never latches a false negative.
+func (w *Worker) hasExtension(ctx context.Context, conn *duckdb.Conn, cache *atomic.Int32, name string) (bool, error) {
+	if v := cache.Load(); v != 0 {
+		return v == 2, nil
+	}
+	loaded, err := extensionLoaded(ctx, conn, name)
+	if err != nil {
+		return false, err
+	}
+	if loaded {
+		cache.Store(2)
+	} else {
+		cache.Store(1)
+	}
+	return loaded, nil
 }
 
 // taskFault, if set, fails a task with its error before it runs, for
@@ -706,8 +744,11 @@ func (w *Worker) run(ctx context.Context, req *taskRequest) (string, *taskResult
 		return err
 	}
 
-	w.httpfsOnce.Do(func() { w.httpfs = extensionLoaded(ctx, conn, "httpfs") })
-	if w.httpfs {
+	httpfs, err := w.hasExtension(ctx, conn, &w.httpfs, "httpfs")
+	if err != nil {
+		return "", nil, err
+	}
+	if httpfs {
 		for _, stmt := range storageRetries {
 			if err := exec(stmt); err != nil {
 				return "", nil, fmt.Errorf("set up retries of object storage's requests: %w", err)
@@ -738,8 +779,11 @@ func (w *Worker) run(ctx context.Context, req *taskRequest) (string, *taskResult
 	if sfMacros {
 		// Igloo's own macros, which statements translated from Snowflake's
 		// dialect call (FLATTEN among them), as every session has them.
-		w.rbOnce.Do(func() { w.rb = extensionLoaded(ctx, conn, "rb") })
-		for _, stmt := range snowflake.MacrosFor(w.rb) {
+		rb, err := w.hasExtension(ctx, conn, &w.rb, "rb")
+		if err != nil {
+			return "", nil, err
+		}
+		for _, stmt := range snowflake.MacrosFor(rb) {
 			if err := exec(stmt); err != nil {
 				return "", nil, fmt.Errorf("define Snowflake's functions: %w", err)
 			}

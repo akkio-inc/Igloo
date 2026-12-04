@@ -19,11 +19,17 @@ secret() {
 }
 
 umask 077
+target_dir="$(dirname "$target")"
+tmp="$(mktemp "$target_dir/.env.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+chmod 0600 "$tmp"
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     *=change-me) printf '%s=%s\n' "${line%=change-me}" "$(secret)" ;;
     *) printf '%s\n' "$line" ;;
   esac
-done <"$here/.env.example" >"$target"
+done <"$here/.env.example" >"$tmp"
+mv -f "$tmp" "$target"
+trap - EXIT
 
 echo "wrote $target (admin password: IGLOO_ADMIN_PASSWORD in that file)"

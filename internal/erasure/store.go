@@ -145,15 +145,16 @@ func (s *PostgresStore) AddFiles(ctx context.Context, id string, files []File) e
 	if len(files) == 0 {
 		return nil
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		for _, f := range files {
-			if _, err := tx.Exec(ctx, `INSERT INTO igloo_erasure.files (request_id, path, table_name, kind)
-				VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, id, f.Path, f.Table, f.Kind); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	paths := make([]string, len(files))
+	tables := make([]string, len(files))
+	kinds := make([]string, len(files))
+	for i, f := range files {
+		paths[i], tables[i], kinds[i] = f.Path, f.Table, f.Kind
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO igloo_erasure.files (request_id, path, table_name, kind)
+		SELECT $1, path, table_name, kind FROM unnest($2::text[], $3::text[], $4::text[]) AS t(path, table_name, kind)
+		ON CONFLICT DO NOTHING`, id, paths, tables, kinds)
+	return err
 }
 
 func (s *PostgresStore) Files(ctx context.Context, id string) ([]File, error) {

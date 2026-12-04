@@ -507,3 +507,34 @@ func TestXGBoostClassObjectives(t *testing.T) {
 		}
 	}
 }
+
+func TestXGBoostBoolTargetRejectsNumClassAbove2(t *testing.T) {
+	tbl := &Table{
+		N: 10,
+		Cols: []*TableCol{
+			{Name: "x", Type: TypeNumber, TypeName: "DOUBLE", SQLType: "DOUBLE",
+				Num: []float64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, Null: make([]bool, 10)},
+			{Name: "flag", Type: TypeBool, TypeName: "BOOLEAN", SQLType: "BOOLEAN",
+				Str: []string{"false", "false", "false", "false", "false", "true", "true", "true", "true", "true"}, Null: make([]bool, 10)},
+		},
+	}
+	_, _, err := TrainIgloo(ClassXGBoost, tbl, IglooArgs{
+		Target: "flag",
+		Config: map[string]any{"objective": "multi:softprob", "num_class": 3.0, "num_boost_round": 2.0},
+	})
+	if err == nil || !InputError(err) || !strings.Contains(err.Error(), "num_class") {
+		t.Fatalf("num_class=3 on boolean target: got %v, want input error mentioning num_class", err)
+	}
+
+	// num_class=2 on boolean target still succeeds with False/True labels.
+	art, _, err := TrainIgloo(ClassXGBoost, tbl, IglooArgs{
+		Target: "flag",
+		Config: map[string]any{"objective": "multi:softprob", "num_class": 2.0, "num_boost_round": 2.0},
+	})
+	if err != nil {
+		t.Fatalf("num_class=2 on boolean target: %v", err)
+	}
+	if len(art.XGBoost.Classes) != 2 || art.XGBoost.Classes[0] != "False" || art.XGBoost.Classes[1] != "True" {
+		t.Errorf("classes %v, want [False True]", art.XGBoost.Classes)
+	}
+}

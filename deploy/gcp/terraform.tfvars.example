@@ -9,7 +9,7 @@ region     = "us-central1"
 # --- Sizing ---------------------------------------------------------------
 # replica_count = 2       # igloo pods
 # igloo_cpu     = "2"
-# igloo_memory  = "8Gi"   # DuckDB uses ~80% of it
+# igloo_memory  = "8Gi"   # DuckDB uses ~73% of it
 # spill_size    = "50Gi"  # local disk per pod for larger-than-memory queries
 # spot          = true    # ~60-70% cheaper igloo pods; preemptible
 # Spill to Local SSD (NVMe) instead of the boot disk, for queries that spill a

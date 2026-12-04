@@ -116,6 +116,47 @@ func TestPopulationCheckTellsNothingOfTheOtherParty(t *testing.T) {
 	}
 }
 
+// Single-dataset static WHERE predicates narrow the population that the
+// parameterized filter acts on: dropping them from pl.Check allowed a filter
+// that left out fewer than k people within the static slice to slip past
+// Narrowing because the whole table's complement was >= k.
+func TestStaticWherePreservedInPopulationCheck(t *testing.T) {
+	conn := fixture(t)
+	p := NewParser(openDuckDB(t))
+	params := []Parameter{{Name: "first", Type: "DATE"}}
+	// In fixture: views has 300 people total; day >= '2026-10-03' keeps 240
+	// and leaves out 60 (>= 50). Within genre = 'news' (100 people), day >=
+	// '2026-10-03' keeps 80 and leaves out only 20 (< 50), so it must be refused.
+	pl := planOf(t, p, `SELECT v.genre, count(DISTINCT v.email) AS reach
+		FROM views v WHERE v.genre = 'news' AND v.day >= $first GROUP BY 1`,
+		params, testDatasets(), map[string]any{"first": "2026-10-03"})
+	args := []driver.NamedValue{{Ordinal: 1, Value: pl.Args[0]}}
+	counts := checkCounts(t, conn, pl, args)
+	if got := fmt.Sprint(counts); got != "[100 80 100 80]" {
+		t.Fatalf("static WHERE counts = %s, want [100 80 100 80] (check SQL: %s)", got, pl.Check)
+	}
+	var refused *RefusedError
+	if err := pl.Narrowing(counts); !errors.As(err, &refused) {
+		t.Errorf("narrowing within static WHERE slice: got %v, want RefusedError", err)
+	}
+
+	// Multiple static predicates on the same dataset are all preserved, while
+	// cross-dataset static predicates stay out of the single-dataset check.
+	pl2 := planOf(t, p, `SELECT v.genre, count(DISTINCT v.email) AS reach
+		FROM crm c JOIN views v ON c.email = v.email
+		WHERE v.genre = 'news' AND v.grp = 'exposed' AND c.region <> v.genre AND v.day >= $first
+		GROUP BY 1`, params, testDatasets(), map[string]any{"first": "2026-10-06"})
+	args2 := []driver.NamedValue{{Ordinal: 1, Value: pl2.Args[0]}}
+	counts2 := checkCounts(t, conn, pl2, args2)
+	// i % 3 == 0 && i % 4 != 0 has 75 people; half (day >= Oct 6) is ~37/38 (< 50).
+	if counts2[0] != 75 || counts2[1] >= 50 || counts2[1] == 0 {
+		t.Fatalf("multi-predicate static WHERE counts = %v, want total=75 and 0<kept<50 (check SQL: %s)", counts2, pl2.Check)
+	}
+	if err := pl2.Narrowing(counts2); !errors.As(err, &refused) {
+		t.Errorf("narrowing with multiple static predicates: got %v, want RefusedError", err)
+	}
+}
+
 // Each copy of a count had its own noise, so the mean of a hundred copies
 // was the exact count, and sum(1) was a count with none. A count has one
 // noise in a run now, however often it is written, and each different

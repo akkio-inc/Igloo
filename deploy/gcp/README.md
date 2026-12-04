@@ -159,9 +159,9 @@ psql "host=sql.example.com port=5432 user=igloo dbname=igloo sslmode=verify-full
 | `image_repository` | `""` | Igloo image repository, for a mirror or private registry; empty uses the chart's default |
 | `replica_count` | `2` | igloo pods |
 | `igloo_cpu`, `igloo_memory` | `2`, `8Gi` | Requests per igloo pod (memory is also the limit) |
-| `spill_size` | `50Gi` | Local disk per pod for larger-than-memory queries |
+| `spill_size`, `igloo_cache_size` | `50Gi`, `50Gi` | Local disk per pod for spill and read cache (requested together + 1Gi as ephemeral storage) |
 | `local_ssd_machine_family` | `""` | Machine series, e.g. `c3`, whose Local SSD holds the spill directory; empty: the general-purpose class's boot disk |
-| `duckdb_memory_limit` | `""` | Empty: about 80% of `igloo_memory` |
+| `duckdb_memory_limit` | `""` | Empty: about 73% of `igloo_memory` |
 | `spot` | `false` | Run igloo pods on Spot capacity |
 | `node_selector` | `{}` | Extra node selector, e.g. an Autopilot compute class |
 | `expose_sql`, `sql_allowed_cidrs` | `false`, `[]` | External load balancer, and who may reach it |

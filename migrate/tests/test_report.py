@@ -3,6 +3,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from migrate import cli, cost, inventory, replay, report, workload
 from migrate.igloo import Attempt, IglooTable
@@ -133,6 +134,26 @@ class ReportTest(unittest.TestCase):
         rep["source"]["notes"] = ["<script>alert(1)</script>"]
         self.assertNotIn("<script>alert", report.render_html(rep))
 
+    def test_markdown_does_not_blame_max_groups_for_statement_types_filtering(self):
+        rep, _ = build()
+        rep["source"]["totals"] = {"groups": 10, "executions": 500}
+        rep["settings"]["statement_types"] = ["SELECT"]
+        md = report.markdown(rep)
+        self.assertIn("--statement-types (SELECT)", md)
+        self.assertNotIn("costliest groups", md)
+
+        # When both --max-groups and --statement-types reduce executions, mention both.
+        rep["source"]["totals"] = {"groups": 50000, "executions": 500}
+        md_both = report.markdown(rep)
+        self.assertIn("20,000 costliest groups", md_both)
+        self.assertIn("--statement-types (SELECT)", md_both)
+
+        # Without --statement-types, truncation blames --max-groups.
+        rep["settings"]["statement_types"] = []
+        md_cap = report.markdown(rep)
+        self.assertIn("20,000 costliest groups", md_cap)
+        self.assertNotIn("--statement-types", md_cap)
+
 
 class CliTest(unittest.TestCase):
     def test_out_must_be_outside_the_repository(self):
@@ -173,6 +194,40 @@ class CliTest(unittest.TestCase):
         args.statement_types = "selects"
         with self.assertRaises(SystemExit):
             cli.filters(args, dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc))
+
+    def test_cli_validates_since_until_and_map_before_extract(self):
+        now = dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc)
+        ns = cli.main.__globals__["argparse"].Namespace
+        # Invalid --since, invalid --until, and --since >= --until all fail cleanly in filters().
+        for bad_since, bad_until in (("not-a-date", None), ("1d", "bogus"), ("2026-10-20", "2026-10-19"),
+                                     ("2026-10-20", "2026-10-20")):
+            args = ns(statement_types=None, since=bad_since, until=bad_until, users=None, roles=None,
+                      warehouses=None, max_groups=10)
+            with self.subTest(since=bad_since, until=bad_until), self.assertRaises(SystemExit):
+                cli.filters(args, now)
+
+        # Invalid --map fails in cmd_report BEFORE connecting or calling src.extract().
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cli, "connect_source", side_effect=AssertionError("must not connect")) as m_conn, \
+                mock.patch.object(cli, "Igloo", side_effect=AssertionError("must not connect to igloo")):
+            args = ns(source="snowflake", since="7d", until=None, users=None, roles=None, warehouses=None,
+                      statement_types=None, max_groups=10, source_warehouse=None, default_namespace=None,
+                      timeout=30, pricing=cli.ROOT / "bench" / "pricing.toml", set=[], out=pathlib.Path(d) / "o",
+                      igloo="host=localhost", map=["bad-map-without-equals"], from_extract=None, no_source=False)
+            with self.assertRaises(SystemExit):
+                cli.cmd_report(args)
+            m_conn.assert_not_called()
+
+        # Invalid --since >= --until fails in cmd_extract BEFORE connecting.
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cli, "connect_source", side_effect=AssertionError("must not connect")) as m_conn:
+            args = ns(source="snowflake", since="2026-10-20", until="2026-10-10", users=None, roles=None,
+                      warehouses=None, statement_types=None, max_groups=10, source_warehouse=None,
+                      default_namespace=None, timeout=30, pricing=cli.ROOT / "bench" / "pricing.toml", set=[],
+                      out=pathlib.Path(d) / "o2")
+            with self.assertRaises(SystemExit):
+                cli.cmd_extract(args)
+            m_conn.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -130,6 +130,9 @@ func ParseTimeout(value string) (time.Duration, error) {
 		"": time.Millisecond, "us": time.Microsecond, "ms": time.Millisecond, "s": time.Second,
 		"min": time.Minute, "h": time.Hour, "d": 24 * time.Hour,
 	}[strings.ToLower(m[2])]
+	if n > math.MaxInt64/int64(unit) {
+		return 0, fmt.Errorf("statement_timeout %q is too large", value)
+	}
 	return time.Duration(n) * unit, nil
 }
 

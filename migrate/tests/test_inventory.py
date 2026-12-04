@@ -120,6 +120,20 @@ class TableUsesTest(unittest.TestCase):
         self.assertIn("changed at the source after Igloo's snapshot", o.notes)
         self.assertEqual(uses["SHOP.SALES.GONE"].status, "missing")
 
+    def test_multiple_spellings_in_one_query_do_not_double_count(self):
+        mapper = inventory.Mapper(TABLES, "lake", [])
+        s = shape("SELECT * FROM orders JOIN SHOP.SALES.ORDERS o2 ON orders.id = o2.id", executions=7)
+        c = inventory.coverage(s, mapper)
+        self.assertEqual(c.status, "ready")
+        self.assertEqual(c.renames, {("shop", "sales", "orders"): ("lake", "sales", "orders")})
+        uses = inventory.table_uses([s], mapper, {})
+        self.assertEqual(len(uses), 1)
+        self.assertEqual((uses[0].read_by, uses[0].executions), (1, 7))
+        # Missing table spelled two ways appears only once in missing.
+        s_miss = shape("SELECT * FROM gone JOIN SHOP.SALES.GONE g2 ON gone.id = g2.id")
+        c_miss = inventory.coverage(s_miss, mapper)
+        self.assertEqual(c_miss.missing, ["SHOP.SALES.GONE"])
+
 
 class IdentTest(unittest.TestCase):
     def test_quoting(self):

@@ -434,3 +434,112 @@ func TestClassifier(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimePinRefCount(t *testing.T) {
+	ctx := context.Background()
+	rt := NewRuntime()
+	art := &Artifact{Class: ClassClassification}
+	sha := strings.Repeat("f", 64)
+
+	// Two concurrent sessions pin the same content-addressed ephemeral model.
+	rt.Remember(sha, art, true)
+	rt.Remember(sha, art, true)
+
+	// First session finishes and unpins: model must stay live for the second.
+	rt.Unpin(sha)
+	if got, err := rt.Load(ctx, sha); err != nil || got != art {
+		t.Fatalf("after first Unpin: got %v, %v; want cached artifact", got, err)
+	}
+	// Forget must not drop a still-pinned model.
+	rt.Forget(sha)
+	if got, err := rt.Load(ctx, sha); err != nil || got != art {
+		t.Fatalf("after Forget while pinned: got %v, %v; want cached artifact", got, err)
+	}
+
+	// Second session finishes and unpins: refcount reaches 0 and drops it.
+	rt.Unpin(sha)
+	if _, err := rt.Load(ctx, sha); !errors.Is(err, ErrNoBlob) {
+		t.Errorf("after final Unpin: got %v, want ErrNoBlob", err)
+	}
+
+	// Unpin on an unpinned cached model is a no-op.
+	rt.Remember(sha, art, false)
+	rt.Unpin(sha)
+	if got, err := rt.Load(ctx, sha); err != nil || got != art {
+		t.Errorf("Unpin dropped unpinned cached entry: got %v, %v", got, err)
+	}
+}
+
+func TestStorePutOnlyOwner(t *testing.T) {
+	stores(t, func(t *testing.T, s Store) {
+		ctx := context.Background()
+		alice := Model{
+			Schema:      "demo",
+			Name:        "owned",
+			Class:       ClassClassification,
+			Owner:       "alice",
+			TrainingSQL: "CREATE ...",
+			Blob:        strings.Repeat("1", 64),
+			Tables:      []string{},
+		}
+		if _, err := s.Put(ctx, alice, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Non-admin bob attempting CREATE OR REPLACE with OnlyOwner="bob" is rejected.
+		bob := alice
+		bob.Owner = "bob"
+		bob.OnlyOwner = "bob"
+		bob.Blob = strings.Repeat("2", 64)
+		if _, err := s.Put(ctx, bob, true); !errors.Is(err, ErrNotOwner) {
+			t.Fatalf("bob replacing alice's model: got %v, want ErrNotOwner", err)
+		}
+		if got, err := s.Get(ctx, "demo", "owned"); err != nil || got.Owner != "alice" || got.Blob != alice.Blob {
+			t.Fatalf("existing model altered: %+v, %v", got, err)
+		}
+
+		// Owner alice replacing her own model succeeds.
+		aliceV2 := alice
+		aliceV2.OnlyOwner = "alice"
+		aliceV2.Blob = strings.Repeat("3", 64)
+		if old, err := s.Put(ctx, aliceV2, true); err != nil || old == nil || old.Blob != alice.Blob {
+			t.Fatalf("alice replacing own model: %+v, %v", old, err)
+		}
+		if got, err := s.Get(ctx, "demo", "owned"); err != nil || got.Blob != aliceV2.Blob || got.OnlyOwner != "" {
+			t.Fatalf("after alice replace: %+v, %v", got, err)
+		}
+
+		// Admin (OnlyOwner == "") can replace alice's model.
+		admin := aliceV2
+		admin.Owner = "admin"
+		admin.OnlyOwner = ""
+		admin.Blob = strings.Repeat("4", 64)
+		if old, err := s.Put(ctx, admin, true); err != nil || old == nil || old.Owner != "alice" {
+			t.Fatalf("admin replacing alice's model: %+v, %v", old, err)
+		}
+
+		// Fresh CREATE OR REPLACE with OnlyOwner set succeeds when model does not exist yet.
+		fresh := Model{
+			Schema:      "demo",
+			Name:        "brand_new",
+			Class:       ClassClassification,
+			Owner:       "bob",
+			OnlyOwner:   "bob",
+			TrainingSQL: "CREATE ...",
+			Blob:        strings.Repeat("5", 64),
+			Tables:      []string{},
+		}
+		if old, err := s.Put(ctx, fresh, true); err != nil || old != nil {
+			t.Fatalf("fresh CREATE OR REPLACE with OnlyOwner: %+v, %v", old, err)
+		}
+
+		// IfBlob mismatch still returns ErrChanged even when OnlyOwner also differs.
+		stale := admin
+		stale.Owner = "alice"
+		stale.OnlyOwner = "alice"
+		stale.IfBlob = strings.Repeat("1", 64)
+		if _, err := s.Put(ctx, stale, true); !errors.Is(err, ErrChanged) {
+			t.Errorf("IfBlob mismatch with OnlyOwner: got %v, want ErrChanged", err)
+		}
+	})
+}

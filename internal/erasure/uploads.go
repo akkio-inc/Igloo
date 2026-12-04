@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -48,19 +47,24 @@ func (s *Service) suspects(ctx context.Context, r *Request, tables []loaded) (ma
 		return nil, err
 	}
 	ours := make([]string, 0, len(tables))
-	for _, l := range tables {
-		ours = append(ours, canonical(l.tbl.Location()))
-	}
-	// The warehouse's, and those of its tables' that are elsewhere.
+	// The warehouse's, and those of its tables' that are elsewhere. Keep each
+	// table's raw scheme-prefixed location for prefixes while deduplicating by
+	// canonical path so non-adjacent duplicates collapse without moving the
+	// warehouse out of index 0.
 	prefixes := []string{s.opts.Warehouse}
-	for _, loc := range ours {
-		if !within(loc, s.opts.Warehouse) {
-			prefixes = append(prefixes, strings.TrimSuffix(loc, "/")+"/")
+	seen := map[string]bool{canonical(s.opts.Warehouse): true}
+	for _, l := range tables {
+		raw := l.tbl.Location()
+		loc := canonical(raw)
+		ours = append(ours, loc)
+		if !within(loc, s.opts.Warehouse) && !seen[loc] {
+			seen[loc] = true
+			prefixes = append(prefixes, strings.TrimSuffix(raw, "/")+"/")
 		}
 	}
 	fio := s.newFileIO(tables)
 	out := map[uploads.Store][]uploads.Upload{}
-	for i, prefix := range slices.Compact(prefixes) {
+	for i, prefix := range prefixes {
 		var fsys iceio.IO
 		if i == 0 {
 			fsys, err = fio.warehouseIO(ctx)

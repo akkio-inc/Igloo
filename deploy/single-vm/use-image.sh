@@ -64,14 +64,18 @@ fi
 
 [ -e "$env_file" ] || "$here/init-env.sh" "$env_file"
 
-# Rewrite in place, so the file keeps its mode: it holds the stack's secrets.
-tmp="$(mktemp)"
+# Write atomically via a 0600 temp file in the same directory so interruption
+# never truncates or exposes the stack's secrets.
+umask 077
+tmp="$(mktemp "$here/.env.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
+chmod 0600 "$tmp"
 awk -v image="$image" '
   /^IGLOO_IMAGE=/ { print "IGLOO_IMAGE=" image; done = 1; next }
   { print }
   END { if (!done) print "IGLOO_IMAGE=" image }
 ' "$env_file" >"$tmp"
-cat "$tmp" >"$env_file"
+mv -f "$tmp" "$env_file"
+trap - EXIT
 
 echo "Igloo image: $image"

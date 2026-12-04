@@ -624,3 +624,114 @@ func TestFetchCanceled(t *testing.T) {
 		t.Errorf("a failed open: %v, %v errors", err, testutil.ToFloat64(p.failed))
 	}
 }
+
+// blockingObject coordinates an in-flight ReadAt with stop()/Close() to prove
+// stop() waits for in-flight work() pops before finish() closes open objects.
+type blockingObject struct {
+	*os.File
+	etag        string
+	inRead      chan struct{}
+	releaseRead chan struct{}
+	blockOnce   sync.Once
+	mu          sync.Mutex
+	closed      bool
+	readClosed  bool
+}
+
+func (o *blockingObject) ETag() string { return o.etag }
+
+func (o *blockingObject) ReadAt(p []byte, off int64) (int, error) {
+	o.blockOnce.Do(func() {
+		close(o.inRead)
+		<-o.releaseRead
+	})
+	o.mu.Lock()
+	if o.closed {
+		o.readClosed = true
+	}
+	o.mu.Unlock()
+	return o.File.ReadAt(p, off)
+}
+
+func (o *blockingObject) Close() error {
+	o.mu.Lock()
+	o.closed = true
+	o.mu.Unlock()
+	return o.File.Close()
+}
+
+func TestStopWaitsForInFlightFetchAndClearsQueue(t *testing.T) {
+	local := testFile(t, 2000, 1000)
+	st, err := os.Stat(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := &blockingObject{
+		File:        f,
+		etag:        "v1",
+		inRead:      make(chan struct{}),
+		releaseRead: make(chan struct{}),
+	}
+	p, err := New(Options{
+		Dir:         t.TempDir(),
+		Concurrency: 1,
+		BlockSize:   4096,
+		Open: func(context.Context, string) (Object, error) {
+			return obj, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	stop := p.Start(context.Background(), []Scan{{
+		Files: []File{{Path: "s3://b/t/data.parquet", Size: st.Size()}},
+		Whole: true,
+	}})
+
+	select {
+	case <-obj.inRead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for in-flight ReadAt")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+
+	// stop() must wait for the in-flight work() pop and must not close obj yet.
+	select {
+	case <-stopped:
+		t.Fatal("stop() returned while fetch ReadAt was still in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	obj.mu.Lock()
+	closedEarly := obj.closed
+	obj.mu.Unlock()
+	if closedEarly {
+		t.Fatal("finish() closed object while fetch ReadAt was still in flight")
+	}
+
+	close(obj.releaseRead)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop() did not return after ReadAt completed")
+	}
+
+	obj.mu.Lock()
+	defer obj.mu.Unlock()
+	if obj.readClosed {
+		t.Error("ReadAt observed object already closed")
+	}
+	if !obj.closed {
+		t.Error("finish() did not close object after in-flight fetch completed")
+	}
+}

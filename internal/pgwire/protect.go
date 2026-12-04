@@ -72,9 +72,10 @@ type governance struct {
 	// Sharing's proxy), which they read through the external tables. The
 	// warehouse holds the copies of shared files with deletes applied, in
 	// its .igloo/sharing/ directory.
-	allowed   []string
-	warehouse string
-	external  string
+	allowed      []string
+	warehouse    string
+	external     string
+	denyAllFiles bool
 }
 
 func newGovernance(ctx context.Context, store policy.Store, refresh time.Duration, log *slog.Logger,
@@ -410,9 +411,15 @@ func (s *Server) keptWrites(ctx context.Context, sess *session, user auth.User, 
 			return true, nil
 		}
 		if t == duckdb.STATEMENT_TYPE_CREATE {
-			// Not a table of the catalog: a view, macro, schema, sequence
-			// or temporary table, none of which changes another table.
-			return true, nil
+			// Views, macros, schemas, sequences and temporary tables do not
+			// replace a catalog table. Any non-temporary CREATE TABLE or
+			// CREATE OR REPLACE TABLE whose target could not be placed fails
+			// closed below.
+			c, isTable := parseCreateTable(query)
+			_, isReplace := parseTableReplace(query)
+			if (!isTable || c.temporary) && !isReplace {
+				return true, nil
+			}
 		}
 		tokens := tokensOf(query)
 		for _, r := range g.snap.Tables() {
@@ -597,8 +604,18 @@ func pathLike(name string) bool {
 // "https://h/land/%2e%2e/x" would prefix-match an allowed location yet reach
 // elsewhere. allowWarehouse lets it read the warehouse's own files, which is
 // so for readers and writers until a table has a policy.
+// errNoneFileRead is returned by checkPath when denyAllFiles rejects a file
+// path for a RoleNone user, so guardFiles can format a clear error naming the
+// file function or replacement scan.
+type errNoneFileRead struct{ path string }
+
+func (e errNoneFileRead) Error() string { return e.path }
+
 func (s *Server) checkPath(path string, allowWarehouse bool) error {
 	g := s.gov
+	if g.denyAllFiles {
+		return errNoneFileRead{path: path}
+	}
 	switch {
 	case path == "":
 		return denied("an empty file name is not allowed")
@@ -651,8 +668,11 @@ func (s *Server) checkPath(path string, allowWarehouse bool) error {
 		}
 		return denied("reading %q: while tables have policies, only files in IGLOO_ALLOWED_LOCATIONS may be read directly", path)
 	}
-	if !allowWarehouse && g.warehouse != "" && (strings.HasPrefix(prefix, g.warehouse) || strings.HasPrefix(g.warehouse, prefix)) {
-		return denied("reading %q: the warehouse's files are read through its tables, which policies apply to", path)
+	if !allowWarehouse && g.warehouse != "" {
+		lp, lw := strings.ToLower(prefix), strings.ToLower(g.warehouse)
+		if strings.HasPrefix(lp, lw) || strings.HasPrefix(lw, lp) {
+			return denied("reading %q: the warehouse's files are read through its tables, which policies apply to", path)
+		}
 	}
 	if g.externalFiles(prefix) {
 		return denied("reading %q: external tables' files are read through the external tables", path)
@@ -824,10 +844,12 @@ func textValues(query string) []quotedText {
 	}
 	for _, seg := range sqllex.Segments(query) {
 		switch {
+		case (seg.Kind == sqllex.Ident || seg.Kind == sqllex.String) && sqllex.IsUnicodeQuoted(seg.Text):
+			out = append(out, quotedText{value: sqllex.UnquoteUnicode(seg.Text), ident: seg.Kind == sqllex.Ident, opaque: true})
 		case (seg.Kind == sqllex.Ident || seg.Kind == sqllex.String) && len(seg.Text) >= 2 && prefixed("U&"):
 			out = append(out, quotedText{value: seg.Text[1 : len(seg.Text)-1], ident: seg.Kind == sqllex.Ident, opaque: true})
 		case seg.Kind == sqllex.Ident && len(seg.Text) >= 2:
-			out = append(out, quotedText{value: strings.ReplaceAll(seg.Text[1:len(seg.Text)-1], `""`, `"`), ident: true})
+			out = append(out, quotedText{value: sqllex.UnquoteIdent(seg.Text), ident: true})
 		case seg.Kind == sqllex.String && strings.HasPrefix(seg.Text, "$"):
 			if i := strings.Index(seg.Text[1:], "$"); i >= 0 {
 				out = append(out, quotedText{value: strings.TrimSuffix(seg.Text[i+2:], seg.Text[:i+2])})
@@ -1915,12 +1937,13 @@ func (s *Server) checkWarehouseFiles(ctx context.Context, user auth.User, query 
 	if user.Role == auth.RoleAdmin || g.warehouse == "" && g.external == "" || g.snapshot(ctx).Empty() {
 		return nil
 	}
+	warehouse := strings.ToLower(g.warehouse)
 	for _, lit := range literalsOf(query) {
 		wild := strings.ContainsAny(lit, "*?[{")
-		if g.warehouse != "" && (strings.HasPrefix(lit, g.warehouse) || strings.HasPrefix(g.warehouse, lit) && wild) {
+		l := strings.ToLower(lit)
+		if warehouse != "" && (strings.HasPrefix(l, warehouse) || strings.HasPrefix(warehouse, l) && wild) {
 			return denied("reading %q: the warehouse's files are read through its tables, which policies apply to", lit)
 		}
-		l := strings.ToLower(lit)
 		if g.external != "" && (strings.HasPrefix(l, g.external) || strings.HasPrefix(g.external, l) && wild) {
 			return denied("reading %q: external tables' files are read through the external tables", lit)
 		}
@@ -2107,6 +2130,13 @@ func (st *statement) inert() bool {
 }
 
 func (s *Server) recheck(ctx context.Context, sess *session, st *statement) error {
+	user, err := s.refreshUser(ctx, sess)
+	if err == nil {
+		err = s.refreshAccess(ctx, sess, user)
+	}
+	if err != nil {
+		return err
+	}
 	changed, err := s.recheckPolicies(ctx, sess, st)
 	if err != nil {
 		return err

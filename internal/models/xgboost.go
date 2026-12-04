@@ -468,6 +468,15 @@ func trainXGBoost(t *Table, a IglooArgs, cfg *config) (*XGBoost, error) {
 		Weight: a.Weight, EarlyStopping: o.stopping}
 	if target != nil {
 		x.Target, x.TargetType, x.TargetSQL = target.Name, target.Type.String(), target.SQLType
+		if target.Type == TypeBool {
+			for _, p := range o.params {
+				if p[0] == "num_class" {
+					if k, err := strconv.Atoi(p[1]); err == nil && k > 2 {
+						return nil, inputErr("num_class (%d) cannot exceed 2 for boolean target %s", k, target.Name)
+					}
+				}
+			}
+		}
 	}
 	var train, valid []int
 	switch o.split.method {
@@ -676,9 +685,12 @@ func (x *XGBoost) describe(b *xgboost.Booster, train *xgboost.Matrix) error {
 		if strings.HasPrefix(x.Objective, "binary:") {
 			k = 2
 		}
+		if x.TargetType == TypeBool.String() && k > 2 {
+			return inputErr("num_class (%d) cannot exceed 2 for boolean target %s", k, x.Target)
+		}
 		for c := range k {
 			label := strconv.Itoa(c)
-			if x.TargetType == TypeBool.String() {
+			if x.TargetType == TypeBool.String() && c < 2 {
 				label = []string{"False", "True"}[c]
 			}
 			x.Classes = append(x.Classes, label)

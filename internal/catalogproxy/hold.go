@@ -135,7 +135,7 @@ func (p *Proxy) takeCommit(w http.ResponseWriter, r *http.Request, rest string, 
 	}
 	// A commit to the table's own path is answered with its metadata, as
 	// it is.
-	res, err := p.get(r.Context(), c.tables[0].path)
+	res, err := p.get(r.Context(), c.tables[0].path, r.Header)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "ServiceUnavailableException", err.Error())
 		return true

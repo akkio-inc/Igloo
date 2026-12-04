@@ -402,16 +402,23 @@ func (e *execution) taskAgain(ctx context.Context, t *ranTask) (int, float64, er
 	}
 	x := t.run.exchanges[t.stage.Out.ID]
 	// At once: a task made in between would read short of what t wrote, and check
-	// the rows of its files against those.
+	// the rows of its files against those. Validate every replacement before
+	// forgetting t so a bad replacement never leaves x short of t's rows.
 	x.mu.Lock()
-	t.run.forget(x, t)
+	cols := x.columns
+	staged := make([][]string, len(again))
 	var err error
-	for _, a := range again {
-		if err = t.run.receivedLocked(x, a.task, a.head, &worker{addr: a.worker}); err != nil {
+	for i, a := range again {
+		staged[i], cols, err = t.run.validateReceived(cols, a.task, a.head, &worker{addr: a.worker})
+		if err != nil {
 			break
 		}
 	}
 	if err == nil {
+		t.run.forget(x, t)
+		for i, a := range again {
+			t.run.applyReceivedLocked(x, a.head, staged[i], cols)
+		}
 		if i := slices.Index(x.ran, t); i >= 0 {
 			x.ran = slices.Replace(x.ran, i, i+1, again...)
 		}

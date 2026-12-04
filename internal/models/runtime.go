@@ -27,18 +27,28 @@ type Runtime struct {
 	// the same model wait for one load.
 	loading map[string]*load
 
-	results sync.Map // token -> *Result
+	results sync.Map // token -> *keptResult
+	// readerOf tells whose statement DuckDB is preparing or running in a
+	// context (see SetReaderOf).
+	readerOf atomic.Pointer[func(context.Context) any]
 	// gen counts Purges: what was resolved before one may not be used
 	// after it.
 	gen atomic.Uint64
 }
 
+// keptResult is a method's result and its reader: the session whose
+// statement computed it, which alone reads it.
+type keptResult struct {
+	res    *Result
+	reader any
+}
+
 type cached struct {
 	art  *Artifact
 	used uint64
-	// pinned models stay until Unpin: a statement's model that is in no
-	// store.
-	pinned bool
+	// pins counts active pins for statements' ephemeral models that are
+	// in no store; while pins > 0, the model stays until Unpin.
+	pins int
 }
 
 type load struct {
@@ -118,45 +128,59 @@ func (r *Runtime) fetch(ctx context.Context, sha string) (*Artifact, error) {
 func (r *Runtime) put(sha string, art *Artifact, pinned bool) {
 	r.tick++
 	if c, ok := r.cache[sha]; ok {
-		c.used, c.pinned = r.tick, c.pinned || pinned
+		c.used = r.tick
+		if pinned {
+			c.pins++
+		}
 		return
 	}
 	unpinned := 0
 	oldest := ""
 	for k, c := range r.cache {
-		if !c.pinned {
+		if c.pins == 0 {
 			unpinned++
 			if oldest == "" || c.used < r.cache[oldest].used {
 				oldest = k
 			}
 		}
 	}
-	if unpinned >= cacheModels && oldest != "" {
+	if !pinned && unpinned >= cacheModels && oldest != "" {
 		delete(r.cache, oldest)
 	}
-	r.cache[sha] = &cached{art: art, used: r.tick, pinned: pinned}
+	pins := 0
+	if pinned {
+		pins = 1
+	}
+	r.cache[sha] = &cached{art: art, used: r.tick, pins: pins}
 }
 
 // Remember caches a model just trained, so its first use need not read
-// its blob back; pinned keeps it until Unpin.
+// its blob back; pinned keeps it until a matching Unpin.
 func (r *Runtime) Remember(sha string, art *Artifact, pinned bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.put(sha, art, pinned)
 }
 
-// Unpin lets the cache drop a pinned model, and drops it now.
+// Unpin releases one pin on a pinned model, dropping it once no pins remain.
 func (r *Runtime) Unpin(sha string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.cache, sha)
+	c, ok := r.cache[sha]
+	if !ok || c.pins <= 0 {
+		return
+	}
+	c.pins--
+	if c.pins == 0 {
+		delete(r.cache, sha)
+	}
 }
 
 // Forget drops a model from the cache: its blob was deleted.
 func (r *Runtime) Forget(sha string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok := r.cache[sha]; ok && !c.pinned {
+	if c, ok := r.cache[sha]; ok && c.pins == 0 {
 		delete(r.cache, sha)
 	}
 }
@@ -182,24 +206,37 @@ func (r *Runtime) Purge() {
 // Gen is the generation: how many Purges there have been.
 func (r *Runtime) Gen() uint64 { return r.gen.Load() }
 
-// AddResult keeps a method's result for igloo_ml_result to read, and
-// returns its token.
-func (r *Runtime) AddResult(res *Result) string {
+// SetReaderOf sets how the runtime tells whose statement DuckDB is
+// preparing or running in a context: of returns its reader, as AddResult
+// was given it, or nil for none. Until it is set, and in a context with
+// no reader, igloo_ml_result gives out no result.
+func (r *Runtime) SetReaderOf(of func(context.Context) any) { r.readerOf.Store(&of) }
+
+// AddResult keeps a method's result for igloo_ml_result to give to
+// reader's statements, and returns its token. The token alone reads
+// nothing: a statement of anyone else that names it, however it came by
+// it, is told the result is gone.
+func (r *Runtime) AddResult(reader any, res *Result) string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	token := hex.EncodeToString(b[:])
-	r.results.Store(token, res)
+	r.results.Store(token, &keptResult{res: res, reader: reader})
 	return token
 }
 
 // DropResult forgets a result.
 func (r *Runtime) DropResult(token string) { r.results.Delete(token) }
 
-// result returns the result of token.
-func (r *Runtime) result(token string) (*Result, error) {
-	v, ok := r.results.Load(token)
-	if !ok {
-		return nil, errors.New("this statement's model results are gone: prepare it again")
+// result returns the result of token to the reader of the statement that
+// runs in ctx, if it is that reader's.
+func (r *Runtime) result(ctx context.Context, token string) (*Result, error) {
+	if v, ok := r.results.Load(token); ok {
+		k := v.(*keptResult)
+		if of := r.readerOf.Load(); of != nil && k.reader != nil {
+			if reader := (*of)(ctx); reader != nil && reader == k.reader {
+				return k.res, nil
+			}
+		}
 	}
-	return v.(*Result), nil
+	return nil, errors.New("this statement's model results are gone: prepare it again")
 }

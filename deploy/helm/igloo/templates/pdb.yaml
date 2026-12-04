@@ -1,7 +1,15 @@
 {{- /* The scale-to-zero gateway stops pods through the Deployment's scale
 subresource, which is not an eviction, so this budget does not hold it back;
-at zero replicas it simply has no pods to protect. */ -}}
-{{- if .Values.podDisruptionBudget.enabled }}
+at zero replicas it simply has no pods to protect. With one effective replica
+or fewer, minAvailable: 1 would block every voluntary eviction and node drain,
+so the budget is only created when more than one replica runs. */ -}}
+{{- $replicas := int .Values.replicaCount -}}
+{{- if .Values.scaleToZero.enabled -}}
+{{- $replicas = int (include "igloo.scaleToZeroReplicas" .) -}}
+{{- else if .Values.autoscaling.enabled -}}
+{{- $replicas = int .Values.autoscaling.minReplicas -}}
+{{- end -}}
+{{- if and .Values.podDisruptionBudget.enabled (gt $replicas 1) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

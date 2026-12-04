@@ -492,10 +492,12 @@ func castValue(x []*node, typ sqlType, try bool) *node {
 		// Text is JSON text, as for paths; see sf_json.
 		return seq(x, raw(fn+"sf_json("), seq(x, x...), raw(") AS "+typ.duck+")"))
 	}
-	if s, ok := x[0].stringValue(); ok && len(x) == 1 && typ.duck == "TIMESTAMPTZ" {
-		// Snowflake reads '2024-01-01 10:00:00 +05:00', with a space
-		// before the offset, which DuckDB would take for a zone's name.
-		x = []*node{{kind: kRaw, text: quoteString(tzOffsetSpace.ReplaceAllString(s, "$1")), pos: x[0].pos, end: x[0].end}}
+	if len(x) == 1 && typ.duck == "TIMESTAMPTZ" {
+		if s, ok := x[0].stringValue(); ok {
+			// Snowflake reads '2024-01-01 10:00:00 +05:00', with a space
+			// before the offset, which DuckDB would take for a zone's name.
+			x = []*node{{kind: kRaw, text: quoteString(tzOffsetSpace.ReplaceAllString(s, "$1")), pos: x[0].pos, end: x[0].end}}
+		}
 	}
 	if d := decimalCast(operand(x), fn, typ.duck); d != nil {
 		return seq(x, d...)

@@ -50,20 +50,29 @@ func FitPCA(x []float64, n, d, k int, ratio float64, threads int) (*PCA, error) 
 	for j := range mean {
 		mean[j] /= float64(n)
 	}
-	// The rows' products, over their nonzero entries (one-hot rows are
-	// mostly zeros), less the means' after: Σ(x-μ)(x-μ)ᵀ = Σxxᵀ - nμμᵀ.
+	// Center each row before accumulating Σ(x-μ)(x-μ)ᵀ so large-magnitude
+	// features (such as unscaled timestamps) do not suffer catastrophic
+	// cancellation in Σxxᵀ - nμμᵀ.
 	covs := make([][]float64, chunks)
 	parallelFor(chunks, threads, func(c int) {
 		cov := make([]float64, d*d)
+		centered := make([]float64, d)
 		var nz []int
 		for i := c * covChunk; i < min((c+1)*covChunk, n); i++ {
 			row := x[i*d : (i+1)*d]
-			nz = nonzero(row, nz[:0])
+			nz = nz[:0]
+			for j, v := range row {
+				cv := v - mean[j]
+				centered[j] = cv
+				if cv != 0 {
+					nz = append(nz, j)
+				}
+			}
 			for ia, a := range nz {
-				ra := row[a]
+				ca := centered[a]
 				cr := cov[a*d:]
 				for _, b := range nz[ia:] {
-					cr[b] += ra * row[b]
+					cr[b] += ca * centered[b]
 				}
 			}
 		}
@@ -77,7 +86,7 @@ func FitPCA(x []float64, n, d, k int, ratio float64, threads int) (*PCA, error) 
 	}
 	for a := range d {
 		for b := a; b < d; b++ {
-			v := (cov[a*d+b] - float64(n)*mean[a]*mean[b]) / float64(n-1)
+			v := cov[a*d+b] / float64(n-1)
 			cov[a*d+b], cov[b*d+a] = v, v
 		}
 	}

@@ -43,7 +43,32 @@ const (
 	// which cannot be an Igloo user's name.
 	recipientRole = audit.RecipientRole
 	recipientUser = "recipient:"
+
+	// Per-IP failed-authentication rate limiting bounds unauthenticated
+	// metadata DB and audit log flooding across Delta Sharing, Clean Rooms
+	// and activation redemption.
+	authFailureWindow = 15 * time.Minute
+	authAddrFailures  = 50
+	authMaxTrackedIPs = 10_000
+	authMaxDelayed    = 64
 )
+
+// failedAuthBaseDelay and failedAuthMaxDelay bound the exponential backoff
+// delay applied after each failed authentication attempt. Tests may shorten
+// or zero them.
+var (
+	failedAuthBaseDelay = 100 * time.Millisecond
+	failedAuthMaxDelay  = 2 * time.Second
+)
+
+// AuthBlockedError is returned when a client IP has exceeded the failed
+// authentication rate limit and must wait before trying again.
+type AuthBlockedError struct{ Wait time.Duration }
+
+func (e *AuthBlockedError) Error() string {
+	wait := max(time.Second, e.Wait.Round(time.Second))
+	return fmt.Sprintf("too many failed authentication attempts; try again in %s", wait)
+}
 
 // ServerOptions configure the sharing endpoint.
 type ServerOptions struct {
@@ -95,6 +120,12 @@ type Server struct {
 	tokens   map[string]cachedToken
 	access   map[string]cachedAccess
 	now      func() time.Time
+
+	authLimit *ipAuthLimiter
+	delayed   chan struct{}
+	// Optional store hooks for unit tests; default to s.store methods.
+	lookupBearer func(ctx context.Context, id string) (bearerToken, error)
+	redeemCode   func(ctx context.Context, id string, hash []byte, bearer secretToken) (activated, error)
 }
 
 type cachedToken struct {
@@ -120,7 +151,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		url: strings.TrimSuffix(opts.URL, "/"), catalog: opts.Catalog, audit: opts.Audit,
 		log: opts.Log.With("component", "sharing"), metrics: opts.Metrics,
 		tokens: map[string]cachedToken{}, access: map[string]cachedAccess{}, now: time.Now,
+		delayed: make(chan struct{}, authMaxDelayed),
 	}
+	s.authLimit = newIPAuthLimiter(func() time.Time { return s.now() }, authFailureWindow, authAddrFailures, authMaxTrackedIPs, failedAuthBaseDelay, failedAuthMaxDelay)
 	s.protection.set(opts.Protection)
 	s.routes()
 	return s, nil
@@ -227,6 +260,13 @@ func (s *Server) authenticated(h func(http.ResponseWriter, *http.Request, *call)
 		start := s.now()
 		c, err := s.authenticate(r)
 		if err != nil {
+			var blocked *AuthBlockedError
+			if errors.As(err, &blocked) {
+				s.metrics.request("429")
+				w.Header().Set("Retry-After", strconv.Itoa(max(1, int(blocked.Wait.Round(time.Second).Seconds()))))
+				writeError(w, &apiError{status: http.StatusTooManyRequests, code: "RESOURCE_EXHAUSTED", msg: err.Error()})
+				return
+			}
 			s.metrics.request("unauthenticated")
 			w.Header().Set("WWW-Authenticate", `Bearer realm="delta-sharing"`)
 			writeError(w, &apiError{status: http.StatusUnauthorized, code: "UNAUTHENTICATED", msg: err.Error()})
@@ -261,16 +301,23 @@ func (s *Server) authenticated(h func(http.ResponseWriter, *http.Request, *call)
 
 // authenticate finds the recipient whose bearer token the request carries.
 // Every failure gets the same answer, so a caller learns nothing about
-// which tokens exist.
+// which tokens exist. Repeated failures from one IP are slowed down and then
+// blocked before hitting the metadata database or audit log.
 func (s *Server) authenticate(r *http.Request) (*call, error) {
+	ip := remoteIP(r)
+	if wait := s.checkAuthLimit(ip); wait > 0 {
+		return nil, &AuthBlockedError{Wait: wait}
+	}
 	invalid := errors.New("missing or invalid bearer token")
 	scheme, text, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		s.failAuth(r, ip)
 		return nil, invalid
 	}
 	id, hash, ok := parseToken(tokenPrefix, strings.TrimSpace(text))
 	if !ok {
 		s.recordFailure(r, "", "malformed bearer token")
+		s.failAuth(r, ip)
 		return nil, invalid
 	}
 	tok, err := s.bearer(r.Context(), id)
@@ -280,17 +327,166 @@ func (s *Server) authenticate(r *http.Request) (*call, error) {
 			return nil, errors.New("could not check the bearer token; try again")
 		}
 		s.recordFailure(r, "", "unknown bearer token")
+		s.failAuth(r, ip)
 		return nil, invalid
 	}
 	if !sameHash(tok.Hash, hash) {
 		s.recordFailure(r, tok.Recipient, "wrong bearer token")
+		s.failAuth(r, ip)
 		return nil, invalid
 	}
 	if !tok.Valid || !s.now().Before(tok.Expires) {
 		s.recordFailure(r, tok.Recipient, "expired or rotated bearer token")
+		s.failAuth(r, ip)
 		return nil, errors.New("the bearer token has expired or was replaced; ask the provider for a new one")
 	}
 	return &call{recipient: tok.Recipient, tokenID: tok.ID}, nil
+}
+
+// ipAuthLimiter tracks per-IP authentication failures in a bounded map,
+// returning a wait duration once an IP reaches limit within window and an
+// exponential backoff delay for failures before the limit.
+type ipAuthLimiter struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	window    time.Duration
+	limit     int
+	maxIPs    int
+	baseDelay time.Duration
+	maxDelay  time.Duration
+	addrs     map[string][]time.Time
+}
+
+func newIPAuthLimiter(now func() time.Time, window time.Duration, limit, maxIPs int, baseDelay, maxDelay time.Duration) *ipAuthLimiter {
+	return &ipAuthLimiter{
+		now:       now,
+		window:    window,
+		limit:     limit,
+		maxIPs:    maxIPs,
+		baseDelay: baseDelay,
+		maxDelay:  maxDelay,
+		addrs:     map[string][]time.Time{},
+	}
+}
+
+func (l *ipAuthLimiter) check(ip string) time.Duration {
+	if l == nil || ip == "" {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	failures := trimExpired(l.addrs[ip], now, l.window)
+	if len(failures) == 0 {
+		delete(l.addrs, ip)
+		return 0
+	}
+	l.addrs[ip] = failures
+	if len(failures) < l.limit {
+		return 0
+	}
+	wait := failures[len(failures)-l.limit].Add(l.window).Sub(now)
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+func (l *ipAuthLimiter) failed(ip string) (count int, delay time.Duration) {
+	if l == nil || ip == "" {
+		return 0, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if _, ok := l.addrs[ip]; !ok && len(l.addrs) >= l.maxIPs {
+		l.pruneLocked(now)
+	}
+	failures := append(trimExpired(l.addrs[ip], now, l.window), now)
+	if len(failures) > l.limit {
+		failures = append([]time.Time(nil), failures[len(failures)-l.limit:]...)
+	}
+	l.addrs[ip] = failures
+	n := len(failures)
+	if l.baseDelay > 0 && n > 0 {
+		shift := min(n-1, 10)
+		delay = min(l.baseDelay<<shift, l.maxDelay)
+	}
+	return n, delay
+}
+
+func (l *ipAuthLimiter) pruneLocked(now time.Time) {
+	for ip, failures := range l.addrs {
+		if len(failures) == 0 || now.Sub(failures[len(failures)-1]) >= l.window {
+			delete(l.addrs, ip)
+		}
+	}
+	if len(l.addrs) >= l.maxIPs {
+		for ip, failures := range l.addrs {
+			if len(trimExpired(failures, now, l.window)) < l.limit {
+				delete(l.addrs, ip)
+			}
+		}
+	}
+	if len(l.addrs) >= l.maxIPs {
+		clear(l.addrs)
+	}
+}
+
+func trimExpired(failures []time.Time, now time.Time, window time.Duration) []time.Time {
+	cut := 0
+	for cut < len(failures) && now.Sub(failures[cut]) >= window {
+		cut++
+	}
+	if cut == 0 {
+		return failures
+	}
+	if cut == len(failures) {
+		return nil
+	}
+	return append([]time.Time(nil), failures[cut:]...)
+}
+
+func (s *Server) checkAuthLimit(ip string) time.Duration {
+	if s.authLimit == nil {
+		return 0
+	}
+	return s.authLimit.check(ip)
+}
+
+func (s *Server) failAuth(r *http.Request, ip string) {
+	if s.authLimit == nil {
+		return
+	}
+	_, delay := s.authLimit.failed(ip)
+	if delay <= 0 {
+		return
+	}
+	if s.delayed != nil {
+		select {
+		case s.delayed <- struct{}{}:
+			defer func() { <-s.delayed }()
+		default:
+			return
+		}
+	}
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-r.Context().Done():
+	}
+}
+
+// remoteIP extracts the normalized client IP without port from r.RemoteAddr.
+func remoteIP(r *http.Request) string {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 // Recipient checks the recipient's bearer token a request carries, for
@@ -325,7 +521,11 @@ func (s *Server) bearer(ctx context.Context, id string) (bearerToken, error) {
 	if ok && now.Sub(c.loaded) < tokenCacheTTL {
 		return c.token, c.err
 	}
-	tok, err := s.store.BearerToken(ctx, id)
+	lookup := s.lookupBearer
+	if lookup == nil {
+		lookup = s.store.BearerToken
+	}
+	tok, err := lookup(ctx, id)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return tok, err
 	}

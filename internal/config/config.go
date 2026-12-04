@@ -234,8 +234,9 @@ type DuckDB struct {
 	Path string
 	// TempDir is where DuckDB spills when a query exceeds MemoryLimit.
 	TempDir string
-	// MemoryLimit is a DuckDB size string such as "8GB". Empty keeps DuckDB's
-	// default of 80% of system memory.
+	// MemoryLimit is a DuckDB size string such as "8GB". Empty sizes DuckDB
+	// automatically to about 73% of container or system memory (see package
+	// memlimit).
 	MemoryLimit string
 	// MaxTempSize caps spill files, e.g. "45GiB". Empty keeps DuckDB's
 	// default, 90% of the free space on the spill disk.

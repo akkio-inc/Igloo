@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"sync"
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
 )
@@ -14,6 +15,8 @@ import (
 // Conn holds a connection to a DuckDB database.
 // It implements the driver.Conn interface.
 type Conn struct {
+	// Igloo patch: guards conn and closed against concurrent Interrupt/Progress and Close.
+	mu sync.RWMutex
 	// The internal DuckDB connection.
 	conn mapping.Connection
 	// The internal DuckDB connection id.
@@ -173,11 +176,14 @@ func (conn *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 // Close closes the connection to the database.
 // It implements the driver.Conn interface.
 func (conn *Conn) Close() error {
+	conn.mu.Lock()
 	if conn.closed {
+		conn.mu.Unlock()
 		return errClosedCon
 	}
 	conn.closed = true
 	mapping.Disconnect(&conn.conn)
+	conn.mu.Unlock()
 	conn.ctxStore.delete(conn.id)
 
 	return nil

@@ -63,6 +63,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "warehouse" {
     }
   }
 
+  # Partitioned joins exchange rows under _igloo_shuffle/; Igloo deletes them
+  # when a statement ends, and this expires anything a stopped pod left behind.
+  rule {
+    id     = "expire-shuffle"
+    status = "Enabled"
+
+    filter {
+      prefix = "${local.warehouse_prefix}/_igloo_shuffle/"
+    }
+
+    expiration {
+      days = 1
+    }
+  }
+
   dynamic "rule" {
     for_each = var.bucket_versioning ? [1] : []
 

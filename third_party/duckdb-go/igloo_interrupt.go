@@ -10,6 +10,11 @@ import "github.com/duckdb/duckdb-go/v2/mapping"
 // Interrupt asks DuckDB to stop the query running on the connection, as the
 // cancellation of its context does.
 func (conn *Conn) Interrupt() {
+	conn.mu.RLock()
+	defer conn.mu.RUnlock()
+	if conn.closed {
+		return
+	}
 	mapping.Interrupt(conn.conn)
 }
 
@@ -17,6 +22,11 @@ func (conn *Conn) Interrupt() {
 // estimate of the percentage done (-1 when it has none), and the rows it has
 // processed of those it expects to.
 func (conn *Conn) Progress() (percentage float64, rows, total uint64) {
+	conn.mu.RLock()
+	defer conn.mu.RUnlock()
+	if conn.closed {
+		return -1, 0, 0
+	}
 	p := mapping.QueryProgress(conn.conn)
 	return mapping.QueryProgressTypeMembers(&p)
 }

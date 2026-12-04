@@ -73,6 +73,12 @@ otherwise unchanged except for these patches:
   error, so on a server without TLS a client on libpq 17 or later with the
   default `sslmode=prefer` (psql's Ctrl-C, psycopg's `cancel_safe`) could
   not cancel anything.
+- `wire.go`, `Serve` and `serve`, and `command.go`, `consumeCommands` and
+  `consumeSingleCommand`: defense-in-depth `defer recover()` around
+  per-connection serving and command handling (plus `defer srv.wg.Done()` in
+  `consumeSingleCommand` and a connection-local `err` in `Serve`), so an
+  unexpected panic logs a stack trace, returns an error, and closes only that
+  client connection instead of crashing the server or deadlocking shutdown.
 
 Drop this copy and the `replace` directive once a psql-wire release includes
 equivalent fixes.

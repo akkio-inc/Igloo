@@ -9,8 +9,47 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.17] - 2026-12-04
+
+### Changed
+
+- The catalog is Lakekeeper 0.15.1, up from 0.14.0, in Docker Compose and
+  in the Helm chart. It migrates its database on the first start, and the
+  migration cannot be undone: Lakekeeper 0.14 then refuses to start
+  (`migration … was previously applied but is missing`). Back up the
+  catalog's PostgreSQL before upgrading. A stack with TPC-H at scale 1,
+  views, a clone, tags and a materialized view upgraded in 41 ms with every
+  row count and sum unchanged. New table and view names can no longer hold
+  `+` or control characters; Lakekeeper 0.14 accepted `+` in a view's name
+  and then could not find the view. The bundled RustFS object store is
+  1.0.6 and the curl image 8.23.0.
+
 ### Fixed
 
+- A user with role `none` reads a model's methods as tables: `SELECT ...
+  FROM TABLE(model!GLOBAL_EXPLAIN())`, `SHOW_EVALUATION_METRICS`,
+  `EVALUATE` and every other method read in a query. Until now such a
+  statement was refused (`igloo_ml_result reads data that grants do not
+  cover, which needs the reader role`), though `CALL model!METHOD()` gave
+  the same user the same rows: a team's login with every grant on its
+  schema could train a model and predict with it, and not read what drives
+  it. An application's statements that learn a model for a team and score
+  the team's people with it (a table of the rows with a split, a view that
+  types the features, `CREATE IGLOO.ML.CLASSIFICATION` on the view,
+  `PREDICT` on the rows held out, `GLOBAL_EXPLAIN`, then every row's score
+  into a table) now run as that login for classification, regression and
+  k-means models; the first two stopped at `GLOBAL_EXPLAIN`. Such a user
+  still reads only what their grants cover: a method's input, the rows a
+  statement scores and the tables it reads next to a method's are checked
+  as in any query.
+- A model's method's result is its session's alone. Igloo computes a
+  method read as a table before the statement runs and keeps the result
+  under a random token, which the statement names and query history shows.
+  A statement could already name only the tokens its own session resolved,
+  by a check of its text. The function that reads a result now gives it
+  only to the session that computed it too: the token is of no use to
+  another user, whatever their role, or to the same user in another
+  session (`this statement's model results are gone`).
 - A statement stops reading a MySQL connection's table as soon as it no
   longer needs it, and MySQL stops working on it: when it is canceled, when
   it has the rows it asked for and when it fails, as statements through
@@ -35,6 +74,32 @@ The release workflow publishes the section whose heading matches the tag
   the connection's settings change after the block's first read failed.
   Igloo took such a session to have no transaction open and moved it to a
   new one, where the rest of the block read outside its transaction.
+
+### Security
+
+- Go modules with fixes for the advisories that reach Igloo's code: gRPC
+  1.84.0, which no longer panics on a request without an authority header
+  (GO-2026-6443), and golang.org/x/net 0.62.0, which fixes five HTTP/2
+  server and transport bugs, both reachable through the Flight SQL port;
+  brotli 1.2.7 against oversized allocations from crafted streams;
+  klauspost/compress 1.20.3 and the OpenTelemetry SDK 1.47.0.
+- The single-machine stack keeps its containers apart, as the Helm chart
+  does. Until now every container shared one network, so any of them, or
+  any container started on it, reached the catalog, which asks for no
+  credentials, and its PostgreSQL database: a curl container listed the
+  catalog's warehouses and their storage settings, and could have dropped
+  tables. Now each service joins only the networks of what it talks to.
+  Clients and workers reach Igloo and object storage, only Igloo reaches the
+  catalog, and only Igloo and the catalog reach their database, whose
+  network has no way off the machine (not even to a cloud's instance
+  metadata). Every service but the optional psql client runs with a
+  read-only root filesystem, no Linux capabilities and no way to gain
+  privileges; PostgreSQL runs as its image's
+  `postgres` user, RustFS logs to stdout, and each worker keeps its spill
+  files and read cache on volumes of its own, removed with it, instead of in
+  the container's filesystem. An existing stack moves over
+  with `docker compose up -d`: one with a table, a user and a grant did in
+  17 s, with all three intact.
 
 ## [1.0.0-rc.16] - 2026-11-20
 

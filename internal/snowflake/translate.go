@@ -218,8 +218,70 @@ func Translate(sql string, opts Options) (Result, error) {
 	return res, nil
 }
 
+// postgresCatalogNames are known PostgreSQL system catalog relations, views
+// and pg_* introspection functions referenced by drivers and BI tools without
+// a pg_catalog. schema qualifier.
+var postgresCatalogNames = map[string]bool{
+	// System catalog tables and views
+	"pg_aggregate": true, "pg_am": true, "pg_amop": true, "pg_amproc": true,
+	"pg_attrdef": true, "pg_attribute": true, "pg_auth_members": true, "pg_authid": true,
+	"pg_available_extension_versions": true, "pg_available_extensions": true,
+	"pg_cast": true, "pg_class": true, "pg_collation": true, "pg_config": true,
+	"pg_constraint": true, "pg_conversion": true, "pg_cursors": true, "pg_database": true,
+	"pg_db_role_setting": true, "pg_default_acl": true, "pg_depend": true, "pg_description": true,
+	"pg_enum": true, "pg_event_trigger": true, "pg_extension": true, "pg_file_settings": true,
+	"pg_foreign_data_wrapper": true, "pg_foreign_server": true, "pg_foreign_table": true,
+	"pg_group": true, "pg_hba_file_rules": true, "pg_ident_file_mappings": true,
+	"pg_index": true, "pg_indexes": true, "pg_inherits": true, "pg_init_privs": true,
+	"pg_language": true, "pg_largeobject": true, "pg_largeobject_metadata": true, "pg_locks": true,
+	"pg_matviews": true, "pg_namespace": true, "pg_opclass": true, "pg_operator": true,
+	"pg_opfamily": true, "pg_partitioned_table": true, "pg_policies": true, "pg_policy": true,
+	"pg_prepared_statements": true, "pg_prepared_xacts": true, "pg_proc": true,
+	"pg_publication": true, "pg_publication_namespace": true, "pg_publication_rel": true,
+	"pg_publication_tables": true, "pg_range": true, "pg_replication_origin": true,
+	"pg_replication_slots": true, "pg_rewrite": true, "pg_roles": true, "pg_rules": true,
+	"pg_seclabel": true, "pg_seclabels": true, "pg_sequence": true, "pg_sequences": true,
+	"pg_settings": true, "pg_shadow": true, "pg_shdepend": true, "pg_shdescription": true,
+	"pg_shmem_allocations": true, "pg_shseclabel": true, "pg_stat_activity": true,
+	"pg_stat_all_indexes": true, "pg_stat_all_tables": true, "pg_stat_database": true,
+	"pg_stat_user_indexes": true, "pg_stat_user_tables": true, "pg_statistic": true,
+	"pg_statistic_ext": true, "pg_statistic_ext_data": true, "pg_stats": true, "pg_stats_ext": true,
+	"pg_subscription": true, "pg_subscription_rel": true, "pg_tables": true, "pg_tablespace": true,
+	"pg_timezone_abbrevs": true, "pg_timezone_names": true, "pg_transform": true,
+	"pg_trigger": true, "pg_ts_config": true, "pg_ts_config_map": true, "pg_ts_dict": true,
+	"pg_ts_parser": true, "pg_ts_template": true, "pg_type": true, "pg_user": true,
+	"pg_user_mapping": true, "pg_user_mappings": true, "pg_views": true,
+	// System catalog and introspection functions
+	"pg_backend_pid": true, "pg_collation_is_visible": true, "pg_conf_load_time": true,
+	"pg_conversion_is_visible": true, "pg_encoding_to_char": true, "pg_function_is_visible": true,
+	"pg_get_constraintdef": true, "pg_get_expr": true, "pg_get_function_arguments": true,
+	"pg_get_function_identity_arguments": true, "pg_get_function_result": true,
+	"pg_get_functiondef": true, "pg_get_indexdef": true, "pg_get_partkeydef": true,
+	"pg_get_partition_constraintdef": true, "pg_get_ruledef": true, "pg_get_serial_sequence": true,
+	"pg_get_statisticsobjdef": true, "pg_get_statisticsobjdef_columns": true,
+	"pg_get_triggerdef": true, "pg_get_userbyid": true, "pg_get_viewdef": true,
+	"pg_has_role": true, "pg_information_schema_columns": true, "pg_is_in_recovery": true,
+	"pg_is_other_temp_schema": true, "pg_my_temp_schema": true, "pg_opclass_is_visible": true,
+	"pg_operator_is_visible": true, "pg_opfamily_is_visible": true, "pg_postmaster_start_time": true,
+	"pg_regclass": true, "pg_relation_is_publishable": true, "pg_relation_size": true,
+	"pg_sleep": true, "pg_table_is_visible": true, "pg_table_size": true,
+	"pg_tablespace_location": true, "pg_terminate_backend": true, "pg_total_relation_size": true,
+	"pg_ts_config_is_visible": true, "pg_ts_dict_is_visible": true,
+	"pg_ts_parser_is_visible": true, "pg_ts_template_is_visible": true,
+	"pg_type_is_visible": true, "pg_typeof": true,
+}
+
+func nextSignificantToken(toks []token, i int) (token, bool) {
+	for j := i + 1; j < len(toks); j++ {
+		if toks[j].kind != kSpace && toks[j].kind != kComment {
+			return toks[j], true
+		}
+	}
+	return token{}, false
+}
+
 // readsPostgresCatalog reports whether a statement reads PostgreSQL's
-// catalog (pg_catalog, pg_class and the like) or uses PostgreSQL-only
+// catalog (pg_catalog., pg_class and the like) or uses PostgreSQL-only
 // syntax, as drivers' and BI tools' metadata queries do. Such statements
 // are PostgreSQL SQL whatever the session's dialect, and pass untranslated.
 func readsPostgresCatalog(toks []token) bool {
@@ -227,13 +289,20 @@ func readsPostgresCatalog(toks []token) bool {
 		switch t.kind {
 		case kWord:
 			w := strings.ToLower(t.text)
-			if w == "pg_catalog" || strings.HasPrefix(w, "pg_") && len(w) > 3 ||
+			if w == "pg_catalog" {
+				if next, ok := nextSignificantToken(toks, i); ok && next.kind == kOp && next.text == "." {
+					return true
+				}
+			}
+			if postgresCatalogNames[w] ||
 				w == "operator" && i+1 < len(toks) && toks[i+1].text == "(" {
 				return true
 			}
 		case kQuoted:
 			if strings.EqualFold(t.val, "pg_catalog") {
-				return true
+				if next, ok := nextSignificantToken(toks, i); ok && next.kind == kOp && next.text == "." {
+					return true
+				}
 			}
 		case kString:
 			if t.raw {
@@ -692,7 +761,7 @@ func (t *translator) alterTable(nodes []*node, idx []int) ([]*node, string, erro
 			if words[j] == "COLUMN" {
 				j++
 			}
-			if words[j] == "IF" && j+2 < len(idx) {
+			if j < len(idx) && words[j] == "IF" && j+2 < len(idx) {
 				j += 3
 			}
 			if j+1 < len(idx) && !isConstraintWord(words[j]) {

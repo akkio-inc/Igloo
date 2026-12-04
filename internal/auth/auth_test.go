@@ -73,12 +73,28 @@ func TestPostgresVerifiersWork(t *testing.T) {
 }
 
 func TestParseVerifierRejectsJunk(t *testing.T) {
+	// Valid 32-byte base64 keys for iteration bound checks.
+	const keys = "IPoyWaURz8j4p0emZuNjRNDcEujy217e/WY2AausmUU=:1lgzgbspoHbYwWMpUZ8Wj1eRW4ahJy2jGCKplEoNrZY="
 	for _, v := range []string{
 		"", "password", "md5abcdef", "SCRAM-SHA-256$", "SCRAM-SHA-256$4096:salt",
 		"SCRAM-SHA-256$x:c2FsdA==$a:b", "SCRAM-SHA-256$4096:c2FsdA==$YQ==:YQ==",
+		"SCRAM-SHA-256$0:c2FsdA==$" + keys,
+		"SCRAM-SHA-256$-1:c2FsdA==$" + keys,
+		"SCRAM-SHA-256$1:c2FsdA==$" + keys,
+		"SCRAM-SHA-256$4095:c2FsdA==$" + keys,
+		"SCRAM-SHA-256$600001:c2FsdA==$" + keys,
+		"SCRAM-SHA-256$999999999:c2FsdA==$" + keys,
 	} {
 		if IsVerifier(v) {
 			t.Errorf("%q accepted as a verifier", v)
+		}
+	}
+	for _, v := range []string{
+		"SCRAM-SHA-256$4096:c2FsdA==$" + keys,
+		"SCRAM-SHA-256$600000:c2FsdA==$" + keys,
+	} {
+		if !IsVerifier(v) {
+			t.Errorf("%q rejected as a verifier", v)
 		}
 	}
 }

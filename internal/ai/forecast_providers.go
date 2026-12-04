@@ -14,12 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
-	"golang.org/x/oauth2"
 )
 
 // The providers' time series APIs. Each forecasts a batch of series in
@@ -241,7 +239,7 @@ func (p *gemini) Forecast(ctx context.Context, r ForecastRequest) (Forecasts, er
 	default:
 		resource = "projects/" + p.in.Project + "/locations/" + p.in.Region + "/endpoints/" + resource
 	}
-	h, err := p.header()
+	h, err := p.header(ctx)
 	if err != nil {
 		return Forecasts{}, err
 	}
@@ -322,8 +320,7 @@ func floats(raw json.RawMessage) ([]float64, bool) {
 type bigQuery struct {
 	in     Integration
 	c      *client
-	tokens oauth2.TokenSource
-	mu     sync.Mutex
+	tokens *googleTokenSource
 }
 
 func newBigQuery(in Integration, c *client) (*bigQuery, error) {
@@ -332,6 +329,19 @@ func newBigQuery(in Integration, c *client) (*bigQuery, error) {
 		return nil, err
 	}
 	return &bigQuery{in: in, c: c, tokens: tokens}, nil
+}
+
+func (p *bigQuery) header(ctx context.Context) (http.Header, error) {
+	auth, err := p.tokens.bearer(ctx, &p.in)
+	if err != nil {
+		return nil, err
+	}
+	h := http.Header{}
+	for k, v := range p.in.Headers {
+		h.Set(k, v)
+	}
+	h.Set("Authorization", auth)
+	return h, nil
 }
 
 func (p *bigQuery) Complete(context.Context, CompletionRequest) (Completion, error) {
@@ -359,6 +369,10 @@ var bigQueryModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 
 // bigQueryWait is how long each call waits for the query to finish.
 const bigQueryWait = 60_000
+
+// bigQueryMaxPolls bounds jobs.getQueryResults poll/page iterations per
+// forecast request so a stalled or broken server cannot loop indefinitely.
+const bigQueryMaxPolls = 100
 
 // bigQueryPoints are the most points a request sends, about 110 bytes each
 // as a query parameter, under BigQuery's 10 MB a request.
@@ -411,17 +425,16 @@ func (p *bigQuery) Forecast(ctx context.Context, r ForecastRequest) (Forecasts, 
 	body["requestId"] = hex.EncodeToString(sum[:16])
 	base := strings.TrimRight(p.in.Base(), "/") + "/projects/" + url.PathEscape(p.in.Project) + "/queries"
 
-	auth, err := bearer(&p.mu, p.tokens, &p.in)
+	h, err := p.header(ctx)
 	if err != nil {
 		return Forecasts{}, err
 	}
-	h := http.Header{"Authorization": {auth}}
 	var page bigQueryPage
 	if err := p.c.postJSON(ctx, base, h, body, &page); err != nil {
 		return Forecasts{}, err
 	}
 	var rows [][]string
-	for {
+	for polls := 0; ; polls++ {
 		if err := page.err(); err != nil {
 			return Forecasts{}, err
 		}
@@ -431,6 +444,12 @@ func (p *bigQuery) Forecast(ctx context.Context, r ForecastRequest) (Forecasts, 
 				break
 			}
 		}
+		if polls >= bigQueryMaxPolls {
+			return Forecasts{}, fmt.Errorf("BigQuery forecast job %s exceeded %d poll/page requests without completing", page.JobReference.JobID, bigQueryMaxPolls)
+		}
+		if page.JobReference.JobID == "" {
+			return Forecasts{}, rowErrorf("BigQuery answered without a jobId for an incomplete or paged query")
+		}
 		q := url.Values{"timeoutMs": {strconv.Itoa(bigQueryWait)}}
 		if page.JobReference.Location != "" {
 			q.Set("location", page.JobReference.Location)
@@ -438,12 +457,13 @@ func (p *bigQuery) Forecast(ctx context.Context, r ForecastRequest) (Forecasts, 
 		if page.JobComplete {
 			q.Set("pageToken", page.PageToken)
 		}
-		if auth, err = bearer(&p.mu, p.tokens, &p.in); err != nil {
+		pollHeader, err := p.header(ctx)
+		if err != nil {
 			return Forecasts{}, err
 		}
 		next := bigQueryPage{}
 		get := request{method: http.MethodGet, url: base + "/" + url.PathEscape(page.JobReference.JobID) + "?" + q.Encode(),
-			header: http.Header{"Authorization": {auth}}}
+			header: pollHeader}
 		if err := p.c.send(ctx, get, &next); err != nil {
 			return Forecasts{}, err
 		}
@@ -513,14 +533,23 @@ func bigQueryForecasts(rows [][]string, n, horizon int, conf float64) (Forecasts
 			continue
 		}
 		t, _ := strconv.ParseInt(r[1], 10, 64)
-		num := func(s string) float64 {
+		parseNum := func(s string) (float64, bool) {
 			v, err := strconv.ParseFloat(s, 64)
-			if err != nil {
-				return math.NaN()
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return 0, false
 			}
-			return v
+			return v, true
 		}
-		steps[id] = append(steps[id], step{t, num(r[2]), num(r[3]), num(r[4])})
+		val, okV := parseNum(r[2])
+		loV, okL := parseNum(r[3])
+		hiV, okH := parseNum(r[4])
+		if !okV || !okL || !okH {
+			if status[id] == "" {
+				status[id] = "non-finite or missing forecast value"
+			}
+			continue
+		}
+		steps[id] = append(steps[id], step{t, val, loV, hiV})
 	}
 	lo, hi := (1-conf)/2, (1+conf)/2
 	var res Forecasts

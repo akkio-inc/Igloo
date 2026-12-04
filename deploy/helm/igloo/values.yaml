@@ -506,8 +506,9 @@ workers:
   # memory, no spill, price) is about as fast as the fastest option and
   # cheaper. It starts at zero pods; igloo starts it when it picks it and
   # stops it when idle, as the other workers. Needs workers.enabled, and
-  # shares the workers' secret, exchanges and timeouts; everything below is
-  # its own, not taken from the workers'. Give it a node pool of its own
+  # shares the workers' secret, exchanges and timeouts; podLabels and
+  # podAnnotations merge over the workers', and everything else below is its
+  # own, not taken from the workers'. Give it a node pool of its own
   # with a minimum size of zero (nodeSelector, tolerations).
   large:
     enabled: false
@@ -553,8 +554,9 @@ metrics:
 
 # Ingress rules only; egress is not restricted (pods need DNS, PostgreSQL,
 # object storage and cloud identity endpoints). Lakekeeper accepts connections
-# only from igloo pods, the bundled PostgreSQL and object store only from igloo
-# and Lakekeeper pods (and the store from objectStorageFrom).
+# only from igloo pods, the bundled PostgreSQL only from igloo and Lakekeeper
+# pods, and the bundled object store only from igloo, worker and Lakekeeper
+# pods (plus objectStorageFrom).
 networkPolicy:
   enabled: true
   # NetworkPolicy peers allowed to reach the SQL, console and Iceberg REST
@@ -574,7 +576,7 @@ networkPolicy:
 catalog:
   image:
     repository: quay.io/lakekeeper/catalog
-    tag: v0.14.0
+    tag: v0.15.1
     pullPolicy: IfNotPresent
   replicaCount: 1
   # Warehouse name in the catalog -> IGLOO_CATALOG_WAREHOUSE.
@@ -623,7 +625,7 @@ postgresql:
 # Bundled S3-compatible store (RustFS), for development and on-prem only.
 objectStorage:
   enabled: false
-  image: rustfs/rustfs:1.0.1
+  image: rustfs/rustfs:1.0.6
   bucket: igloo
   persistence:
     size: 50Gi
@@ -632,7 +634,7 @@ objectStorage:
     requests: { cpu: 250m, memory: 512Mi }
     limits: { memory: 2Gi }
   # Creates the bucket from an init container of each igloo pod.
-  initImage: curlimages/curl:8.16.0
+  initImage: curlimages/curl:8.23.0
 
 # `helm test` connects through the SQL Service with psql.
 tests:

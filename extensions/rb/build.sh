@@ -57,6 +57,14 @@ if [ "$have" != "$bindings_version" ]; then
 	exit 1
 fi
 
+tmp_dirs=()
+cleanup() {
+	if [ "${#tmp_dirs[@]}" -gt 0 ]; then
+		rm -rf "${tmp_dirs[@]}"
+	fi
+}
+trap cleanup EXIT
+
 header_dirs=(src/include extension/json/include third_party/yyjson/include third_party/fmt/include)
 headers=${DUCKDB_HEADERS:-}
 if [ -z "$headers" ]; then
@@ -66,6 +74,7 @@ if [ -z "$headers" ]; then
 	if [ ! -f "$headers/duckdb.hpp" ]; then
 		mkdir -p "$cache"
 		tmp=$(mktemp -d "$cache/duckdb-fetch.XXXXXX")
+		tmp_dirs+=("$tmp")
 		git -c advice.detachedHead=false clone --quiet --depth 1 --filter=blob:none --sparse \
 			--branch "$duckdb_tag" https://github.com/duckdb/duckdb "$tmp/duckdb"
 		git -C "$tmp/duckdb" sparse-checkout set "${header_dirs[@]}"
@@ -74,6 +83,7 @@ if [ -z "$headers" ]; then
 			echo "rb: DuckDB $duckdb_tag is commit $got, not the pinned $duckdb_commit" >&2
 			exit 1
 		fi
+		rm -rf "$checkout"
 		mv "$tmp/duckdb" "$checkout"
 	else
 		# A cache from before rb read the JSON extension's headers gets

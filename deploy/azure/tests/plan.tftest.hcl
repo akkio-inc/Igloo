@@ -169,6 +169,17 @@ run "storage_is_adls_gen2_and_locked_down" {
     condition     = output.warehouse_location == "abfss://igloo@igloot3st00.dfs.core.windows.net/warehouse"
     error_message = "unexpected warehouse location: ${output.warehouse_location}"
   }
+
+  assert {
+    condition = (
+      length(azurerm_storage_management_policy.warehouse.rule) == 1 &&
+      azurerm_storage_management_policy.warehouse.rule[0].enabled == true &&
+      azurerm_storage_management_policy.warehouse.rule[0].filters[0].prefix_match == toset(["igloo/warehouse/_igloo_shuffle/"]) &&
+      azurerm_storage_management_policy.warehouse.rule[0].filters[0].blob_types == toset(["blockBlob"]) &&
+      azurerm_storage_management_policy.warehouse.rule[0].actions[0].base_blob[0].delete_after_days_since_modification_greater_than == 1
+    )
+    error_message = "shuffle files under <filesystem>/warehouse/_igloo_shuffle/ must expire after 1 day"
+  }
 }
 
 run "postgres_is_private" {
@@ -337,10 +348,12 @@ run "chart_values_for_azure" {
     condition = (
       yamldecode(helm_release.igloo[0].values[0]).image.tag == "0.1.0" &&
       yamldecode(helm_release.igloo[0].values[0]).replicaCount == 2 &&
+      yamldecode(helm_release.igloo[0].values[0]).podDisruptionBudget.enabled == true &&
       yamldecode(helm_release.igloo[0].values[0]).resources.requests.memory == "24Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).resources.limits.memory == "24Gi"
+      yamldecode(helm_release.igloo[0].values[0]).resources.limits.memory == "24Gi" &&
+      kubernetes_namespace_v1.igloo.metadata[0].labels["pod-security.kubernetes.io/enforce"] == "restricted"
     )
-    error_message = "image tag, replicas and sizing must be passed through"
+    error_message = "image tag, replicas, PDB, PSA and sizing must be passed through"
   }
 
   assert {
@@ -516,12 +529,13 @@ run "workers_have_an_identity_of_their_own" {
 
   assert {
     condition = (
+      azurerm_role_definition.worker_write[0].name == "igloo-igloo-worker-write-t3st00" &&
       tolist(azurerm_role_definition.worker_write[0].permissions)[0].data_actions == toset(["Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action", "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write"]) &&
       strcontains(azurerm_role_assignment.worker_write[0].condition, "!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'})") &&
       length(coalesce(tolist(azurerm_role_definition.worker_write[0].permissions)[0].actions, [])) == 0 &&
       azurerm_role_assignment.worker_write[0].role_definition_name != "Storage Blob Data Contributor"
     )
-    error_message = "Workers' role may write blobs where its condition says and do nothing else: no move, delete or container action."
+    error_message = "Workers' role must be uniquely suffixed and may write blobs where its condition says and do nothing else: no move, delete or container action."
   }
 }
 
@@ -573,10 +587,11 @@ run "large_worker" {
       yamldecode(helm_release.igloo[0].values[0]).workers.large.instanceType == "Standard_E64pds_v6" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.resources.requests.cpu == "57" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.resources.limits.memory == "435Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).workers.large.podLabels["azure.workload.identity/use"] == "true" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.nodeSelector == { "igloo.dev/node" = "large-worker" } &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.tolerations == [{ key = "igloo.dev/large-worker", operator = "Equal", value = "true", effect = "NoSchedule" }]
     )
-    error_message = "the chart's workers.large must fill the large worker's node and select it"
+    error_message = "the chart's workers.large must fill the large worker's node, carry workload identity and select its pool"
   }
 }
 
@@ -939,4 +954,31 @@ run "rejects_large_worker_without_workers" {
   }
 
   expect_failures = [var.large_worker_enabled]
+}
+
+run "single_replica_and_digest_image_tag" {
+  command = plan
+
+  variables {
+    replica_count = 1
+    image_tag     = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+
+  assert {
+    condition = (
+      yamldecode(helm_release.igloo[0].values[0]).podDisruptionBudget.enabled == false &&
+      yamldecode(helm_release.igloo[0].values[0]).image.tag == "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    )
+    error_message = "single replica must disable PDB and digest image_tag must be accepted"
+  }
+}
+
+run "rejects_bad_image_tag" {
+  command = plan
+
+  variables {
+    image_tag = "sha256:not-a-valid-digest"
+  }
+
+  expect_failures = [var.image_tag]
 }

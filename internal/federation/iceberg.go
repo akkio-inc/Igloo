@@ -100,11 +100,12 @@ type icebergProxy struct {
 	failures atomic.Int32
 	lastErr  atomic.Pointer[string]
 
-	mu       sync.Mutex
-	attached Connection
-	current  Connection
-	client   *http.Client
-	token    oauthToken
+	mu          sync.Mutex
+	attached    Connection
+	current     Connection
+	client      *http.Client
+	token       oauthToken
+	scrubTokens [2]string
 	// aws keeps AWS's default credentials, for signing_name.
 	aws *aws.CredentialsCache
 	// prefix is the remote catalog's path prefix for the warehouse, from
@@ -388,7 +389,30 @@ func (p *icebergProxy) fetchToken(ctx context.Context, c Connection, credential 
 	if n, err := out.ExpiresIn.Int64(); err == nil && n > 0 {
 		life = time.Duration(n) * time.Second
 	}
+	p.rememberToken(out.AccessToken)
 	return oauthToken{value: out.AccessToken, expires: time.Now().Add(life)}, nil
+}
+
+// rememberToken registers an OAuth2 access token with Scrub, retaining at most
+// the two most recent tokens for this proxy so periodic renewals do not grow
+// the global tokens map without bound.
+func (p *icebergProxy) rememberToken(tok string) {
+	if tok == "" {
+		return
+	}
+	tokens.Store(tok, true)
+	p.mu.Lock()
+	if p.scrubTokens[0] != tok && p.scrubTokens[1] != tok {
+		evict := p.scrubTokens[1]
+		p.scrubTokens[1] = p.scrubTokens[0]
+		p.scrubTokens[0] = tok
+		p.mu.Unlock()
+		if evict != "" {
+			tokens.Delete(evict)
+		}
+		return
+	}
+	p.mu.Unlock()
 }
 
 func (p *icebergProxy) httpClient() *http.Client {
@@ -793,7 +817,8 @@ func storageConfig(c Connection, in map[string]string) map[string]string {
 			out[k] = v
 		case strings.HasPrefix(lk, "adls.sas-token."):
 			// DuckDB reaches the host the key names.
-			if host := lk[len("adls.sas-token."):]; strings.HasSuffix(host, ".dfs.core.windows.net") || strings.HasSuffix(host, ".blob.core.windows.net") {
+			if host := lk[len("adls.sas-token."):]; validHost(host) && !strings.HasPrefix(host, ".") &&
+				(strings.HasSuffix(host, ".dfs.core.windows.net") || strings.HasSuffix(host, ".blob.core.windows.net")) {
 				out[k] = v
 			}
 		}
@@ -860,8 +885,13 @@ func (p *icebergProxy) inspect(c Connection, body []byte, known *remoteTable) ([
 		if err := json.Unmarshal(raw, &loc); err != nil {
 			return nil, nil, errors.New("the catalog's answer has a bad metadata-location")
 		}
-		if loc != "" && !under(loc, roots) {
-			return nil, nil, fmt.Errorf("its metadata file %s is outside its location %s", loc, roots[0])
+		if loc != "" {
+			if _, err := p.locs.check(loc, false); err != nil {
+				return nil, nil, fmt.Errorf("its metadata file %s: %w", loc, err)
+			}
+			if !under(loc, roots) {
+				return nil, nil, fmt.Errorf("its metadata file %s is outside its location %s", loc, roots[0])
+			}
 		}
 	}
 

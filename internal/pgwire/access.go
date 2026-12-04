@@ -16,6 +16,7 @@ import (
 	pgerror "github.com/jeroenrinzema/psql-wire/errors"
 
 	"github.com/akkio-inc/igloo/internal/auth"
+	"github.com/akkio-inc/igloo/internal/models"
 	"github.com/akkio-inc/igloo/internal/sqllex"
 )
 
@@ -406,7 +407,7 @@ func (s *Server) ddlNeeds(ctx context.Context, sess *session, t duckdb.StmtType,
 				return nil, nil, err
 			}
 			for _, e := range existing {
-				schemas = append(schemas, auth.Object{Schema: e.Schema})
+				schemas, written = append(schemas, auth.Object{Schema: e.Schema}), append(written, e)
 			}
 		}
 
@@ -522,12 +523,20 @@ func (s *Server) newTableTarget(ctx context.Context, sess *session, name []strin
 		return auth.Object{Schema: name[1], Table: name[2]}, nil
 	case 2:
 		if isDatabase, err := s.isDatabase(ctx, sess, name[0]); err != nil || isDatabase {
-			// db.table means that database's default schema; leave it to
-			// the built-in role.
-			if err == nil {
-				err = errNoGrantPath
+			if err != nil {
+				return auth.Object{}, err
 			}
-			return auth.Object{}, err
+			if !strings.EqualFold(name[0], catalogName) {
+				return auth.Object{}, errNoGrantPath
+			}
+			schema, ok, err := s.catalogDefaultSchema(ctx, sess, catalogName)
+			if err != nil {
+				return auth.Object{}, err
+			}
+			if !ok {
+				return auth.Object{}, errNoGrantPath
+			}
+			return auth.Object{Schema: schema, Table: name[1]}, nil
 		}
 		return auth.Object{Schema: name[0], Table: name[1]}, nil
 	case 1:
@@ -547,6 +556,24 @@ func (s *Server) isDatabase(ctx context.Context, sess *session, name string) (bo
 	dbs, err := queryStrings(ctx, sess, `SELECT database_name FROM system.main.duckdb_databases()
 		WHERE system.main.lower(database_name) = system.main.lower($1)`, name)
 	return len(dbs) > 0, err
+}
+
+// catalogDefaultSchema returns the default schema DuckDB uses for a 2-part
+// catalog.table name on catalog, or ok=false if the catalog's default schema
+// cannot be determined.
+func (s *Server) catalogDefaultSchema(ctx context.Context, sess *session, catalog string) (string, bool, error) {
+	types, err := queryStrings(ctx, sess, `SELECT type FROM system.main.duckdb_databases()
+		WHERE system.main.lower(database_name) = system.main.lower($1)`, catalog)
+	if err != nil || len(types) == 0 {
+		return "", false, err
+	}
+	switch strings.ToLower(types[0]) {
+	case "duckdb":
+		return "main", true, nil
+	case "iceberg":
+		return "default", true, nil
+	}
+	return "", false, nil
 }
 
 // existingTargets resolves the table a write names: every catalog table or
@@ -1006,7 +1033,7 @@ func (p planScans) total() int { return p.catalogTotal() + len(p.connections) }
 // use: generators and catalog listings, which read no table data and no
 // files. Everything else, including every function that reads files or
 // takes a table name (read_parquet, iceberg_scan, query_table, ...), is
-// refused.
+// refused, but for a model's method's result (see noneRoleFunction).
 var allowedFunctions = map[string]bool{
 	"range": true, "generate_series": true, "unnest": true, "repeat": true, "repeat_row": true,
 	"json_each": true, "json_tree": true, "pg_timezone_names": true, "icu_calendar_names": true,
@@ -1023,6 +1050,16 @@ var allowedFunctions = map[string]bool{
 	"igloo_task_history": true, "igloo_load_history": true, "igloo_usage": true, "igloo_alert_history": true,
 	"igloo_policy_references": true, "igloo_tag_references": true, "igloo_data_retention": true,
 	"igloo_erasure_requests": true,
+}
+
+// noneRoleFunction reports whether users with the none role may call the
+// table function name, in lower case: allowedFunctions, and the function
+// that reads a model's method's result. Their statements name only the
+// results they resolved (see checkModelCalls), which the function gives
+// to no other session, and which hold nothing their grants do not cover:
+// the method read its rows as the user, and the user may use the model.
+func noneRoleFunction(name string) bool {
+	return allowedFunctions[name] || name == models.ResultFunction
 }
 
 // planScans explains text on the session's connection and returns the
@@ -1100,7 +1137,7 @@ func (s *Server) scansOf(ctx context.Context, sess *session, plan any, strict bo
 				// children; writes to a table do): it would have to be
 				// accounted for like the known ones, and is not.
 				return denied("cannot tell what a %s scan reads", name)
-			case strict && tableFunctions[fn] && !allowedFunctions[fn]:
+			case strict && tableFunctions[fn] && !noneRoleFunction(fn):
 				return denied("%s reads data that grants do not cover, which needs the reader role", fn)
 			}
 			return visit(n["children"])

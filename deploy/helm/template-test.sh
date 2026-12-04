@@ -191,6 +191,23 @@ check "and may scale" '"igloo-pool-acme" "igloo-pool-acme-workers" "igloo-pool-a
   "$(docf "$work/large.yaml" Role igloo-pool-acme-gateway | sed -n '/resourceNames:/,/verbs:/p' | grep -v 'verbs:' | grep -o '"[^"]*"' | tr '\n' ' ' | sed 's/ $//')"
 check "a pool can turn it off" "0|" \
   "$(grep -c 'name: igloo-pool-reporting-workers-large' "$work/large.yaml")|$(envf "$work/large.yaml" Deployment igloo-pool-reporting IGLOO_LARGE_WORKER)"
+check "bundled object storage NetworkPolicy admits servers, workers and large workers" \
+  "server pool-acme pool-reporting worker worker-large pool-acme-worker pool-acme-worker-large pool-reporting-worker catalog" \
+  "$(docf "$work/large.yaml" NetworkPolicy igloo-object-storage | sed -n '/ingress:/,$p' | grep -o 'component: .*' | sed 's/component: //' | tr '\n' ' ' | sed 's/ $//')"
+render "${bundled[@]}" --set workers.enabled=false >"$work/no-workers.yaml"
+check "bundled object storage NetworkPolicy omits workers when workers.enabled=false" \
+  "server catalog" \
+  "$(docf "$work/no-workers.yaml" NetworkPolicy igloo-object-storage | sed -n '/ingress:/,$p' | grep -o 'component: .*' | sed 's/component: //' | tr '\n' ' ' | sed 's/ $//')"
+render "${bundled[@]}" --set workers.enabled=true --set workers.large.enabled=true \
+  --set-string 'workers.podLabels.azure\.workload\.identity/use=true' \
+  --set-string 'workers.podAnnotations.example\.com/base=keep' \
+  --set-string 'workers.large.podAnnotations.example\.com/extra=yes' >"$work/large-labels.yaml"
+check "large worker inherits workers.podLabels when workers.large.podLabels is empty" \
+  'azure.workload.identity/use: "true"' \
+  "$(docf "$work/large-labels.yaml" Deployment igloo-workers-large | grep -o 'azure.workload.identity/use: .*')"
+check "large worker merges podAnnotations over workers.podAnnotations" \
+  'example.com/base: keep|example.com/extra: "yes"' \
+  "$(docf "$work/large-labels.yaml" Deployment igloo-workers-large | grep -o 'example.com/base: .*')|$(docf "$work/large-labels.yaml" Deployment igloo-workers-large | grep -o 'example.com/extra: .*')"
 if grep -q 'workers-large\|IGLOO_LARGE_WORKER\|IGLOO_WORKER_PRICE' "$work/object.yaml"; then
   fail "no large worker or worker price by default"
 else
@@ -271,6 +288,27 @@ for invalid in Kq7vT2mXz9LpR4w change-me please-change-me-0123456789 Change_Me_N
     fail "refuses admin password $invalid with a message about it: $out"
   fi
 done
+
+echo "pod disruption budget and bundled object storage init"
+check "PDB is created for replicaCount=2" "1" "$(grep -c '^kind: PodDisruptionBudget' "$work/plain.yaml")"
+render "${bundled[@]}" --set replicaCount=1 >"$work/one-replica.yaml"
+check "PDB is omitted for replicaCount=1" "0" "$(grep -c '^kind: PodDisruptionBudget' "$work/one-replica.yaml")"
+render "${bundled[@]}" --set replicaCount=2 --set autoscaling.enabled=true --set autoscaling.minReplicas=1 >"$work/hpa-one.yaml"
+check "PDB is omitted when autoscaling.minReplicas=1" "0" "$(grep -c '^kind: PodDisruptionBudget' "$work/hpa-one.yaml")"
+render "${bundled[@]}" --set replicaCount=2 --set scaleToZero.enabled=true --set scaleToZero.replicas=1 >"$work/s2z-one.yaml"
+check "PDB is omitted when scaleToZero.replicas=1" "0" "$(grep -c '^kind: PodDisruptionBudget' "$work/s2z-one.yaml")"
+plain_deploy="$(docf "$work/plain.yaml" Deployment igloo)"
+if grep -q -- '--user ' <<<"$plain_deploy"; then
+  fail "create-bucket does not pass RustFS keys in curl argv"
+else
+  pass "create-bucket does not pass RustFS keys in curl argv"
+fi
+if grep -q 'AbortIncompleteMultipartUpload' <<<"$plain_deploy" &&
+   grep -q 'warehouse/_igloo_shuffle/' <<<"$plain_deploy"; then
+  pass "create-bucket configures multipart abort and shuffle expiration lifecycle rules"
+else
+  fail "create-bucket configures multipart abort and shuffle expiration lifecycle rules"
+fi
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed"

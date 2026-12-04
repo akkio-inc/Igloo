@@ -235,6 +235,8 @@ def tables(tree: exp.Expression, dialect: str, db: str | None = None, schema: st
             target = None
     elif isinstance(tree, QUERY_ROOTS) and isinstance(tree.args.get("into"), exp.Into):
         target = tree.args["into"].this
+        if not isinstance(target, exp.Table):
+            target = None
     if target is not None:
         out.writes.append(_ref(target, dialect, db, schema))
         out.target_must_exist = not isinstance(tree, (exp.Create, *QUERY_ROOTS))
@@ -253,16 +255,17 @@ def tables(tree: exp.Expression, dialect: str, db: str | None = None, schema: st
             continue
         else:
             ref = _ref(t, dialect, db, schema)
-        if ref.key not in seen:
-            seen.add(ref.key)
+        sig = (ref.key, ref.written)
+        if sig not in seen:
+            seen.add(sig)
             out.reads.append(ref)
     # Table functions over the source's metadata, such as
     # TABLE(INFORMATION_SCHEMA.QUERY_HISTORY()), are not Table nodes.
     for f in tree.find_all(exp.Dot):
         if any(isinstance(p, exp.Identifier) and p.name.lower() in SYSTEM_SCHEMAS for p in f.find_all(exp.Identifier)):
             key = ("", "information_schema", f.sql(dialect=dialect).lower()[:80])
-            if key not in seen:
-                seen.add(key)
+            if (key, ()) not in seen:
+                seen.add((key, ()))
                 out.reads.append(TableRef(written=(), key=key, name=f.sql(dialect=dialect)[:80], kind="system"))
             break
     return out
@@ -347,9 +350,14 @@ def write_target_problem(sql: str, dialect: str, allowed_schema: tuple[str, str]
     if cls not in WRITE_CLASSES:
         return f"it is not a write statement Igloo replays ({cls})"
     found = tables(tree, dialect)
+    if not found.writes:
+        return "cannot tell which table it writes"
+    allowed = (allowed_schema[0].lower(), allowed_schema[1].lower())
     for w in found.writes:
+        if not w.written:
+            return "cannot tell which table it writes"
         cat, sch = (w.written[-3] if len(w.written) == 3 else None), (w.written[-2] if len(w.written) >= 2 else None)
-        if sch != allowed_schema[1] or (cat is not None and cat != allowed_schema[0]):
+        if sch != allowed[1] or (cat is not None and cat != allowed[0]):
             return f"it writes to {'.'.join(w.written)}, outside the scratch schema"
     # Nothing else in it may write: a MERGE or CTAS holds one statement.
     for node in tree.walk():

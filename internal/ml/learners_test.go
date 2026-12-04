@@ -316,3 +316,77 @@ func TestALS(t *testing.T) {
 		t.Errorf("decoded %v", err)
 	}
 }
+
+func TestPCALargeMagnitudeNoCancellation(t *testing.T) {
+	// Features shifted by a large constant (e.g., Unix timestamps ~1.7e9)
+	// with O(1) variance would lose all precision under Σxxᵀ - nμμᵀ.
+	const base = 1.7e9
+	r := rand.New(rand.NewPCG(41, 43))
+	n, d := 1000, 2
+	x := make([]float64, n*d)
+	var rawX0, rawX1 []float64
+	for i := range n {
+		z0 := r.NormFloat64()
+		z1 := 0.05 * r.NormFloat64()
+		v0 := z0
+		v1 := 2*z0 + z1
+		rawX0, rawX1 = append(rawX0, v0), append(rawX1, v1)
+		x[i*d], x[i*d+1] = base+v0, base+v1
+	}
+	pShifted, err := FitPCA(x, n, d, 2, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xCentered := make([]float64, n*d)
+	for i := range n {
+		xCentered[i*d], xCentered[i*d+1] = rawX0[i], rawX1[i]
+	}
+	pRef, err := FitPCA(xCentered, n, d, 2, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if diff := math.Abs(pShifted.Eigenvalues[i] - pRef.Eigenvalues[i]); diff > 1e-6 {
+			t.Errorf("eigenvalue[%d] shifted=%v ref=%v (diff=%v)", i, pShifted.Eigenvalues[i], pRef.Eigenvalues[i], diff)
+		}
+	}
+	if pShifted.Eigenvalues[0] < 4 || pShifted.Eigenvalues[1] <= 0 {
+		t.Errorf("unexpected eigenvalues on shifted data: %v", pShifted.Eigenvalues)
+	}
+}
+
+func TestLinearAndALSRejectNonFiniteAndNaNCholesky(t *testing.T) {
+	f := &Frame{N: 4, Cols: []Column{NumericColumn("x", []float64{1, 2, 3, 4})}}
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := FitLinear(f, []float64{1, bad, 3, 4}, false, 0); err == nil {
+			t.Errorf("FitLinear accepted non-finite target %v", bad)
+		}
+		if _, err := FitLinear(f, []float64{0, bad, 1, 0}, true, 0); err == nil {
+			t.Errorf("FitLinear(logistic) accepted non-finite target %v", bad)
+		}
+		for _, implicit := range []bool{false, true} {
+			r := Ratings{User: []int32{0, 1}, Item: []int32{0, 1}, Value: []float64{1, bad}}
+			if _, _, err := TrainALS(r, 2, 2, ALSParams{Implicit: implicit, Factors: 2, Iterations: 2}); err == nil {
+				t.Errorf("TrainALS(implicit=%v) accepted non-finite rating %v", implicit, bad)
+			}
+		}
+	}
+
+	// Cholesky helpers must reject NaN and +Inf rather than silently producing NaN weights/factors.
+	badMatrices := [][]float64{
+		{math.NaN(), 0, 0, 1},
+		{1, math.NaN(), math.NaN(), 1},
+		{math.Inf(1), 0, 0, 1},
+	}
+	for i, A := range badMatrices {
+		if _, _, err := solveSPD(A, []float64{1, 1}, 2); err == nil {
+			t.Errorf("solveSPD case %d succeeded on non-finite matrix %v", i, A)
+		}
+		if _, ok := cholSolve(A, []float64{1, 1}, 2); ok {
+			t.Errorf("cholSolve case %d succeeded on non-finite matrix %v", i, A)
+		}
+	}
+	if _, ok := cholSolve([]float64{1, 0, 0, 1}, []float64{math.NaN(), 1}, 2); ok {
+		t.Error("cholSolve succeeded with NaN RHS")
+	}
+}

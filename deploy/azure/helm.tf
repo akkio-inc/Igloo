@@ -26,6 +26,12 @@ locals {
 
     replicaCount = var.replica_count
 
+    # With one replica, a PodDisruptionBudget of minAvailable 1 would block
+    # every node drain, including AKS node upgrades.
+    podDisruptionBudget = {
+      enabled = var.replica_count > 1
+    }
+
     admin = {
       user           = var.admin_user
       existingSecret = kubernetes_secret_v1.admin.metadata[0].name
@@ -109,8 +115,10 @@ resource "helm_release" "igloo" {
   values = [yamlencode(local.helm_values)]
 
   depends_on = [
-    # Nodes for Igloo pods.
+    # Nodes for Igloo and worker pods.
     azurerm_kubernetes_cluster_node_pool.igloo,
+    azurerm_kubernetes_cluster_node_pool.worker,
+    kubernetes_config_map_v1.cluster_autoscaler_priority_expander,
     # Lakekeeper migrates the schema on start; it needs the extensions allowed.
     azurerm_postgresql_flexible_server_configuration.extensions,
     azurerm_postgresql_flexible_server_configuration.require_tls,

@@ -42,15 +42,55 @@ HOURS_PER_MONTH = 730
 DAYS_PER_MONTH = 30.4
 
 
+def _set_dotted(root: dict, key: str, value) -> None:
+    cur = root
+    rem = key
+    while True:
+        if rem in cur:
+            cur[rem] = value
+            return
+        matched = None
+        pos = len(rem)
+        while True:
+            dot = rem.rfind(".", 0, pos)
+            if dot <= 0:
+                break
+            head = rem[:dot]
+            if head in cur and isinstance(cur[head], dict):
+                matched = head
+                break
+            pos = dot
+        if matched is not None:
+            cur = cur[matched]
+            rem = rem[len(matched) + 1:]
+            continue
+        if "." not in rem:
+            cur[rem] = value
+            return
+        if cur and all(not isinstance(v, dict) for v in cur.values()) and any("." in k for k in cur):
+            cur[rem] = value
+            return
+        head, _, tail = rem.partition(".")
+        if head in cur and not isinstance(cur[head], dict):
+            raise ValueError(f"--set {key!r}: {head!r} is not a table")
+        cur = cur.setdefault(head, {})
+        rem = tail
+
+
 def load_pricing(path: pathlib.Path, overrides: list[str]) -> dict:
     pricing = tomllib.loads(path.read_text())
     for item in overrides:
-        key, _, value = item.partition("=")
-        section, _, name = key.partition(".")
+        if "=" not in item:
+            raise ValueError(f"--set {item!r}: expected SECTION.KEY=VALUE")
+        key, _, raw = item.partition("=")
+        key = key.strip()
+        if "." not in key or key.startswith(".") or key.endswith(".") or ".." in key:
+            raise ValueError(f"--set {item!r}: expected SECTION.KEY=VALUE")
         try:
-            pricing.setdefault(section, {})[name] = float(value)
+            value: object = float(raw)
         except ValueError:  # a name, such as igloo.disk
-            pricing[section][name] = value
+            value = raw
+        _set_dotted(pricing, key, value)
     return pricing
 
 
@@ -112,14 +152,15 @@ def burst_seconds(pricing: dict, platform: str, busy: float, resume: float = 0) 
     return max(resume + busy + p["suspend_after_seconds"], p["minimum_seconds"])
 
 
-def merge(results: list[dict]) -> list[dict]:
+def merge(results: list[dict], pricing: dict | None = None) -> list[dict]:
     """Combines results for the same platform, size, scale and mode: the
     median cold time per query, every warm time, the median resume, and
     in how many of the results each query failed."""
     groups: dict[tuple, list[dict]] = {}
     for r in results:
+        disk = disk_name(pricing, r) if (pricing is not None and r["platform"] == "igloo") else r.get("disk")
         key = (r["platform"], r["size"], r["scale"], r["suite"], bool(r.get("scale_to_zero")), r.get("storage"),
-               generation(r), r.get("disk"))
+               generation(r), disk, r.get("result_cache"))
         groups.setdefault(key, []).append(r)
     merged = []
     for rs in groups.values():
@@ -149,9 +190,10 @@ def merge(results: list[dict]) -> list[dict]:
 
 def summarize(result: dict) -> dict:
     ok = [q for q in result["queries"] if not q["error"]]
+    warm_times = [statistics.median(q["warm"]) for q in ok if q["warm"]]
     return {
         "cold": sum(q["cold"] for q in ok),
-        "warm": sum(statistics.median(q["warm"]) for q in ok if q["warm"]),
+        "warm": sum(warm_times) if warm_times else None,
         "failed": [q["query"] for q in result["queries"] if q["error"]],
         # Queries that failed in some of the merged results: (failed, of).
         "incomplete": {q["query"]: (q["failed_attempts"], q["attempts"]) for q in ok if q["failed_attempts"]},
@@ -179,7 +221,7 @@ def main() -> None:
 
     pricing = load_pricing(args.pricing, args.set)
     rows = []
-    for result in merge([json.loads(path.read_text()) for path in args.results]):
+    for result in merge([json.loads(path.read_text()) for path in args.results], pricing):
         s = summarize(result)
         platform = result["platform"]
         rate = hourly_rate(pricing, result)
@@ -187,12 +229,14 @@ def main() -> None:
         disk = disk_name(pricing, result) if platform == "igloo" else None
         if platform == "igloo" and result.get("scale_to_zero"):
             # The machine is billed only while it runs; the disk and the
-            # gateway all month.
+            # gateway all month. Keep total rate (including disk) for $/hour
+            # and $ per warm run so scale-to-zero matches the footnote.
             prices = pricing["igloo"]
             resume = result["resume"]
-            rate -= disk_per_hour(pricing, result)
-            burst = burst_seconds(pricing, platform, s["cold"], resume) * rate / 3600
-            always_on = (disk_per_hour(pricing, result) + prices["gateway_per_hour"]) * HOURS_PER_MONTH
+            disk_hr = disk_per_hour(pricing, result)
+            compute_rate = rate - disk_hr
+            burst = burst_seconds(pricing, platform, s["cold"], resume) * compute_rate / 3600
+            always_on = (disk_hr + prices["gateway_per_hour"]) * HOURS_PER_MONTH
             monthly = always_on + burst * args.runs_per_day * DAYS_PER_MONTH
             platform = "igloo, scale to zero"
         elif platform == "igloo":
@@ -207,7 +251,8 @@ def main() -> None:
         size = result["size"] + (f" ({label})" if label else "")
         rows.append({**result, **s, "platform": platform, "size": size, "rate": rate, "resume": resume, "disk": disk,
                      "generation": generation(result), "base_size": result["size"], "queries_ok": len(s["per_query"]),
-                     "warm_cost": s["warm"] * rate / 3600, "burst_cost": burst, "monthly": monthly})
+                     "warm_cost": None if s["warm"] is None else s["warm"] * rate / 3600,
+                     "burst_cost": burst, "monthly": monthly})
 
     out = sys.stdout
     scales = sorted({r["scale"] for r in rows})
@@ -218,9 +263,11 @@ def main() -> None:
     out.write("|---|---|---|---|---|---|---|---|---|---|---|\n")
     for r in sorted(rows, key=lambda r: (r["scale"], r["monthly"])):
         resume = "-" if r["resume"] is None else f"{r['resume']:.1f}s"
+        warm = "-" if r["warm"] is None else f"{r['warm']:.1f}s"
+        warm_cost = "-" if r["warm_cost"] is None else money(r["warm_cost"])
         failed = sorted(r["failed"] + [f"{q} (failed {n} of {of})" for q, (n, of) in r["incomplete"].items()])
-        out.write(f"| {r['platform']} | {r['size']} | {r['scale']:g} | {money(r['rate'])} | {resume} | {r['cold']:.1f}s | {r['warm']:.1f}s"
-                  f" | {money(r['warm_cost'])} | {money(r['burst_cost'])} | {money(r['monthly'])} | {', '.join(failed) or '-'} |\n")
+        out.write(f"| {r['platform']} | {r['size']} | {r['scale']:g} | {money(r['rate'])} | {resume} | {r['cold']:.1f}s | {warm}"
+                  f" | {warm_cost} | {money(r['burst_cost'])} | {money(r['monthly'])} | {', '.join(failed) or '-'} |\n")
     if any(r["incomplete"] for r in rows):
         out.write("\nFailed n of m: the query failed in n of the m runs merged into the row, so those runs did not"
                   " complete; its times are from the others.\n")
@@ -250,19 +297,21 @@ def main() -> None:
         out.write("| Scale | Size | Gen1 warm run | Gen2 warm run | Gen2 speed-up | Gen1 credits | Gen2 credits"
                   " | Gen1 $ per query | Gen2 $ per query | Gen1 $ per burst | Gen2 $ per burst |\n")
         out.write("|---|---|---|---|---|---|---|---|---|---|---|\n")
+        price_per_credit = pricing["snowflake"]["price_per_credit"]
         columns = [
-            lambda r: f"{r['warm']:.1f}s",
-            lambda r: f"{r['warm_cost'] / pricing['snowflake']['price_per_credit']:.3f}",
-            lambda r: money(r["warm_cost"] / r["queries_ok"]),
+            lambda r: "-" if r["warm"] is None else f"{r['warm']:.1f}s",
+            lambda r: "-" if (r["warm_cost"] is None or not price_per_credit) else f"{r['warm_cost'] / price_per_credit:.3f}",
+            lambda r: "-" if (r["warm_cost"] is None or not r["queries_ok"]) else money(r["warm_cost"] / r["queries_ok"]),
             lambda r: money(r["burst_cost"]),
         ]
         order = list(pricing["snowflake"]["credits_per_hour"])
         for scale in scales:
-            for size in sorted({r["base_size"] for r in gens if r["scale"] == scale}, key=order.index):
+            for size in sorted({r["base_size"] for r in gens if r["scale"] == scale},
+                               key=lambda sz: order.index(sz) if sz in order else len(order)):
                 by_gen = {r["generation"]: r for r in gens if r["scale"] == scale and r["base_size"] == size}
                 g1, g2 = by_gen.get(1), by_gen.get(2)
                 cells = [[("-" if r is None else col(r)) for r in (g1, g2)] for col in columns]
-                speedup = f"{g1['warm'] / g2['warm']:.2f}x" if g1 and g2 else "-"
+                speedup = f"{g1['warm'] / g2['warm']:.2f}x" if (g1 and g2 and g1["warm"] is not None and g2["warm"]) else "-"
                 out.write(f"| {scale:g} | {size} | {cells[0][0]} | {cells[0][1]} | {speedup} | {cells[1][0]} | {cells[1][1]}"
                           f" | {cells[2][0]} | {cells[2][1]} | {cells[3][0]} | {cells[3][1]} |\n")
 
@@ -275,8 +324,11 @@ def main() -> None:
         for name in names:
             cells = []
             for r in primary:
-                v = r["per_query"].get(name)
-                cells.append("failed" if v is None else f"{v:.2f}")
+                if name in r["failed"]:
+                    cells.append("failed")
+                else:
+                    v = r["per_query"].get(name)
+                    cells.append("-" if v is None else f"{v:.2f}")
             out.write(f"| {name} | " + " | ".join(cells) + " |\n")
 
 

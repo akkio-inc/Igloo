@@ -83,7 +83,7 @@ locals {
 resource "azurerm_role_definition" "worker_write" {
   count = var.workers_enabled ? 1 : 0
 
-  name        = "${var.name}-igloo-worker-write"
+  name        = "${var.name}-igloo-worker-write-${local.suffix}"
   scope       = azurerm_resource_group.this.id
   description = "Creates and writes blobs, with a condition on where. Igloo's workers: no move, delete or container action."
 

@@ -184,3 +184,42 @@ func TestConnectChecksTheSocket(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+func TestNewGuardWithCustomSubjectAndEnvVar(t *testing.T) {
+	r := newResolver(map[string][][]string{
+		"internal.example": {{"10.0.0.7"}},
+	})
+	g := NewGuardWith("AI requests", "IGLOO_AI_ALLOW_HOSTS", nil, r)
+
+	if _, err := g.CheckURL("http://api.openai.com/v1"); err == nil ||
+		!strings.Contains(err.Error(), "IGLOO_AI_ALLOW_HOSTS") ||
+		strings.Contains(err.Error(), "IGLOO_NOTIFICATION_ALLOW_HOSTS") {
+		t.Errorf("CheckURL plain http: %v", err)
+	}
+
+	ctx := context.Background()
+	for _, host := range []string{"127.0.0.1", "internal.example"} {
+		_, err := g.Resolve(ctx, host)
+		var ae *AddressError
+		if !errors.As(err, &ae) {
+			t.Fatalf("Resolve(%s): %v is not AddressError", host, err)
+		}
+		msg := ae.Error()
+		if !strings.Contains(msg, "AI requests") || !strings.Contains(msg, "IGLOO_AI_ALLOW_HOSTS") ||
+			strings.Contains(msg, "notifications") || strings.Contains(msg, "IGLOO_NOTIFICATION_ALLOW_HOSTS") {
+			t.Errorf("Resolve(%s) error %q did not use AI subject/env var", host, msg)
+		}
+	}
+
+	// Socket Control hook also carries the custom subject/env var.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close() //nolint:errcheck
+	_, err = connectWith(ctx, "tcp", ln.Addr().String(), false, "AI requests", "IGLOO_AI_ALLOW_HOSTS")
+	var ae *AddressError
+	if !errors.As(err, &ae) || !strings.Contains(ae.Error(), "AI requests") || !strings.Contains(ae.Error(), "IGLOO_AI_ALLOW_HOSTS") {
+		t.Errorf("connectWith socket control: %v", err)
+	}
+}

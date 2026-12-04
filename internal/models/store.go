@@ -45,6 +45,12 @@ type Model struct {
 	// replaces must have, or Put returns ErrChanged: an erasure request
 	// training it again replaces only the model it read. It is not kept.
 	IfBlob string
+	// OnlyOwner, when Put replaces an existing model, is the owner that
+	// model must have, or Put returns ErrNotOwner: non-admin CREATE OR
+	// REPLACE checks ownership atomically inside Put so another user's
+	// model created or reassigned while training ran is not overwritten.
+	// It is not kept.
+	OnlyOwner string
 }
 
 // AnyTable stands for what a model's training read that Igloo could not
@@ -93,6 +99,9 @@ var (
 	// ErrChanged is a model Put was to replace (see Model.IfBlob) that was
 	// replaced or dropped since.
 	ErrChanged = errors.New("the model was replaced or dropped meanwhile")
+	// ErrNotOwner is a model Put was to replace (see Model.OnlyOwner) whose
+	// existing owner is not OnlyOwner.
+	ErrNotOwner = errors.New("not the owner of the model")
 )
 
 // Store keeps models' rows and grants: the metadata database, shared by
@@ -245,7 +254,10 @@ func (s *MemoryStore) Put(_ context.Context, m Model, replace bool) (*Model, err
 	if m.IfBlob != "" && (!ok || old.Blob != m.IfBlob) {
 		return nil, ErrChanged
 	}
-	m.IfBlob = ""
+	if ok && m.OnlyOwner != "" && old.Owner != m.OnlyOwner {
+		return nil, ErrNotOwner
+	}
+	m.IfBlob, m.OnlyOwner = "", ""
 	s.models[k] = m
 	if ok {
 		return &old, nil

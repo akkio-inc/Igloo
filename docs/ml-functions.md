@@ -104,7 +104,9 @@ REVOKE ... FROM [ ROLE | USER ] grantee
 A user who may not use a model is told it does not exist. A model answers
 from what its creator could read when it was trained; whoever may use it
 gets its predictions, not its training rows. They read the rows they score
-through their own grants and policies, as in any query. Snowflake's
+through their own grants and policies, as in any query: a user with role
+`none` and grants on a schema trains models on its tables, scores its rows
+and reads the models' methods, as tables too. Snowflake's
 `GRANT CREATE SNOWFLAKE.ML.<class> ON SCHEMA` is refused: grant `CREATE`
 on the schema.
 

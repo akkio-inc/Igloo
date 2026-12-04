@@ -758,6 +758,13 @@ func New(engine Engine, opts Options, log *slog.Logger) (*Server, error) {
 	if s.modelRuntime.Blobs() == nil {
 		s.modelRuntime.SetBlobs(models.NewMemory())
 	}
+	// A method's result is its session's alone (see keepResult).
+	s.modelRuntime.SetReaderOf(func(ctx context.Context) any {
+		if sess := sessionFrom(ctx); sess != nil {
+			return sess
+		}
+		return nil
+	})
 	if e, ok := engine.(interface{ Forecasting() *tsforecast.Service }); ok {
 		s.forecasting = e.Forecasting()
 	}
@@ -871,7 +878,7 @@ func New(engine Engine, opts Options, log *slog.Logger) (*Server, error) {
 	}); ok {
 		e.SetCatalogGuard(s)
 	}
-	s.sessions.abandoned = s.releaseConn
+	s.sessions.abandoned = s.releaseSessionConn
 
 	options := []wire.OptionFn{
 		wire.SessionAuthStrategy(s.authenticate),
@@ -1124,6 +1131,10 @@ type session struct {
 	// besideIsHeavy and othersRunning).
 	runShape     string
 	inBackground bool
+	// bgCatRelease and bgEnd release the background DuckDB's catalog share
+	// hold and UsingBackground slot if a C++ exception parks the thread.
+	bgCatRelease func()
+	bgEnd        func()
 	elsewhere    bool
 	shed         bool
 	shedAt       time.Time
@@ -1241,17 +1252,20 @@ func (s *Server) openSession(ctx context.Context) (context.Context, error) {
 	releaseCatalog, err := s.shareCatalogForLogin(ctx, sess)
 	if err != nil {
 		s.sessions.remove(sess)
-		s.releaseConn()
+		s.releaseSessionConn(sess)
 		return ctx, err
 	}
 	defer releaseCatalog()
 	conn, meter, err := s.engine.ConnectMetered(ctx)
 	if err != nil {
 		s.sessions.remove(sess)
-		s.releaseConn()
+		s.releaseSessionConn(sess)
 		return ctx, fmt.Errorf("open session: %w", err)
 	}
-	s.sessions.connected(sess, conn)
+	if !s.sessions.connected(sess, conn) {
+		s.releaseSessionConn(sess)
+		return ctx, errors.Join(pgerror.WithCode(errors.New("session expired during setup"), codes.ConnectionFailure), meter.Close())
+	}
 	sess.wl.meter, sess.wl.controller = meter, s.workload
 	// Binding a statement looks its tables up, and DuckDB binds a statement
 	// that reads the catalog again each time it runs, not only when it is
@@ -1287,7 +1301,8 @@ func (s *Server) openSession(ctx context.Context) (context.Context, error) {
 		}
 		if err != nil {
 			s.sessions.remove(sess)
-			s.releaseConn()
+			sess.conn = nil
+			s.releaseSessionConn(sess)
 			return ctx, errors.Join(fmt.Errorf("set up session catalog: %w", err), meter.Close())
 		}
 	}
@@ -1315,6 +1330,15 @@ func (s *Server) closeSession(ctx context.Context) error {
 	}
 	errs = append(errs, sess.closeBackgroundConn())
 	return errors.Join(append(errs, sess.wl.meter.Close())...)
+}
+
+// releaseSessionConn gives back sess's connection slot at most once, whether
+// it failed during openSession, was evicted as abandoned by registry.add, or
+// left normally via leave.
+func (s *Server) releaseSessionConn(sess *session) {
+	if sess.left.CompareAndSwap(false, true) {
+		s.releaseConn()
+	}
 }
 
 // leave takes sess out of the server's sessions and gives back its
@@ -1753,8 +1777,9 @@ func (s *Server) ShedMemory(available int64) bool {
 		}
 		stuck.conn.Interrupt()
 		stuck.interruptBackground()
+		stuckUser := stuck.currentUser().Name
 		s.log.Warn("a statement canceled for memory has not stopped; interrupted it again", "available", memlimit.Format(available),
-			"user", stuck.user.Name, "pid", stuck.pid, "canceled_for", time.Since(stuckSince).Round(time.Millisecond))
+			"user", stuckUser, "pid", stuck.pid, "canceled_for", time.Since(stuckSince).Round(time.Millisecond))
 		acted = true
 	}
 	if longest == nil {
@@ -2530,6 +2555,9 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 				// A PRAGMA may change a setting too.
 				sess.settingGen++
 			}
+			if (st.stmtType == duckdb.STATEMENT_TYPE_CREATE || st.stmtType == duckdb.STATEMENT_TYPE_CREATE_FUNC) && len(st.created) == 0 {
+				sess.temps, sess.tempMacros = true, true
+			}
 			if st.effect != nil {
 				s.applyEffect(ctx, sess, st.effect)
 			}
@@ -2618,11 +2646,19 @@ func (s *Server) parked(ctx context.Context, sess *session, what string) {
 	sess.parkOnce.Do(func() { close(sess.parkedC) })
 	sess.mu.Lock()
 	text, user, pid := sess.statement, sess.user.Name, sess.pid
+	bgCatRelease, bgEnd := sess.bgCatRelease, sess.bgEnd
+	sess.bgCatRelease, sess.bgEnd = nil, nil
 	sess.mu.Unlock()
 	sum := sha256.Sum256([]byte(text))
 	s.log.Error("a C++ exception escaped DuckDB on a statement's thread, where nothing could catch it; the statement and its session end, "+
 		"and its thread and DuckDB connection wait for good", "pid", pid, "user", user, "statement_sha256", hex.EncodeToString(sum[:8]), "what", what)
 	s.unlockCatalog(sess)
+	if bgCatRelease != nil {
+		bgCatRelease()
+	}
+	if bgEnd != nil {
+		bgEnd()
+	}
 	s.leave(sess)
 	if done := sess.wl.admitted; done != nil {
 		done()
@@ -2996,6 +3032,21 @@ func (s *Server) prepareHeld(ctx context.Context, sess *session, user auth.User,
 	if !(sess.temps && sess.tempMacros) && mayCreateTemporary(text) {
 		sess.temps, sess.tempMacros = true, true
 	}
+	// Run pre-bind security checks before recognizeReports so unchecked user
+	// SQL can never trigger DuckDB's DESCRIBE binder before authorization.
+	if err := forbidden(text); err != nil {
+		return nil, err
+	}
+	if err := s.guardFiles(ctx, sess, user, text); err != nil {
+		s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
+		s.metrics.query(time.Now(), err)
+		return nil, pgError(err)
+	}
+	if err := s.guardTableArgs(ctx, sess, user, text); err != nil {
+		s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
+		s.metrics.query(time.Now(), err)
+		return nil, pgError(err)
+	}
 	// The counting CTEs of audience reports become calls of the report API
 	// (see reportrecognize.go), which the statement then goes through as
 	// one its user wrote. If it fails that way, for whatever reason, it is
@@ -3127,18 +3178,20 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 
 	// Confine the files a non-admin names, before DuckDB prepares the
 	// statement: preparing a replacement scan or a schema-inferring read
-	// opens the file, so this cannot wait until after. When a table has a
-	// policy, the policy rewrite checks the files instead (guardFiles stops).
-	if err := s.guardFiles(ctx, sess, user, query); err != nil {
-		s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
-		s.metrics.query(time.Now(), err)
-		return fail(pgError(err))
-	}
-	// Likewise the table functions that read a connection's table by name.
-	if err := s.guardTableArgs(ctx, sess, user, query); err != nil {
-		s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
-		s.metrics.query(time.Now(), err)
-		return fail(pgError(err))
+	// opens the file, so this cannot wait until after. When query was not
+	// rewritten since prepareHeld, guardFiles and guardTableArgs already ran.
+	if query != source {
+		if err := s.guardFiles(ctx, sess, user, query); err != nil {
+			s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
+			s.metrics.query(time.Now(), err)
+			return fail(pgError(err))
+		}
+		// Likewise the table functions that read a connection's table by name.
+		if err := s.guardTableArgs(ctx, sess, user, query); err != nil {
+			s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
+			s.metrics.query(time.Now(), err)
+			return fail(pgError(err))
+		}
 	}
 	// What a CREATE makes, whose owner its user becomes, is worked out
 	// before it is prepared, since afterwards that could make preparing
@@ -3591,7 +3644,7 @@ type registry struct {
 	byPID map[int32]*session
 	// abandoned is called for each session dropped because its connection
 	// died between login and setup, to give back its connection slot.
-	abandoned func()
+	abandoned func(*session)
 }
 
 func newRegistry() *registry {
@@ -3606,7 +3659,7 @@ func (r *registry) add(sess *session) {
 		if other.conn == nil && time.Since(other.added) > time.Minute {
 			delete(r.byPID, pid)
 			if r.abandoned != nil {
-				r.abandoned()
+				r.abandoned(other)
 			}
 		}
 	}
@@ -3615,11 +3668,16 @@ func (r *registry) add(sess *session) {
 }
 
 // connected gives sess its connection, under r.mu: add reads other
-// sessions' connections, while their own goroutines set them up.
-func (r *registry) connected(sess *session, conn *duckdb.Conn) {
+// sessions' connections, while their own goroutines set them up. It returns
+// false if sess was already evicted by add.
+func (r *registry) connected(sess *session, conn *duckdb.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.byPID[sess.pid] != sess {
+		return false
+	}
 	sess.conn = conn
+	return true
 }
 
 func (r *registry) remove(sess *session) {

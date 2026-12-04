@@ -184,6 +184,9 @@ func (s *Server) createNamespace(c *call) error {
 	if err := c.who.checkOwnProperties(keys(req.Properties)); err != nil {
 		return err
 	}
+	if err := s.requireUnprotectedWrite(c, c.written[0]); err != nil {
+		return err
+	}
 	r, err := s.cat.call(c.ctx(), http.MethodPost, "namespaces", nil, body)
 	if err != nil {
 		return err
@@ -234,6 +237,9 @@ func (s *Server) dropNamespace(c *call) error {
 	if err := c.who.requireWriter("dropping schemas"); err != nil {
 		return err
 	}
+	if err := s.requireUnprotectedWrite(c, c.written[0]); err != nil {
+		return err
+	}
 	if _, err := s.cat.call(c.ctx(), http.MethodDelete, namespacePathOf(ns), nil, nil); err != nil {
 		return err
 	}
@@ -264,6 +270,9 @@ func (s *Server) updateNamespace(c *call) error {
 		return err
 	}
 	if err := c.who.checkOwnProperties(append(keys(req.Updates), req.Removals...)); err != nil {
+		return err
+	}
+	if err := s.requireUnprotectedWrite(c, c.written[0]); err != nil {
 		return err
 	}
 	r, err := s.cat.call(c.ctx(), http.MethodPost, namespacePathOf(ns)+"/properties", nil, body)
@@ -364,8 +373,9 @@ func (s *Server) createTable(c *call) error {
 	if err := checkCloneProperties(keys(req.Properties)); err != nil {
 		return err
 	}
-	// Policies name the tables they protect.
-	if err := s.requireUnprotected(c, o); err != nil {
+	// Policies name the tables they protect, and protected schemas/clean-room
+	// results cannot be written here.
+	if err := s.requireUnprotectedWrite(c, o); err != nil {
 		return err
 	}
 	if err := s.checkCreateFormat(c, o, req.Properties); err != nil {
@@ -397,7 +407,11 @@ func (s *Server) loadTable(c *call) error {
 	if err != nil {
 		return err
 	}
-	return s.writeTable(c, ns, o, r, c.who.writesData(o))
+	write, err := s.mayVendWrite(c, o)
+	if err != nil {
+		return err
+	}
+	return s.writeTable(c, ns, o, r, write)
 }
 
 // writeTable sends a LoadTableResult with Igloo's credentials for the
@@ -523,10 +537,10 @@ func (s *Server) updateTable(c *call) error {
 	if err := checkCloneProperties(append(req.propertyKeys(), req.removedKeys()...)); err != nil {
 		return err
 	}
-	if err := s.checkManifestLists(c, ns, o, req); err != nil {
+	if err := s.requireUnprotectedWrite(c, o); err != nil {
 		return err
 	}
-	if err := s.requireUnprotected(c, o); err != nil {
+	if err := s.checkManifestLists(c, ns, o, req); err != nil {
 		return err
 	}
 	if err := s.checkErasing(c, o, req); err != nil {
@@ -572,7 +586,7 @@ func (s *Server) dropTable(c *call) error {
 	// engines: dropping it here (and purging its files) would be a bypass, so
 	// it is refused for non-admins like the other operations on it; a clean
 	// room's dataset is its party's.
-	if err := s.requireUnprotected(c, o); err != nil {
+	if err := s.requireUnprotectedWrite(c, o); err != nil {
 		return err
 	}
 	if err := s.refuseErasing(c, o, "it cannot be dropped"); err != nil {
@@ -640,7 +654,7 @@ func (s *Server) renameTable(c *call) error {
 	// Policies name the tables they protect, so a protected table renamed
 	// would lose them, and a table renamed to a protected name gain them.
 	for _, o := range []auth.Object{from, to} {
-		if err := s.requireUnprotected(c, o); err != nil {
+		if err := s.requireUnprotectedWrite(c, o); err != nil {
 			return err
 		}
 	}
@@ -694,7 +708,11 @@ func (s *Server) loadCredentials(c *call) error {
 	if err != nil {
 		return err
 	}
-	creds, err := s.vend(c, ns, o, result, c.who.writesData(o))
+	write, err := s.mayVendWrite(c, o)
+	if err != nil {
+		return err
+	}
+	creds, err := s.vend(c, ns, o, result, write)
 	if err != nil {
 		return err
 	}
@@ -751,6 +769,55 @@ func (s *Server) requireUnprotected(c *call, o auth.Object) error {
 			"which other engines would bypass; read it through Igloo's SQL or Flight SQL", o))
 	}
 	return nil
+}
+
+func (s *Server) protectedWriteCheck() func(context.Context, auth.User, auth.Object) (bool, error) {
+	if s.opts.ProtectedWrite != nil {
+		return s.opts.ProtectedWrite
+	}
+	return s.opts.Protected
+}
+
+// requireUnprotectedWrite refuses non-admins DDL or writes on schema or table
+// o when data policies, Igloo's internal schemas, clean rooms' result schema,
+// or clean-room confinement forbid writing to it here.
+func (s *Server) requireUnprotectedWrite(c *call, o auth.Object) error {
+	check := s.protectedWriteCheck()
+	if check == nil || c.who.admin() {
+		return nil
+	}
+	protected, err := check(c.ctx(), c.who.user, o)
+	if err != nil {
+		s.log.Warn("could not check write protection", "object", o.String(), "err", err)
+		return errorf(http.StatusServiceUnavailable, errUnavailable, "could not check the table's data policies; try again")
+	}
+	if protected {
+		if o.IsSchema() {
+			return c.who.deny(fmt.Sprintf("schema %s is protected (Igloo's own or clean rooms') and cannot be changed here", o.Schema))
+		}
+		return c.who.deny(fmt.Sprintf("table %s has data policies (masking or row access), is in a protected schema, or a clean room keeps it from writes; "+
+			"use Igloo's SQL or Flight SQL", o))
+	}
+	return nil
+}
+
+// mayVendWrite reports whether c may receive storage credentials that write
+// table o's files. Clean-room result tables readable by c still vend read-only
+// credentials so other engines cannot tamper with result files in storage.
+func (s *Server) mayVendWrite(c *call, o auth.Object) (bool, error) {
+	if !c.who.writesData(o) {
+		return false, nil
+	}
+	check := s.protectedWriteCheck()
+	if check == nil || c.who.admin() {
+		return true, nil
+	}
+	protected, err := check(c.ctx(), c.who.user, o)
+	if err != nil {
+		s.log.Warn("could not check write protection for credentials", "table", o.String(), "err", err)
+		return false, errorf(http.StatusServiceUnavailable, errUnavailable, "could not check the table's data policies; try again")
+	}
+	return !protected, nil
 }
 
 // recordOwner makes the caller the owner of the schema or table they
@@ -901,25 +968,54 @@ func upgradesFormat(req commitRequest) bool {
 	})
 }
 
+// validManifestListPath reports whether raw is a clean storage path without
+// query strings, fragments, percent-encoding, backslashes, or dot segments
+// ("." or "..") that could smuggle a path outside the table's location.
+func validManifestListPath(raw string) bool {
+	if strings.ContainsAny(raw, "?#%\\") {
+		return false
+	}
+	path := raw
+	if _, rest, ok := strings.Cut(raw, "://"); ok {
+		path = rest
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // checkManifestLists refuses a commit to table o that adds a snapshot
-// whose manifest list is not in the warehouse's storage: no engine could
+// whose manifest list is malformed, lies outside the table's location (or
+// the warehouse), or is not in the warehouse's storage: no engine could
 // read the snapshot, and erasure requests, which read every snapshot of
 // the tables they erase from, could not. A catalog takes such a snapshot
-// (Lakekeeper does); Igloo does not, so that no writer can make a table
-// unreadable to erasure. A table in the warehouse keeps its manifest lists
-// there, however their paths spell it; one elsewhere is not Igloo's to
-// check.
+// (Lakekeeper does); Igloo does not, so that no writer can point a table
+// at another table's files or make it unreadable to erasure.
 func (s *Server) checkManifestLists(c *call, ns []string, o auth.Object, req commitRequest) error {
-	if s.opts.Exists == nil || s.opts.StorageRoot == "" || !slices.ContainsFunc(req.Updates, func(u tableUpdate) bool {
-		return u.Action == "add-snapshot" && u.Snapshot != nil
+	if !slices.ContainsFunc(req.Updates, func(u tableUpdate) bool {
+		return u.Action == "add-snapshot" && u.Snapshot != nil && u.Snapshot.ManifestList != ""
 	}) {
 		return nil
 	}
-	root := deletefiles.Canonical(s.opts.StorageRoot) + "/"
+	var root string
+	if s.opts.StorageRoot != "" {
+		root = deletefiles.Canonical(s.opts.StorageRoot) + "/"
+	}
+	var tableLoc string
 	inWarehouse := false
-	if r, err := s.cat.call(c.ctx(), http.MethodGet, tablePathOf(ns, o.Table), nil, nil); err == nil {
-		if t, err := parseLoadResult(r.body); err == nil {
-			inWarehouse = strings.HasPrefix(deletefiles.Canonical(t.location)+"/", root)
+	r, err := s.cat.call(c.ctx(), http.MethodGet, tablePathOf(ns, o.Table), nil, nil)
+	if err != nil {
+		var api *apiError
+		if !errors.As(err, &api) || api.status != http.StatusNotFound {
+			return err
+		}
+	} else if t, err := parseLoadResult(r.body); err == nil && t.location != "" {
+		tableLoc = deletefiles.Canonical(t.location) + "/"
+		if root != "" {
+			inWarehouse = strings.HasPrefix(tableLoc, root)
 		}
 	}
 	for _, u := range req.Updates {
@@ -927,12 +1023,27 @@ func (s *Server) checkManifestLists(c *call, ns []string, o auth.Object, req com
 		if u.Action != "add-snapshot" || u.Snapshot == nil || u.Snapshot.ManifestList == "" {
 			continue
 		}
+		if !validManifestListPath(u.Snapshot.ManifestList) {
+			return errorf(http.StatusBadRequest, errBadRequest, "snapshot %d's manifest list %s is malformed: "+
+				"it may not contain ?, #, %%, \\, or . / .. path segments", u.Snapshot.ID, u.Snapshot.ManifestList)
+		}
 		list := deletefiles.Canonical(u.Snapshot.ManifestList)
-		if !strings.HasPrefix(list, root) {
+		if root != "" && !strings.HasPrefix(list, root) {
 			if inWarehouse {
 				return errorf(http.StatusBadRequest, errBadRequest, "snapshot %d's manifest list %s is outside the warehouse, "+
 					"which holds the table's files: write it under the table's location", u.Snapshot.ID, u.Snapshot.ManifestList)
 			}
+			if tableLoc != "" && !strings.HasPrefix(list, tableLoc) {
+				return errorf(http.StatusBadRequest, errBadRequest, "snapshot %d's manifest list %s is outside the table's location: "+
+					"write it under the table's location", u.Snapshot.ID, u.Snapshot.ManifestList)
+			}
+			continue
+		}
+		if tableLoc != "" && !strings.HasPrefix(list, tableLoc) {
+			return errorf(http.StatusBadRequest, errBadRequest, "snapshot %d's manifest list %s is outside the table's location: "+
+				"write it under the table's location", u.Snapshot.ID, u.Snapshot.ManifestList)
+		}
+		if s.opts.Exists == nil || root == "" {
 			continue
 		}
 		// As the warehouse's storage spells it.

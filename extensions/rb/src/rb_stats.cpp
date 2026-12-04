@@ -88,6 +88,8 @@ static void SetCounts(DataChunk &args, ExpressionState &state, Vector &result) {
 
 //! A scan that reports counts: its table function's own statistics, and the counts by column.
 struct CountedScan {
+	ClientContext *owner = nullptr;
+	uint64_t seq = 0;
 	table_statistics_t statistics = nullptr;
 	table_statistics_extended_t statistics_extended = nullptr;
 	vector<idx_t> counts;
@@ -96,6 +98,7 @@ struct CountedScan {
 
 //! The scans that report counts, by their bind data, which is theirs alone while their statement is planned.
 static mutex scans_lock;
+static uint64_t next_scan_seq = 0;
 static unordered_map<const FunctionData *, CountedScan> scans;
 
 static unique_ptr<BaseStatistics> Statistics(ClientContext &context, TableFunctionGetStatisticsInput &input) {
@@ -103,7 +106,7 @@ static unique_ptr<BaseStatistics> Statistics(ClientContext &context, TableFuncti
 	{
 		lock_guard<mutex> guard(scans_lock);
 		auto it = scans.find(input.bind_data.get());
-		if (it == scans.end()) {
+		if (it == scans.end() || it->second.owner != &context) {
 			// A copy the optimizer made of a scan, with bind data of its own: as the scan of a table of many files
 			// DuckDB-Iceberg reports nothing.
 			return nullptr;
@@ -127,16 +130,34 @@ static unique_ptr<BaseStatistics> Statistics(ClientContext &context, TableFuncti
 	return stats;
 }
 
-//! The statement's scans that report counts, forgotten when it ends.
+//! The statement's scans that report counts, forgotten when optimization or the query or context ends.
 struct CountedScans : public ClientContextState {
-	vector<const FunctionData *> mine;
+	ClientContext *owner;
+	vector<pair<const FunctionData *, uint64_t>> mine;
 
-	void QueryEnd() override {
+	explicit CountedScans(ClientContext &context) : owner(&context) {
+	}
+
+	~CountedScans() override {
+		Clear();
+	}
+
+	void Clear() {
+		if (mine.empty()) {
+			return;
+		}
 		lock_guard<mutex> guard(scans_lock);
-		for (auto data : mine) {
-			scans.erase(data);
+		for (auto &entry : mine) {
+			auto it = scans.find(entry.first);
+			if (it != scans.end() && it->second.owner == owner && it->second.seq == entry.second) {
+				scans.erase(it);
+			}
 		}
 		mine.clear();
+	}
+
+	void QueryEnd() override {
+		Clear();
 	}
 };
 
@@ -169,14 +190,18 @@ static void Count(ClientContext &context, LogicalOperator &op, DistinctCounts &c
 			}
 		}
 	}
+	scan.owner = &context;
 	scan.types = get.returned_types;
 	scan.statistics = get.function.statistics;
 	scan.statistics_extended = get.function.statistics_extended;
+	uint64_t seq;
 	{
 		lock_guard<mutex> guard(scans_lock);
+		seq = ++next_scan_seq;
+		scan.seq = seq;
 		scans[get.bind_data.get()] = std::move(scan);
 	}
-	state.mine.push_back(get.bind_data.get());
+	state.mine.emplace_back(get.bind_data.get(), seq);
 	get.function.statistics = nullptr;
 	get.function.statistics_extended = Statistics;
 }
@@ -185,6 +210,9 @@ static void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperat
 	if (!plan) {
 		return;
 	}
+	if (auto existing = input.context.registered_state->Get<CountedScans>("igloo_counted_scans")) {
+		existing->Clear();
+	}
 	auto counts = CountsOf(input.context);
 	{
 		lock_guard<mutex> guard(counts->lock);
@@ -192,8 +220,14 @@ static void PreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperat
 			return;
 		}
 	}
-	auto state = input.context.registered_state->GetOrCreate<CountedScans>("igloo_counted_scans");
+	auto state = input.context.registered_state->GetOrCreate<CountedScans>("igloo_counted_scans", input.context);
 	Count(input.context, *plan, *counts, *state);
+}
+
+static void PostOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (auto state = input.context.registered_state->Get<CountedScans>("igloo_counted_scans")) {
+		state->Clear();
+	}
 }
 
 void RegisterStats(ExtensionLoader &loader, DBConfig &config) {
@@ -202,6 +236,7 @@ void RegisterStats(ExtensionLoader &loader, DBConfig &config) {
 	loader.RegisterFunction(set);
 	OptimizerExtension extension;
 	extension.pre_optimize_function = PreOptimize;
+	extension.optimize_function = PostOptimize;
 	OptimizerExtension::Register(config, std::move(extension));
 }
 

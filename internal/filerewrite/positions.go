@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -16,6 +17,8 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+
+	"github.com/akkio-inc/igloo/internal/deletefiles"
 )
 
 // Position deletes a file at a time.
@@ -183,12 +186,13 @@ func dropPositions(ctx context.Context, mem memory.Allocator, rec arrow.RecordBa
 // and without repeats, reading only the row groups whose range of paths
 // holds path.
 func filePositions(ctx context.Context, fs iceio.IO, deletes []iceberg.DataFile, path string, mem memory.Allocator) ([]int64, error) {
+	want := deletefiles.Canonical(path)
 	var out []int64
 	for _, d := range deletes {
-		if ref := d.ReferencedDataFile(); ref != nil && *ref != path {
+		if ref := d.ReferencedDataFile(); ref != nil && deletefiles.Canonical(*ref) != want {
 			continue
 		}
-		pos, err := deletePositions(ctx, fs, d.FilePath(), path, mem)
+		pos, err := deletePositions(ctx, fs, d.FilePath(), path, want, mem)
 		if err != nil {
 			return nil, fmt.Errorf("read the deletes %s: %w", d.FilePath(), err)
 		}
@@ -198,7 +202,7 @@ func filePositions(ctx context.Context, fs iceio.IO, deletes []iceberg.DataFile,
 	return slices.Compact(out), nil
 }
 
-func deletePositions(ctx context.Context, fs iceio.IO, deletes, path string, mem memory.Allocator) ([]int64, error) {
+func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want string, mem memory.Allocator) ([]int64, error) {
 	f, err := fs.Open(deletes)
 	if err != nil {
 		return nil, err
@@ -241,7 +245,7 @@ func deletePositions(ctx context.Context, fs iceio.IO, deletes, path string, mem
 			return nil, fmt.Errorf("positions as %s", poss.DataType())
 		}
 		for r := 0; r < int(rec.NumRows()); r++ {
-			if stringAt(paths, r) == path {
+			if deletefiles.Canonical(stringAt(paths, r)) == want {
 				out = append(out, pos.Value(r))
 			}
 		}
@@ -250,7 +254,9 @@ func deletePositions(ctx context.Context, fs iceio.IO, deletes, path string, mem
 }
 
 // mayHold reports whether a row group's statistics leave room for path in
-// its file_path column; without statistics, it may.
+// its file_path column; without statistics, or when scheme/prefix forms or
+// non-canonical spellings could differ from path, it conservatively returns
+// true so canonical matches are never pruned.
 func mayHold(rg *metadata.RowGroupMetaData, col int, path string) bool {
 	cc, err := rg.ColumnChunk(col)
 	if err != nil {
@@ -268,7 +274,54 @@ func mayHold(rg *metadata.RowGroupMetaData, col int, path string) bool {
 	if !ok {
 		return true
 	}
-	return string(bs.Min()) <= path && path <= string(bs.Max())
+	lo, hi := string(bs.Min()), string(bs.Max())
+	prefix := uriPrefix(path)
+	if uriPrefix(lo) != prefix || uriPrefix(hi) != prefix {
+		return true
+	}
+	if hasNonCanonicalChars(lo, prefix) || hasNonCanonicalChars(hi, prefix) || hasNonCanonicalChars(path, prefix) {
+		return true
+	}
+	return lo <= path && path <= hi
+}
+
+// uriPrefix returns the scheme/authority prefix that deletefiles.Canonical
+// strips (or "" for bare paths), so mayHold only prunes row groups whose
+// min and max share path's exact URI prefix form.
+func uriPrefix(p string) string {
+	scheme, rest, ok := strings.Cut(p, "://")
+	if !ok {
+		return ""
+	}
+	if strings.EqualFold(scheme, "file") {
+		if strings.HasPrefix(rest, "localhost/") {
+			return scheme + "://localhost/"
+		}
+		if strings.HasPrefix(rest, "/") {
+			return scheme + ":///"
+		}
+	}
+	return scheme + "://"
+}
+
+// hasNonCanonicalChars reports whether s (after prefix) contains escapes,
+// doubled/trailing slashes, or characters that another engine may percent-encode
+// (such as spaces or '=' in Hive partition paths), in which case raw byte bounds
+// cannot safely prune against deletefiles.Canonical equality.
+func hasNonCanonicalChars(s, prefix string) bool {
+	rest := strings.TrimPrefix(s, prefix)
+	if strings.Contains(rest, "%") || strings.Contains(rest, "//") || strings.HasSuffix(rest, "/") {
+		return true
+	}
+	for i := range len(rest) {
+		c := rest[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '-' || c == '_' || c == '.' || c == '~' {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func stringAt(a arrow.Array, i int) string {

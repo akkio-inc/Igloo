@@ -653,11 +653,27 @@ func foldOne(n jnode) jnode {
 	case "COMPARISON":
 		l, r := nodeOf(n, "left"), nodeOf(n, "right")
 		if l != nil && r != nil && isConstant(l) && isConstant(r) {
+			op := typeOf(n)
 			a, b := constValue(l), constValue(r)
+			switch op {
+			case "COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM":
+				if a == nil || b == nil {
+					distinct := (a == nil) != (b == nil)
+					return boolConst(distinct == (op == "COMPARE_DISTINCT_FROM"))
+				}
+				cmpOp := "COMPARE_NOTEQUAL"
+				if op == "COMPARE_NOT_DISTINCT_FROM" {
+					cmpOp = "COMPARE_EQUAL"
+				}
+				if v, ok := compareConst(cmpOp, a, b); ok {
+					return boolConst(v)
+				}
+				return n
+			}
 			if a == nil || b == nil {
 				return nullConst()
 			}
-			if v, ok := compareConst(typeOf(n), a, b); ok {
+			if v, ok := compareConst(op, a, b); ok {
 				return boolConst(v)
 			}
 		}

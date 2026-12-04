@@ -12,7 +12,7 @@ price_per_credit = 3.00
 # many on AWS. run.py records each run's generation; runs without one
 # (before it did) were Gen1.
 generation_factor = { "1" = 1.0, "2" = 1.35 }
-credits_per_hour = { XS = 1, S = 2, M = 4, L = 8, XL = 16, "2XL" = 32, "3XL" = 64, "4XL" = 128 }
+credits_per_hour = { XS = 1, S = 2, M = 4, L = 8, XL = 16, "2XL" = 32, "3XL" = 64, "4XL" = 128, "5XL" = 256, "6XL" = 512 }
 # Billing: per second, with a 60-second minimum each time a warehouse
 # resumes; it then runs until AUTO_SUSPEND seconds of idleness (60 is the
 # lowest useful setting, 600 the default).

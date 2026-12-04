@@ -783,36 +783,36 @@ func (e *execution) stage(ctx context.Context, s *Stage) error {
 	}
 	// run runs piece p, first on worker first; a whole task whose worker is lost
 	// while it runs it runs as smaller tasks on the others instead.
-	var run func(p piece, first, round int) ([]ranPiece, error)
-	run = func(p piece, first, round int) ([]ranPiece, error) {
+	var run func(ctx context.Context, p piece, first, round int) ([]ranPiece, error)
+	run = func(ctx context.Context, p piece, first, round int) ([]ranPiece, error) {
 		task, bytes := request(p, round)
 		task.splittable = !p.split() && units(p.i) > 1
-		w, head, err := e.dispatchPlaced(tctx, task, first, outOf(p), sp)
+		w, head, err := e.dispatchPlaced(ctx, task, first, outOf(p), sp)
 		// A worker lost with files the task reads: once what they held is
 		// written again, the task runs on what is there now (see repair).
 		rounds := round
-		for err != nil && rounds < round+repairRounds && e.repair(tctx, err) {
+		for err != nil && rounds < round+repairRounds && e.repair(ctx, err) {
 			rounds++
 			task, bytes = request(p, rounds)
 			task.splittable = !p.split() && units(p.i) > 1
-			w, head, err = e.dispatchPlaced(tctx, task, first, outOf(p), sp)
+			w, head, err = e.dispatchPlaced(ctx, task, first, outOf(p), sp)
 		}
 		var lost *taskLostError
-		if errors.As(err, &lost) && tctx.Err() == nil {
+		if errors.As(err, &lost) && ctx.Err() == nil {
 			k := min(units(p.i), e.usable())
 			if k < 2 {
 				// Not worth dividing after all: as one task, on the others.
 				task.splittable = false
-				w, head, err = e.dispatchPlaced(tctx, task, first+1, outOf(p), sp)
+				w, head, err = e.dispatchPlaced(ctx, task, first+1, outOf(p), sp)
 			} else {
 				e.co.log.Warn("a worker was lost while it ran a task; running the task as smaller ones on the others", "query", e.qid,
 					"stage", s.ID, "task", p.i, "worker", lost.worker, "tasks", k)
 				pieces := make([][]ranPiece, k)
-				pg, _ := errgroup.WithContext(tctx)
+				pg, pgctx := errgroup.WithContext(ctx)
 				for j := range k {
 					pg.Go(func() error {
 						var err error
-						pieces[j], err = run(piece{i: p.i, j: j, k: k}, first+1+j, rounds+1)
+						pieces[j], err = run(pgctx, piece{i: p.i, j: j, k: k}, first+1+j, rounds+1)
 						return err
 					})
 				}
@@ -833,7 +833,7 @@ func (e *execution) stage(ctx context.Context, s *Stage) error {
 			if owners != nil {
 				first = owners[i]
 			}
-			ran, err := run(wholeTask(i), first, 0)
+			ran, err := run(tctx, wholeTask(i), first, 0)
 			if err != nil && stopped.Load() && gctx.Err() == nil {
 				// Not needed: the tasks that ended sent enough rows.
 				return nil
@@ -898,11 +898,10 @@ func (e *execution) stage(ctx context.Context, s *Stage) error {
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	if res != nil && stopped.Load() {
-		// Only the files of the tasks that ended.
-		res.files = slices.DeleteFunc(res.files, func(f string) bool { return f == "" })
-	}
 	if res != nil {
+		// Drop slots left empty by early-stopped tasks or tasks that ran as
+		// split pieces and appended their outputs.
+		res.files = slices.DeleteFunc(res.files, func(f string) bool { return f == "" })
 		e.mu.Lock()
 		e.results[s.ID] = res
 		e.mu.Unlock()
@@ -957,38 +956,61 @@ func (e *execution) overfull() []string {
 	return out
 }
 
-// receivedLocked records the files a task wrote to x, its stage's exchange,
-// whose lock the caller holds (see receivedRan).
-func (e *execution) receivedLocked(x *exchangeRun, task *taskRequest, head *taskResult, w *worker) error {
-	x.rows += head.Rows
-	x.tasks++
-	if x.columns == nil {
-		x.columns = head.Columns
-	} else if !slices.Equal(x.columns, head.Columns) {
-		return fmt.Errorf("stages wrote different columns to the exchange of task %d", task.Task)
+// validateReceived validates the columns, file paths, partitions, and row
+// count of a task's exchange output without mutating the exchange.
+func (e *execution) validateReceived(cols []Column, task *taskRequest, head *taskResult, w *worker) ([]string, []Column, error) {
+	if cols == nil {
+		cols = head.Columns
+	} else if !slices.Equal(cols, head.Columns) {
+		return nil, nil, fmt.Errorf("stages wrote different columns to the exchange of task %d", task.Task)
 	}
+	paths := make([]string, len(head.Files))
 	var listed int64
-	for _, f := range head.Files {
+	for i, f := range head.Files {
 		path := f.Path
 		switch {
 		case f.Partition < 0 || f.Partition >= e.parts:
-			return fmt.Errorf("a worker wrote an unexpected file %s", f.Path)
+			return nil, nil, fmt.Errorf("a worker wrote an unexpected file %s", f.Path)
 		case strings.HasPrefix(f.Path, task.Shuffle+"/"):
 		case task.Local != "" && strings.HasPrefix(f.Path, task.Local+"/"):
 			// On the worker's disk: readers fetch it from there.
 			path = localRef(w.addr, f.Path, f.Size)
 		default:
-			return fmt.Errorf("a worker wrote an unexpected file %s", f.Path)
+			return nil, nil, fmt.Errorf("a worker wrote an unexpected file %s", f.Path)
 		}
-		x.files[f.Partition] = append(x.files[f.Partition], path)
-		x.partRows[f.Partition] += f.Rows
-		x.partBytes[f.Partition] += f.Size
-		x.bytes += f.Size
+		paths[i] = path
 		listed += f.Rows
 	}
 	if listed != head.Rows {
-		return fmt.Errorf("a worker listed files of %d rows for the %d task %d wrote", listed, head.Rows, task.Task)
+		return nil, nil, fmt.Errorf("a worker listed files of %d rows for the %d task %d wrote", listed, head.Rows, task.Task)
 	}
+	return paths, cols, nil
+}
+
+// applyReceivedLocked records a validated task output into x, whose lock the
+// caller holds.
+func (e *execution) applyReceivedLocked(x *exchangeRun, head *taskResult, paths []string, cols []Column) {
+	x.rows += head.Rows
+	x.tasks++
+	if x.columns == nil {
+		x.columns = cols
+	}
+	for i, f := range head.Files {
+		x.files[f.Partition] = append(x.files[f.Partition], paths[i])
+		x.partRows[f.Partition] += f.Rows
+		x.partBytes[f.Partition] += f.Size
+		x.bytes += f.Size
+	}
+}
+
+// receivedLocked records the files a task wrote to x, its stage's exchange,
+// whose lock the caller holds (see receivedRan).
+func (e *execution) receivedLocked(x *exchangeRun, task *taskRequest, head *taskResult, w *worker) error {
+	paths, cols, err := e.validateReceived(x.columns, task, head, w)
+	if err != nil {
+		return err
+	}
+	e.applyReceivedLocked(x, head, paths, cols)
 	return nil
 }
 

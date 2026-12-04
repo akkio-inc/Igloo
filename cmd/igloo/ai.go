@@ -31,7 +31,7 @@ func openAI(ctx context.Context, cfg config.Config, users auth.Store, log *slog.
 		log.Warn("IGLOO_METADATA_DATABASE_URL is not set; AI integrations and the AI cache are kept in memory and lost on restart")
 		store = ai.NewMemoryStore()
 	}
-	guard := notify.NewGuard(cfg.AI.AllowHosts, nil)
+	guard := notify.NewGuardWith("AI requests", "IGLOO_AI_ALLOW_HOSTS", cfg.AI.AllowHosts, nil)
 	return ai.NewRuntime(ai.Options{
 		Store:          store,
 		Dial:           guard.DialContext,

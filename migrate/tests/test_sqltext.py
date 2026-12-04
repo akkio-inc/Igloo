@@ -104,6 +104,67 @@ class RenameTest(unittest.TestCase):
     def test_nothing_to_rename(self):
         self.assertEqual(sqltext.rename_tables("SELECT 1", "snowflake", {}), "SELECT 1")
 
+    def test_non_reserved_keywords_as_schema_and_table_names(self):
+        sql = "SELECT * FROM SHOP.STAGE.ORDERS JOIN PROD.DATE.COMMENT c ON 1 = 1 JOIN SCHEMA.FORMAT.TIME t ON 1 = 1"
+        out = sqltext.rename_tables(sql, "snowflake", {
+            ("shop", "stage", "orders"): "lake.stage.orders",
+            ("prod", "date", "comment"): "lake.date.comment",
+            ("schema", "format", "time"): "lake.format.time",
+        })
+        self.assertEqual(
+            out,
+            "SELECT * FROM lake.stage.orders JOIN lake.date.comment c ON 1 = 1 JOIN lake.format.time t ON 1 = 1",
+        )
+        # Standalone keyword table names in table positions, without touching columns, typed literals, or EXTRACT.
+        sql2 = "SELECT date, DATE '2026-01-01', EXTRACT(YEAR FROM date), usage, data FROM date JOIN usage ON 1 = 1, stage"
+        out2 = sqltext.rename_tables(sql2, "snowflake", {
+            ("date",): "lake.s.date",
+            ("usage",): "lake.s.usage",
+            ("stage",): "lake.s.stage",
+        })
+        self.assertEqual(
+            out2,
+            "SELECT date, DATE '2026-01-01', EXTRACT(YEAR FROM date), usage, data "
+            "FROM lake.s.date JOIN lake.s.usage ON 1 = 1, lake.s.stage",
+        )
+
+    def test_aliases_ctes_and_alias_col_qualifiers_are_not_renamed(self):
+        # Explicit and implicit aliases must not be renamed, nor their alias.col qualifiers turned into 4-part refs.
+        sql = "SELECT orders.id, a AS orders FROM orders AS orders"
+        out = sqltext.rename_tables(sql, "snowflake", {("orders",): "lake.s.orders_v2"})
+        self.assertEqual(out, "SELECT orders.id, a AS orders FROM lake.s.orders_v2 AS orders")
+
+        sql_imp = "SELECT orders.id FROM orders orders"
+        out_imp = sqltext.rename_tables(sql_imp, "snowflake", {("orders",): "lake.s.orders_v2"})
+        self.assertEqual(out_imp, "SELECT orders.id FROM lake.s.orders_v2 orders")
+
+        # Alias colliding with another table in the same query.
+        sql_other = "SELECT orders.id FROM other AS orders JOIN orders o ON o.id = orders.id"
+        out_other = sqltext.rename_tables(sql_other, "snowflake", {("orders",): "lake.s.orders_v2"})
+        self.assertEqual(out_other, "SELECT orders.id FROM other AS orders JOIN lake.s.orders_v2 o ON o.id = orders.id")
+
+        # Subquery alias.
+        sql_sub = "SELECT orders.id FROM (SELECT id FROM orders) orders"
+        out_sub = sqltext.rename_tables(sql_sub, "snowflake", {("orders",): "lake.s.orders_v2"})
+        self.assertEqual(out_sub, "SELECT orders.id FROM (SELECT id FROM lake.s.orders_v2) orders")
+
+        # 2-part alias.col must not be mistaken for a 2-part schema.table rename.
+        sql_2p = "SELECT a.b FROM other AS a JOIN a.b t ON t.id = a.b"
+        out_2p = sqltext.rename_tables(sql_2p, "snowflake", {("a", "b"): "lake.a.b"})
+        self.assertEqual(out_2p, "SELECT a.b FROM other AS a JOIN lake.a.b t ON t.id = a.b")
+
+        # CTE definitions and CTE references stay untouched while qualified base tables inside CTEs still rename.
+        sql_cte = "WITH orders AS (SELECT * FROM shop.sales.orders), stage AS (SELECT 1 AS id) SELECT orders.id FROM orders JOIN stage ON 1 = 1"
+        out_cte = sqltext.rename_tables(sql_cte, "snowflake", {
+            ("shop", "sales", "orders"): "lake.sales.orders",
+            ("orders",): "lake.sales.orders",
+            ("stage",): "lake.sales.stage",
+        })
+        self.assertEqual(
+            out_cte,
+            "WITH orders AS (SELECT * FROM lake.sales.orders), stage AS (SELECT 1 AS id) SELECT orders.id FROM orders JOIN stage ON 1 = 1",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

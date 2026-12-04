@@ -15,8 +15,8 @@ resource "kubernetes_namespace_v1" "igloo" {
     name = var.namespace
     labels = {
       "app.kubernetes.io/part-of" = "igloo"
-      # Reject privileged pods; report anything short of the restricted profile.
-      "pod-security.kubernetes.io/enforce" = "baseline"
+      # Enforce the restricted Pod Security Standard for all pods in the namespace.
+      "pod-security.kubernetes.io/enforce" = "restricted"
       "pod-security.kubernetes.io/warn"    = "restricted"
       "pod-security.kubernetes.io/audit"   = "restricted"
     }

@@ -835,9 +835,10 @@ func (s *Service) Run(ctx context.Context, a Actor, room, template string, value
 		run.Status, run.Columns, run.Result = RunSucceeded, out.Columns, out.Rows
 		run.Rows, run.Truncated = int64(len(out.Rows)), out.Truncated
 	case errors.As(err, &refused):
-		run.Status, run.Error = RunRefused, err.Error()
+		run.Status, run.Error = RunRefused, refused.Error()
 	default:
-		run.Status, run.Error = RunFailed, err.Error()
+		s.log.Warn("clean room run failed", "room", room, "run", run.ID, "template", t.Name, "err", err)
+		run.Status, run.Error = RunFailed, classifyRunError(err)
 	}
 	if ferr := s.store.FinishRun(context.WithoutCancel(ctx), run); ferr != nil {
 		s.log.Warn("could not record the end of a run", "room", room, "run", run.ID, "err", ferr)
@@ -847,12 +848,83 @@ func (s *Service) Run(ctx context.Context, a Actor, room, template string, value
 	return run, err
 }
 
+const (
+	errRunTimedOut     = "the run timed out"
+	errRunCanceled     = "the run was canceled"
+	errRunInvalidParam = "invalid parameter value"
+	errRunDatasetStale = "a dataset's source changed since it was added; replace the dataset and re-approve"
+	errRunFailed       = "the run failed; try again or ask the room's host"
+)
+
+// classifyRunError maps an execution error to a safe, classified message
+// before persisting it to run history, so raw DuckDB, storage or metadata
+// database errors are never recorded or exposed to collaborators.
+func classifyRunError(err error) string {
+	var refused *RefusedError
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &refused):
+		return refused.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		return errRunTimedOut
+	case errors.Is(err, context.Canceled):
+		return errRunCanceled
+	case IsInvalid(err):
+		return errRunInvalidParam
+	case IsDenied(err):
+		return err.Error()
+	case IsBudget(err):
+		return err.Error()
+	case errors.Is(err, ErrUnavailable):
+		return ErrUnavailable.Error()
+	case strings.Contains(err.Error(), "is not what it was when it was added"):
+		return errRunDatasetStale
+	case strings.Contains(strings.ToLower(err.Error()), "conversion error"):
+		return errRunInvalidParam
+	default:
+		return errRunFailed
+	}
+}
+
+// sanitizeRunError ensures any stored run error returned to callers (including
+// rows persisted before classifyRunError existed) is a known safe message
+// rather than a raw internal DuckDB or system error.
+func sanitizeRunError(status, msg string) string {
+	if msg == "" {
+		return ""
+	}
+	switch status {
+	case RunRefused:
+		if msg == Unfinished.Error() || strings.HasPrefix(msg, "these parameter values keep fewer than ") {
+			return msg
+		}
+		return Unfinished.Error()
+	case RunFailed:
+		switch msg {
+		case errRunTimedOut, errRunCanceled, errRunInvalidParam, errRunDatasetStale, ErrUnavailable.Error(), errRunFailed:
+			return msg
+		default:
+			return errRunFailed
+		}
+	default:
+		return ""
+	}
+}
+
 // Runs lists a room's runs, newest first, without results.
 func (s *Service) Runs(ctx context.Context, a Actor, room string, limit int) ([]Run, error) {
 	if _, _, err := s.room(ctx, a, room); err != nil {
 		return nil, err
 	}
-	return s.store.Runs(ctx, room, limit)
+	runs, err := s.store.Runs(ctx, room, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range runs {
+		runs[i].Error = sanitizeRunError(runs[i].Status, runs[i].Error)
+	}
+	return runs, nil
 }
 
 // RunResult returns a run, with its result when the actor acts for its
@@ -866,6 +938,7 @@ func (s *Service) RunResult(ctx context.Context, a Actor, room string, id int64)
 	if err != nil {
 		return nil, err
 	}
+	r.Error = sanitizeRunError(r.Status, r.Error)
 	if c, ok := find(cols, r.Requester); !ok || !a.member(c) {
 		r.Columns, r.Result = nil, nil
 	}

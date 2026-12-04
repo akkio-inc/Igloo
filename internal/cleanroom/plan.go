@@ -329,6 +329,12 @@ func (p *Parser) plan(ctx context.Context, a *analysis, dbs Databases, params []
 		if err != nil {
 			return nil, err
 		}
+		var where node
+		if static := a.static[r.alias]; len(static) > 0 {
+			if where, err = p.and(ctx, static); err != nil {
+				return nil, err
+			}
+		}
 		stmt := clone(a.stmt)
 		root := obj(stmt["node"])
 		var table node
@@ -356,7 +362,7 @@ func (p *Parser) plan(ctx context.Context, a *analysis, dbs Databases, params []
 			items = append(items, total, kept)
 			pl.Checks = append(pl.Checks, CheckColumn{Dataset: r.dataset, Alias: r.alias, Column: col, Threshold: r.dataset.Policy.Threshold})
 		}
-		root["from_table"], root["select_list"], root["where_clause"] = table, items, nil
+		root["from_table"], root["select_list"], root["where_clause"] = table, items, where
 		root["group_expressions"], root["group_sets"], root["modifiers"] = []any{}, []any{}, []any{}
 		root["aggregate_handling"] = "STANDARD_HANDLING"
 		check, err := finish(stmt)

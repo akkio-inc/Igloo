@@ -548,6 +548,12 @@ func (f *Forecaster) normalize(s *series) {
 		}
 	}
 	st.Points = len(obs)
+	if len(obs) == 0 {
+		st.Scale = 1
+		st.Naive = true
+		s.r = make([]float64, len(s.y))
+		return
+	}
 	st.Last = obs[len(obs)-1]
 	var absSum float64
 	for _, v := range obs {
@@ -915,15 +921,19 @@ func bits(h int) int {
 
 // sigma is the spread of a forecast h steps ahead, in a series' scale.
 func (f *Forecaster) sigma(h int) float64 {
-	if len(f.Sigma) == 0 {
+	return sigmaAt(f.Sigma, h)
+}
+
+func sigmaAt(sigma []float64, h int) float64 {
+	if len(sigma) == 0 {
 		return 0
 	}
 	b := horizonBucket(h)
-	if b < len(f.Sigma) {
-		return f.Sigma[b]
+	if b < len(sigma) {
+		return sigma[b]
 	}
-	last := len(f.Sigma) - 1
-	return f.Sigma[last] * math.Sqrt(float64(h)/float64(int(1)<<last))
+	last := len(sigma) - 1
+	return sigma[last] * math.Sqrt(float64(h)/float64(int(1)<<last))
 }
 
 // dropOutliers marks the steps far from the model's in-sample fit as not
@@ -960,12 +970,39 @@ func (f *Forecaster) dropOutliers(all []*series) bool {
 	if sd == 0 {
 		return false
 	}
-	dropped := false
+	known := make(map[*series]int, len(all))
+	for _, s := range all {
+		for _, ok := range s.known {
+			if ok {
+				known[s]++
+			}
+		}
+	}
+	var cands []miss
 	for _, e := range errs {
 		if math.Abs(e.e) > 5*sd {
-			e.s.known[e.k] = false
-			dropped = true
+			cands = append(cands, e)
 		}
+	}
+	// Drop the largest residuals first while keeping at least two known
+	// observations per series so normalize never sees an empty slice.
+	slices.SortStableFunc(cands, func(a, b miss) int {
+		switch {
+		case math.Abs(a.e) > math.Abs(b.e):
+			return -1
+		case math.Abs(a.e) < math.Abs(b.e):
+			return 1
+		}
+		return 0
+	})
+	dropped := false
+	for _, e := range cands {
+		if known[e.s] <= 2 {
+			continue
+		}
+		e.s.known[e.k] = false
+		known[e.s]--
+		dropped = true
 	}
 	return dropped
 }
@@ -1086,7 +1123,7 @@ func (f *Forecaster) crossValidate(all []*series, cfg ForecastConfig) error {
 	}
 	for _, s := range all {
 		if rs := runs[s]; len(rs) > 0 {
-			f.Metrics = append(f.Metrics, f.seriesMetrics(s.st.Key, rs, interval))
+			f.Metrics = append(f.Metrics, seriesMetrics(s.st.Key, rs, f.Sigma, interval))
 		}
 	}
 	return nil
@@ -1111,12 +1148,12 @@ func metricNames(interval float64) []string {
 
 func round6(v float64) float64 { return math.Round(v*1e6) / 1e6 }
 
-// runMetrics computes a run's metrics, with intervals at interval.
-func (f *Forecaster) runMetrics(r *cvRun, interval float64) []float64 {
+// runMetrics computes a run's metrics, with intervals at interval using sigma.
+func runMetrics(r *cvRun, sigma []float64, interval float64) []float64 {
 	z := ml.NormalQuantile(0.5 + interval/2)
 	lo, hi := make([]float64, len(r.ys)), make([]float64, len(r.ys))
 	for i := range r.ys {
-		w := z * f.sigma(r.hs[i]) * r.scale
+		w := z * sigmaAt(sigma, r.hs[i]) * r.scale
 		lo[i], hi[i] = r.fs[i]-w, r.fs[i]+w
 	}
 	return []float64{ml.MAE(r.ys, r.fs), ml.MAPE(r.ys, r.fs), ml.MDA(r.prev, r.ys, r.fs), ml.MSE(r.ys, r.fs), ml.SMAPE(r.ys, r.fs),
@@ -1125,12 +1162,12 @@ func (f *Forecaster) runMetrics(r *cvRun, interval float64) []float64 {
 
 // seriesMetrics averages a series' runs, with their standard deviation
 // over the runs when there are several.
-func (f *Forecaster) seriesMetrics(key string, runs []*cvRun, interval float64) SeriesMetrics {
+func seriesMetrics(key string, runs []*cvRun, sigma []float64, interval float64) SeriesMetrics {
 	names := metricNames(interval)
 	m := SeriesMetrics{Key: key, Values: map[string]float64{}, StdDev: map[string]float64{}}
 	vals := make([][]float64, len(names))
 	for _, r := range runs {
-		for i, v := range f.runMetrics(r, interval) {
+		for i, v := range runMetrics(r, sigma, interval) {
 			vals[i] = append(vals[i], v)
 		}
 	}

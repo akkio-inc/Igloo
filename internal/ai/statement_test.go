@@ -633,3 +633,103 @@ func TestDryRun(t *testing.T) {
 		t.Errorf("dry run counted %+v", sp)
 	}
 }
+
+func TestBedrockTitanEmbedRespectsMaxCalls(t *testing.T) {
+	t.Parallel()
+	f := newFake(t, func(r fakeRequest) (int, any) {
+		if strings.Contains(r.Path, "titan-embed") {
+			return 200, map[string]any{"embedding": []float32{0.5, 0.5}, "inputTextTokenCount": 2}
+		}
+		texts := r.Body["texts"].([]any)
+		out := make([][]float32, len(texts))
+		for i := range texts {
+			out[i] = []float32{1, 0}
+		}
+		return 200, map[string]any{"embeddings": out}
+	})
+	rt := testRuntime(t, f, func(in *Integration) {
+		in.Provider = ProviderBedrock
+		in.Region = "us-east-1"
+		in.BaseURL = f.srv.URL
+		in.APIKey = ""
+		in.AWSAccessKeyID = "AKIDEXAMPLE"
+		in.AWSSecretAccessKey = "secret-example-key"
+		in.Models = map[string]string{
+			"titan":  "amazon.titan-embed-text-v2:0",
+			"cohere": "cohere.embed-english-v3",
+		}
+		in.DefaultModel = ""
+		in.Prices = nil
+	})
+
+	// 10 distinct texts on titan-embed with MaxCalls=3 must fail with ErrCap and
+	// send at most 3 HTTP requests (previously 10 texts bypassed MaxCalls via 64x batching).
+	s := begin(t, rt, func(o *StatementOptions) { o.MaxCalls = 3 })
+	rows := make([]row, 10)
+	for i := range rows {
+		rows[i] = row{"titan", fmt.Sprintf("text-%d", i), "{}"}
+	}
+	if _, err := s.Embed(rows); !errors.Is(err, ErrCap) {
+		t.Fatalf("titan embed over MaxCalls=3: got %v, want ErrCap", err)
+	}
+	if got := f.calls.Load(); got > 3 {
+		t.Errorf("titan embed sent %d HTTP calls under MaxCalls=3", got)
+	}
+
+	// Cohere still batches up to embedBatch in a single call.
+	f.calls.Store(0)
+	s2 := begin(t, rt, func(o *StatementOptions) { o.MaxCalls = 1 })
+	cohereRows := make([]row, 10)
+	for i := range cohereRows {
+		cohereRows[i] = row{"cohere", fmt.Sprintf("text-%d", i), "{}"}
+	}
+	if out, err := s2.Embed(cohereRows); err != nil || len(out) != 10 {
+		t.Fatalf("cohere embed batched: %d %v", len(out), err)
+	}
+	if got := f.calls.Load(); got != 1 {
+		t.Errorf("cohere embed sent %d HTTP calls for 10 texts, want 1", got)
+	}
+}
+
+func TestStatementFlightsBounded(t *testing.T) {
+	t.Parallel()
+	f := newFake(t, echo)
+	rt := testRuntime(t, f)
+	rt.opts.Cache = false
+
+	// Cap by entry count.
+	s := begin(t, rt)
+	s.maxFlights = 4
+	for i := range 12 {
+		if _, err := s.Complete(completeRows("m", fmt.Sprintf("item-%d", i)), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	gotEntries := len(s.flights)
+	gotLRU := s.flightLRU.Len()
+	s.mu.Unlock()
+	if gotEntries > 4 || gotLRU > 4 {
+		t.Errorf("flights retained %d entries (lru %d), want <= 4", gotEntries, gotLRU)
+	}
+
+	// Cap by byte size: entries larger than maxFlightBytes still deliver their
+	// value to waiters without staying retained in s.flights.
+	s2 := begin(t, rt)
+	s2.maxFlightBytes = 128
+	bigPrompt := strings.Repeat("x", 300)
+	out, err := s2.Complete(completeRows("m", bigPrompt, bigPrompt), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[0] != "echo: "+bigPrompt || out[1] != "echo: "+bigPrompt {
+		t.Fatalf("unexpected oversized result lengths: %d, %d", len(fmt.Sprint(out[0])), len(fmt.Sprint(out[1])))
+	}
+	s2.mu.Lock()
+	remaining := len(s2.flights)
+	remainingBytes := s2.flightBytes
+	s2.mu.Unlock()
+	if remaining != 0 || remainingBytes != 0 {
+		t.Errorf("oversized flight retained: %d entries, %d bytes", remaining, remainingBytes)
+	}
+}

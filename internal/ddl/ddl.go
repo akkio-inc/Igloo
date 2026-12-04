@@ -37,10 +37,11 @@ import (
 	"github.com/akkio-inc/igloo/internal/snowflake"
 )
 
+// syncInterval is how often a replica picks up views that other
+// replicas created, replaced or dropped.
+var syncInterval = 30 * time.Second
+
 const (
-	// syncInterval is how often a replica picks up views that other
-	// replicas created, replaced or dropped.
-	syncInterval = 30 * time.Second
 	// metadataTTL is how old the comments, columns and table sizes that
 	// the catalog functions list may be.
 	metadataTTL = 30 * time.Second
@@ -175,15 +176,10 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			// Polling lists the catalog's views and binds their bodies, which
-			// reads and fills in its in-memory set of tables; hold the
-			// exclusive side so nothing else reaches the set on this instance
-			// while it does (see engine.Engine.CatalogLock). A statement's own
-			// SyncViews takes this lock at the pgwire layer, so sync itself
-			// does not.
-			release := m.eng.CatalogLock()
-			_, err := m.PollViews(ctx)
-			release()
+			// Fetch the catalog's views before acquiring the exclusive catalog
+			// lock, and take the lock only when local DuckDB views actually
+			// need to be synced.
+			_, err := m.poll(ctx)
 			if err != nil && ctx.Err() == nil {
 				m.log.Warn("could not sync views", "err", err)
 			}
@@ -238,6 +234,72 @@ func (m *Manager) PollViews(ctx context.Context) (changed bool, err error) {
 	return m.sync(ctx, false)
 }
 
+// poll lists the catalog's views without holding the exclusive catalog lock
+// and acquires it only when the local DuckDB view copies need to be updated.
+func (m *Manager) poll(ctx context.Context) (changed bool, err error) {
+	defs, this, since, err := m.fetchViews(ctx)
+	if err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	if this < m.applied {
+		m.mu.Unlock()
+		return false, nil
+	}
+	if !m.needsSyncLocked(defs, since) {
+		m.applied = this
+		for k, n := range m.edited {
+			if n <= since {
+				delete(m.edited, k)
+			}
+		}
+		m.mu.Unlock()
+		return false, nil
+	}
+	m.mu.Unlock()
+
+	release := m.eng.CatalogLock()
+	defer release()
+	return m.applyViews(ctx, defs, this, since, false)
+}
+
+func (m *Manager) fetchViews(ctx context.Context) (defs []catalog.View, this, since uint64, err error) {
+	m.mu.Lock()
+	m.syncs++
+	this, since = m.syncs, m.edits
+	m.mu.Unlock()
+	defs, err = m.cat.DuckDBViews(ctx)
+	return defs, this, since, err
+}
+
+func (m *Manager) needsSyncLocked(defs []catalog.View, since uint64) bool {
+	listed := func(k key) bool { return m.edited[k] <= since }
+	want := make(map[key]catalog.View, len(defs))
+	for _, v := range defs {
+		want[keyOf(v.Schema, v.Name)] = v
+	}
+	for k := range m.views {
+		if _, ok := want[k]; !ok && listed(k) {
+			return true
+		}
+	}
+	for k := range m.failed {
+		if _, ok := want[k]; !ok && listed(k) {
+			return true
+		}
+	}
+	for k, v := range want {
+		if !listed(k) {
+			continue
+		}
+		_, failed := m.failed[k]
+		if cur, ok := m.views[k]; !ok || failed || cur.Version != v.Version || cur.SQL != v.SQL {
+			return true
+		}
+	}
+	return false
+}
+
 // sync is SyncViews, or PollViews without checkLocal.
 //
 // Listing the catalog's views takes a while, and is done without holding
@@ -250,14 +312,14 @@ func (m *Manager) PollViews(ctx context.Context) (changed bool, err error) {
 // sync to look at again. And a list is not applied at all once a sync that
 // began later has applied its own.
 func (m *Manager) sync(ctx context.Context, checkLocal bool) (changed bool, err error) {
-	m.mu.Lock()
-	m.syncs++
-	this, since := m.syncs, m.edits
-	m.mu.Unlock()
-	defs, err := m.cat.DuckDBViews(ctx)
+	defs, this, since, err := m.fetchViews(ctx)
 	if err != nil {
 		return false, err
 	}
+	return m.applyViews(ctx, defs, this, since, checkLocal)
+}
+
+func (m *Manager) applyViews(ctx context.Context, defs []catalog.View, this, since uint64, checkLocal bool) (changed bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if this < m.applied {

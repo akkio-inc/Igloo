@@ -83,6 +83,14 @@ func TrainALS(r Ratings, users, items int, p ALSParams) (*ALS, ALSInfo, error) {
 	if len(r.User) == 0 {
 		return nil, info, errors.New("no ratings to train on")
 	}
+	if len(r.Item) != len(r.User) || len(r.Value) != len(r.User) {
+		return nil, info, errors.New("ratings columns must have the same length")
+	}
+	for _, v := range r.Value {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, info, errors.New("ratings must be finite numbers")
+		}
+	}
 	if p.Factors <= 0 {
 		p.Factors = 16
 	}
@@ -365,7 +373,7 @@ func cholSolve(A, b []float64, d int) ([]float64, bool) {
 				s -= L[i*d+k] * L[j*d+k]
 			}
 			if i == j {
-				if s <= 0 {
+				if !(s > 0) || math.IsInf(s, 0) {
 					return nil, false
 				}
 				L[i*d+i] = math.Sqrt(s)
@@ -389,6 +397,9 @@ func cholSolve(A, b []float64, d int) ([]float64, bool) {
 			s -= L[k*d+i] * x[k]
 		}
 		x[i] = s / L[i*d+i]
+		if math.IsNaN(x[i]) || math.IsInf(x[i], 0) {
+			return nil, false
+		}
 	}
 	return x, true
 }

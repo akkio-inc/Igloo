@@ -13,7 +13,6 @@ from __future__ import annotations
 import datetime as dt
 import os
 import pathlib
-import re
 import time
 
 from .. import compare, statements, workload
@@ -24,8 +23,9 @@ UNIT = "credits"
 
 # What ACCOUNT_USAGE.QUERY_HISTORY and INFORMATION_SCHEMA.QUERY_HISTORY()
 # call statuses; anything else (RUNNING, QUEUED, ...) has not finished.
+FINISHED_STATUSES = ("SUCCESS", "FAIL", "INCIDENT", "FAILED_WITH_ERROR", "FAILED_WITH_INCIDENT")
 SUCCESS = {"SUCCESS"}
-FAILED = {"FAIL", "INCIDENT", "FAILED_WITH_ERROR", "FAILED_WITH_INCIDENT"}
+FAILED = set(FINISHED_STATUSES[1:])
 
 # Source statement types for each class, to filter on the server where a
 # class maps onto Snowflake's types exactly.
@@ -102,8 +102,10 @@ def account_usage_sql(f: Filters, attribution: bool, access: bool) -> tuple[str,
     params: dict = {}
     ok = "q.execution_status = 'SUCCESS'"
     credits = "SUM(a.credits_attributed_compute)" if attribution else "NULL"
-    join = ("LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY a ON a.query_id = q.query_id"
+    join = ("LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY a ON a.query_id = q.query_id "
+            "AND a.start_time >= %(start)s::TIMESTAMP_TZ AND a.start_time < %(end)s::TIMESTAMP_TZ"
             if attribution else "")
+    statuses = ", ".join(f"'{s}'" for s in FINISHED_STATUSES)
     groups = f"""SELECT
   COALESCE(q.query_parameterized_hash, q.query_hash, SHA2(q.query_text)) AS key,
   q.database_name AS database, q.schema_name AS schema, q.query_type AS source_type,
@@ -123,7 +125,7 @@ def account_usage_sql(f: Filters, attribution: bool, access: bool) -> tuple[str,
   COUNT(*) OVER () AS all_groups, SUM(COUNT(*)) OVER () AS all_executions,
   SUM(SUM(q.total_elapsed_time)) OVER () AS all_elapsed_ms
 FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY q {join}
-WHERE {_filter_sql(f, params)} AND q.execution_status IN ('SUCCESS', 'FAIL', 'INCIDENT')
+WHERE {_filter_sql(f, params)} AND q.execution_status IN ({statuses})
 GROUP BY 1, 2, 3, 4
 ORDER BY elapsed_ms_total DESC
 LIMIT {int(f.max_groups)}"""
@@ -225,13 +227,45 @@ def objects_from_access_history(row: dict) -> tuple[list[str], list[str]]:
                        if isinstance(o, dict) and str(o.get("objectDomain", "")).lower() in ACCESS_DOMAINS
                        and o.get("objectName")})
     written = names(row.get("objects_modified"))
-    read = [n for n in names(row.get("direct_objects_accessed")) if n not in written]
+    accessed = names(row.get("direct_objects_accessed"))
+    stype = row.get("source_type") or row.get("query_type")
+    text = row.get("text") or row.get("query_text") or ""
+    is_ctas = (
+        (stype or "").upper().replace(" ", "_") == "CREATE_TABLE_AS_SELECT"
+        or (bool(text) and statements.classify(stype, text, DIALECT) == "CTAS")
+    )
+    read = accessed if is_ctas else [n for n in accessed if n not in written]
     return read, written
 
 
 def metering_rows_to_spend(rows: list[dict], source: str) -> Spend:
     by = {r["warehouse_name"]: float(r["credits"] or 0) for r in rows}
     return Spend(unit=UNIT, by_warehouse=by, total=sum(by.values()), source=source)
+
+
+_UNSET_NS = object()
+
+
+def _is_access_error(e: Exception) -> bool:
+    """Whether a Snowflake error means the role cannot read a view (missing
+    privileges, unknown object, or edition limit) rather than a timeout,
+    cancellation, or connection failure."""
+    text = str(e).lower()
+    sqlstate = str(getattr(e, "sqlstate", None) or "").upper()
+    errno = getattr(e, "errno", None)
+    if sqlstate == "57014" or errno == 604 or any(w in text for w in ("timeout", "timed out", "canceled", "cancelled")):
+        return False
+    if sqlstate in ("42501", "42S02") or errno in (2003, 2043, 3001):
+        return True
+    return any(phrase in text for phrase in (
+        "does not exist or not authorized",
+        "does not exist",
+        "not authorized",
+        "insufficient privileges",
+        "permission denied",
+        "access control",
+        "enterprise edition",
+    ))
 
 
 class Snowflake:
@@ -245,17 +279,25 @@ class Snowflake:
         self.timeout = timeout
         self.pricing = pricing
         self.meter: Meter | None = None
-        self._namespace = None
-        self.warehouse = self._warehouse_info()
-        p = pricing.get("snowflake", {})
-        rate = None
-        if self.warehouse.get("size") in p.get("credits_per_hour", {}):
-            factor = p.get("generation_factor", 1.0)
-            if isinstance(factor, dict):
-                factor = factor.get(str(self.warehouse.get("generation") or 1), 1.0)
-            rate = p["credits_per_hour"][self.warehouse["size"]] * factor
-        self.meter = Meter(rate, self.warehouse.get("state") in ("STARTED", "RESUMING"),
-                           float(p.get("minimum_seconds", 60)), float(self.warehouse.get("auto_suspend") or 0), UNIT)
+        self._initial_namespace: tuple[str | None, str | None] | None = None
+        self._namespace: tuple[str | None, str | None] | object = (None, None)
+        try:
+            self.warehouse = self._warehouse_info()
+            p = pricing.get("snowflake", {})
+            rate = None
+            if self.warehouse.get("size") in p.get("credits_per_hour", {}):
+                factor = p.get("generation_factor", 1.0)
+                if isinstance(factor, dict):
+                    factor = factor.get(str(self.warehouse.get("generation") or 1), 1.0)
+                rate = p["credits_per_hour"][self.warehouse["size"]] * factor
+            self.meter = Meter(rate, self.warehouse.get("state") in ("STARTED", "RESUMING"),
+                               float(p.get("minimum_seconds", 60)), float(self.warehouse.get("auto_suspend") or 0), UNIT)
+        except BaseException:
+            try:
+                self.conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     @classmethod
     def connect(cls, timeout: int, pricing: dict, warehouse: str | None = None) -> Snowflake:
@@ -313,9 +355,10 @@ class Snowflake:
         # SHOW runs in Snowflake's cloud services and does not resume the
         # warehouse.
         rows = self._run("SHOW WAREHOUSES LIKE %(w)s", {"w": self.warehouse_name}, meter=False)
-        if not rows:
+        target = self.warehouse_name.strip('"').upper()
+        r = next((row for row in rows if str(row.get("name") or "").upper() == target), None)
+        if r is None:
             return {"name": self.warehouse_name}
-        r = rows[0]
         gen = r.get("generation")
         if not str(gen or "").isdigit():
             gen = 2 if str(r.get("resource_constraint") or "").endswith("GEN_2") else 1
@@ -329,24 +372,30 @@ class Snowflake:
             meta.update(history="SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY", start=iso(f.start), end=iso(f.end),
                         totals=totals)
             meta["notes"].append("ACCOUNT_USAGE lags behind by up to 45 minutes; the newest statements may be missing.")
-        except Exception as e:  # noqa: BLE001 - not granted: fall back
+        except Exception as e:  # noqa: BLE001 - fall back only on access/missing-view errors
+            if not _is_access_error(e):
+                raise
             meta["notes"].append(f"ACCOUNT_USAGE.QUERY_HISTORY could not be read ({_short(e)}); used "
                                  "INFORMATION_SCHEMA.QUERY_HISTORY(), which covers only the last 7 days, only the "
                                  "statements this role may see, and has no access history.")
             start = max(f.start, dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=INFO_SCHEMA_DAYS)
                         + dt.timedelta(minutes=5))
-            if start > f.start:
-                meta["notes"].append(f"The period was shortened to start at {iso(start)}.")
             rows = []
-            self._info_schema(start, f.end, rows)
+            if start >= f.end:
+                meta["notes"].append(f"The requested period ended before the last {INFO_SCHEMA_DAYS} days that "
+                                     "INFORMATION_SCHEMA.QUERY_HISTORY() keeps; no statements were read.")
+            else:
+                if start > f.start:
+                    meta["notes"].append(f"The period was shortened to start at {iso(start)}.")
+                self._info_schema(start, f.end, rows)
             execs = executions_from_info_schema(rows, f)
             groups = workload.aggregate_rows(execs)
             groups.sort(key=lambda g: -g.elapsed_ms_total)
             totals = {"groups": len(groups), "executions": sum(g.executions for g in groups),
                       "elapsed_ms": sum(g.elapsed_ms_total for g in groups)}
             groups = groups[:f.max_groups]
-            meta.update(history="INFORMATION_SCHEMA.QUERY_HISTORY()", start=iso(start), end=iso(f.end), totals=totals,
-                        rows_read=len(rows))
+            meta.update(history="INFORMATION_SCHEMA.QUERY_HISTORY()", start=iso(min(start, f.end)), end=iso(f.end),
+                        totals=totals, rows_read=len(rows))
         return Extract(groups, meta)
 
     def _account_usage(self, f: Filters, meta: dict):
@@ -358,17 +407,19 @@ class Snowflake:
                 rows = self._run(*account_usage_sql(f, attribution, access))
                 break
             except Exception as e:  # noqa: BLE001
-                text = str(e).upper()
-                if access and "ACCESS_HISTORY" in text:
-                    access = False
-                    meta["notes"].append(f"ACCESS_HISTORY could not be read ({_short(e)}); tables come from parsing "
-                                         "the statements.")
-                elif attribution and "QUERY_ATTRIBUTION_HISTORY" in text:
-                    attribution = False
-                    meta["notes"].append(f"QUERY_ATTRIBUTION_HISTORY could not be read ({_short(e)}): no credits per "
-                                         "query.")
-                else:
-                    raise
+                if _is_access_error(e):
+                    text = str(e).upper()
+                    if access and "ACCESS_HISTORY" in text:
+                        access = False
+                        meta["notes"].append(f"ACCESS_HISTORY could not be read ({_short(e)}); tables come from parsing "
+                                             "the statements.")
+                        continue
+                    if attribution and "QUERY_ATTRIBUTION_HISTORY" in text:
+                        attribution = False
+                        meta["notes"].append(f"QUERY_ATTRIBUTION_HISTORY could not be read ({_short(e)}): no credits per "
+                                             "query.")
+                        continue
+                raise
         if attribution:
             meta["credits_per_query"] = "SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY"
         if access:
@@ -377,32 +428,48 @@ class Snowflake:
 
     def _info_schema(self, start: dt.datetime, end: dt.datetime, out: list[dict]):
         # A day at a time; a window that hits the row limit is split.
+        seen: set[str] = set()
         step = dt.timedelta(days=1)
         t = start
         while t < end:
-            self._window(t, min(t + step, end), out)
+            self._window(t, min(t + step, end), out, seen)
             t += step
 
-    def _window(self, start, end, out):
+    def _window(self, start, end, out, seen: set[str] | None = None):
+        if seen is None:
+            seen = set()
         rows = self._run(*info_schema_sql(start, end))
         if len(rows) >= INFO_SCHEMA_LIMIT and end - start > dt.timedelta(minutes=1):
             mid = start + (end - start) / 2
-            self._window(start, mid, out)
-            self._window(mid, end, out)
+            self._window(start, mid, out, seen)
+            self._window(mid, end, out, seen)
         else:
-            out.extend(rows)
+            for r in rows:
+                qid = r.get("query_id")
+                if qid is not None:
+                    if qid in seen:
+                        continue
+                    seen.add(qid)
+                out.append(r)
 
     def table_info(self, refs) -> dict[tuple, TableInfo]:
         """Rows, bytes and last change of each table, from each database's
         INFORMATION_SCHEMA.TABLES."""
         by_db: dict[str, list] = {}
+        db_idents: dict[str, str] = {}
         for r in refs:
-            by_db.setdefault(r.name.split(".")[0], []).append(r)
+            if not r.resolved:
+                continue
+            db_key = r.key[0]
+            by_db.setdefault(db_key, []).append(r)
+            if db_key not in db_idents:
+                db_idents[db_key] = r.name[:len(db_key)] if r.name[:len(db_key)].lower() == db_key else db_key.upper()
         out = {}
-        for db, rs in by_db.items():
+        for db_key, rs in by_db.items():
+            db = db_idents[db_key]
             params: dict = {}
-            schemas = sorted({r.name.split(".")[1].upper() for r in rs if r.name.count(".") == 2})
-            if not schemas or not re.fullmatch(r'[A-Za-z0-9_$"]+', db):
+            schemas = sorted({r.key[1].upper() for r in rs if r.key[1]})
+            if not schemas or not db or any(ord(c) < 32 for c in db):
                 continue
             sql = f"""/* {MARKER} */
 SELECT table_catalog, table_schema, table_name, table_type, row_count, bytes, last_altered
@@ -414,6 +481,8 @@ WHERE UPPER(table_schema) IN {_in_list("s", schemas, params)}"""
                 continue
             wanted = {r.key: r for r in rs}
             for row in rows:
+                if not (row.get("table_catalog") and row.get("table_schema") and row.get("table_name")):
+                    continue
                 key = (row["table_catalog"].lower(), row["table_schema"].lower(), row["table_name"].lower())
                 if key in wanted:
                     out[key] = TableInfo(name=".".join((row["table_catalog"], row["table_schema"], row["table_name"])),
@@ -461,10 +530,35 @@ SELECT warehouse_name, SUM(credits_used) AS credits FROM TABLE(SNOWFLAKE.INFORMA
         start = time.perf_counter()
         try:
             ns = (shape.database, shape.schema)
-            if ns != self._namespace and shape.database:
-                stmt = f"USE SCHEMA {_quote(shape.database)}.{_quote(shape.schema)}" if shape.schema else \
-                    f"USE DATABASE {_quote(shape.database)}"
-                cur.execute(stmt)
+            if ns != self._namespace:
+                prev_ns = self._namespace if isinstance(self._namespace, tuple) else (None, None)
+                if self._initial_namespace is None:
+                    try:
+                        cur.execute(f"/* {MARKER} */ SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
+                        row = cur.fetchone()
+                        self._initial_namespace = (row[0], row[1]) if row and len(row) >= 2 else (None, None)
+                    except Exception:  # noqa: BLE001
+                        self._initial_namespace = (None, None)
+                self._namespace = _UNSET_NS
+                init_db, init_sch = self._initial_namespace
+                if shape.database and shape.schema:
+                    cur.execute(f"USE SCHEMA {_quote(shape.database)}.{_quote(shape.schema)}")
+                elif shape.database:
+                    cur.execute(f"USE DATABASE {_quote(shape.database)}")
+                elif shape.schema:
+                    stmt = (f"USE SCHEMA {_quote(init_db)}.{_quote(shape.schema)}" if init_db
+                            else f"USE SCHEMA {_quote(shape.schema)}")
+                    cur.execute(stmt)
+                else:
+                    if init_db and init_sch:
+                        cur.execute(f"USE SCHEMA {_quote(init_db)}.{_quote(init_sch)}")
+                    elif init_db:
+                        cur.execute(f"USE DATABASE {_quote(init_db)}")
+                    elif prev_ns[0]:
+                        try:
+                            cur.execute(f"USE DATABASE {_quote(prev_ns[0])}")
+                        except Exception:  # noqa: BLE001
+                            pass
                 self._namespace = ns
 
             def go():
@@ -492,7 +586,7 @@ class _TooMany(Exception):
 def _fetch_capped(cur, max_rows):
     n = 0
     while True:
-        batch = cur.fetchmany(10000)
+        batch = cur.fetchmany(min(10000, max_rows + 1 - n))
         if not batch:
             return
         n += len(batch)

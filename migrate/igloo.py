@@ -8,6 +8,8 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 
+from sqlglot.tokens import TokenType
+
 from . import compare, sqltext
 
 APPLICATION = "igloo-migrate"
@@ -122,10 +124,17 @@ class Igloo:
 
         conn = psycopg.connect(self.dsn, autocommit=True, connect_timeout=30, application_name=APPLICATION,
                                **({"password": self.password} if self.password else {}))
-        conn.execute(f"SET statement_timeout = '{int(self.timeout)}s'")
-        conn.execute(f"SET query_tag = '{APPLICATION}'")
-        if dialect:
-            conn.execute(f"SET sql_dialect = '{dialect}'")
+        try:
+            conn.execute(f"SET statement_timeout = '{int(self.timeout)}s'")
+            conn.execute(f"SET query_tag = '{APPLICATION}'")
+            if dialect:
+                conn.execute(f"SET sql_dialect = {_sql_str(dialect)}")
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         return conn
 
     def check(self) -> str:
@@ -150,11 +159,12 @@ class Igloo:
         return c
 
     def close(self):
-        for c in self.conns.values():
+        for c in list(self.conns.values()):
             try:
                 c.close()
             except Exception:  # noqa: BLE001
                 pass
+        self.conns.clear()
 
     def native_dialect(self, source: str) -> tuple[str | None, str | None]:
         """Whether this Igloo has a dialect of the source's own SQL, which
@@ -197,7 +207,7 @@ class Igloo:
         except Exception as e:  # noqa: BLE001
             attempt.error_class, attempt.error = "connection lost", sqltext.first_line(str(e))
             return attempt
-        text = sql.strip().rstrip(";")
+        text = _strip_trailing_semicolon(sql, dialect)
         if count_only:
             text = f"SELECT count(*) FROM (\n{text}\n) AS igloo_migrate_q"
         # statement_timeout bounds the server; this bounds the client, should
@@ -207,7 +217,9 @@ class Igloo:
         try:
             with conn.cursor() as cur:
                 if search_path:
-                    cur.execute(f"SET search_path = '{search_path}'")
+                    cur.execute(f"SET search_path = {_sql_str(search_path)}")
+                else:
+                    cur.execute("RESET search_path")
                 start = time.perf_counter()
                 cur.execute(text)
                 if cur.description is None:
@@ -218,13 +230,18 @@ class Igloo:
                     attempt.counted = True
                     d = None
                 else:
-                    d = compare.digest(cur.fetchall(), [c.name for c in cur.description])
+                    cols = [c.name if hasattr(c, "name") else c[0] for c in cur.description]
+                    try:
+                        d = compare.digest(_fetch_capped(cur, max_rows), cols)
+                    except _TooMany:
+                        d = None
+                        attempt.columns = [c.lower() for c in cols]
+                        attempt.checksum = None
+                        attempt.rows = None
                 attempt.seconds = time.perf_counter() - start
             if d is not None:
                 attempt.rows, attempt.checksum, attempt.loose, attempt.columns = d.rows, d.checksum, d.loose, d.columns
                 attempt.values = d.values
-                if d.rows > max_rows:
-                    attempt.checksum = None
             attempt.ok = True
         except Exception as e:  # noqa: BLE001 - record and go on
             state = getattr(e, "sqlstate", None)
@@ -233,9 +250,46 @@ class Igloo:
             attempt.error_class = error_class(state, attempt.error)
             if getattr(conn, "broken", False) or getattr(conn, "closed", False):
                 self.conns.pop(dialect, None)
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
         finally:
             timer.cancel()
         return attempt
+
+
+class _TooMany(Exception):
+    pass
+
+
+def _fetch_capped(cur, max_rows: int):
+    """Streams rows from cur via fetchmany, reading at most max_rows + 1 rows."""
+    n = 0
+    while True:
+        batch = cur.fetchmany(min(10000, max_rows + 1 - n))
+        if not batch:
+            return
+        n += len(batch)
+        if n > max_rows:
+            raise _TooMany()
+        yield from batch
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _strip_trailing_semicolon(sql: str, dialect: str | None = None) -> str:
+    """Strips trailing semicolons and trailing comments cleanly so wrapping a
+    statement in SELECT count(*) FROM (...) AS ... never breaks on '; -- comment'."""
+    try:
+        tokens = sqltext.tokenize(sql, dialect or "duckdb")
+    except Exception:  # noqa: BLE001
+        return sql.strip().rstrip(";")
+    while tokens and tokens[-1].token_type == TokenType.SEMICOLON:
+        tokens.pop()
+    return sql[:tokens[-1].end + 1].strip() if tokens else ""
 
 
 def _cancel(conn):

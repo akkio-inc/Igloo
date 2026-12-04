@@ -112,7 +112,7 @@ func (g *Guard) Readers(ctx context.Context, location string) (names []string, l
 	}
 	var live map[uuid.UUID]table.Identifier
 	for _, sh := range shares {
-		tbl, err := g.cat.LoadTable(ctx, table.Identifier{sh.Schema, sh.Table})
+		tbl, err := g.cat.LoadTable(ctx, shareIdent(sh))
 		switch {
 		case err == nil && tbl.Metadata().TableUUID() == sh.Clone:
 			names = append(names, sh.Schema+"."+sh.Table)
@@ -371,7 +371,7 @@ func (p *Pass) sharer(ctx context.Context, sh Share) (*table.Table, error) {
 		}
 		return nil, ErrUnsure
 	}
-	tbl, same, err := load(table.Identifier{sh.Schema, sh.Table})
+	tbl, same, err := load(shareIdent(sh))
 	if err != nil || same {
 		return tbl, err
 	}
@@ -379,6 +379,13 @@ func (p *Pass) sharer(ctx context.Context, sh Share) (*table.Table, error) {
 		return nil, nil
 	}
 	return nil, ErrUnsure
+}
+
+func shareIdent(sh Share) table.Identifier {
+	if sh.Schema == "" {
+		return table.Identifier{sh.Table}
+	}
+	return append(strings.Split(sh.Schema, "."), sh.Table)
 }
 
 // Release forgets the locations a clone no longer references anything
