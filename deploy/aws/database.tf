@@ -1,5 +1,5 @@
 ################################################################################
-# RDS PostgreSQL 17: one database ("igloo") shared by the Lakekeeper catalog
+# RDS PostgreSQL 18: one database ("igloo") shared by the Lakekeeper catalog
 # (schema public) and igloo's user store (schema igloo).
 ################################################################################
 
@@ -57,13 +57,32 @@ resource "aws_vpc_security_group_ingress_rule" "db_from_cluster" {
   to_port                      = 5432
 }
 
+# Prefer hybrid post-quantum TLS 1.3 key exchange (ML-KEM-768) with classical
+# fallback so Go 1.27 / OpenSSL 3.5+ clients negotiate X25519MLKEM768 while
+# older clients still connect. RDS parameter groups take a comma-separated list.
+resource "aws_db_parameter_group" "this" {
+  name_prefix = "${var.name_prefix}-db-pg18-"
+  family      = "postgres18"
+  description = "PostgreSQL 18 parameters for ${local.db_identifier}"
+
+  parameter {
+    name  = "ssl_groups"
+    value = "X25519MLKEM768,SecP256r1MLKEM768,X25519,prime256v1,secp384r1"
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 resource "aws_db_instance" "this" {
   identifier = local.db_identifier
 
   engine                     = "postgres"
-  engine_version             = "17"
+  engine_version             = "18"
   auto_minor_version_upgrade = true
   instance_class             = var.db_instance_class
+  parameter_group_name       = aws_db_parameter_group.this.name
 
   db_name  = local.db_name
   username = local.db_username

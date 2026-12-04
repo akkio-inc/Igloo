@@ -236,14 +236,18 @@ func NewKubernetes(namespace, name string, replicas int) (*Kubernetes, error) {
 	if host == "" || port == "" {
 		return nil, errors.New("not running in Kubernetes: KUBERNETES_SERVICE_HOST is not set")
 	}
+	return newKubernetesWithCredentials(serviceAccountDir, host, port, namespace, name, replicas)
+}
+
+func newKubernetesWithCredentials(saDir, host, port, namespace, name string, replicas int) (*Kubernetes, error) {
 	if namespace == "" {
-		b, err := os.ReadFile(serviceAccountDir + "/namespace")
+		b, err := os.ReadFile(saDir + "/namespace")
 		if err != nil {
 			return nil, fmt.Errorf("read namespace: %w", err)
 		}
 		namespace = strings.TrimSpace(string(b))
 	}
-	ca, err := os.ReadFile(serviceAccountDir + "/ca.crt")
+	ca, err := os.ReadFile(saDir + "/ca.crt")
 	if err != nil {
 		return nil, fmt.Errorf("read cluster CA: %w", err)
 	}
@@ -256,11 +260,14 @@ func NewKubernetes(namespace, name string, replicas int) (*Kubernetes, error) {
 		Deployment: name,
 		Replicas:   replicas,
 		client: &http.Client{
-			Timeout:   10 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
+			Timeout: 10 * time.Second,
+			// Internal cluster link: require TLS 1.3 (which negotiates Go's
+			// default hybrid post-quantum X25519MLKEM768 key exchange with
+			// modern Kubernetes API servers).
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}},
 		},
 		base:      "https://" + net.JoinHostPort(host, port),
-		tokenFile: serviceAccountDir + "/token",
+		tokenFile: saDir + "/token",
 	}, nil
 }
 
