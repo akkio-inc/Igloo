@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -121,5 +124,71 @@ func TestScaleAtLeast(t *testing.T) {
 	// Zero stops them all.
 	if err := k.ScaleAtLeast(ctx, 0); err != nil || fake.replicas != 0 {
 		t.Fatalf("scale to 0: %v, replicas %d", err, fake.replicas)
+	}
+}
+
+func TestKubernetesTLS13PostQuantum(t *testing.T) {
+	writeSA := func(t *testing.T, srv *httptest.Server) string {
+		t.Helper()
+		dir := t.TempDir()
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		if err := os.WriteFile(filepath.Join(dir, "ca.crt"), certPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "token"), []byte("token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "namespace"), []byte("igloo\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	var gotVersion uint16
+	var gotCurve tls.CurveID
+	fake := &fakeScale{replicas: 1, version: 1}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			gotVersion = r.TLS.Version
+			gotCurve = r.TLS.CurveID
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := newKubernetesWithCredentials(writeSA(t, srv), host, port, "", "workers", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.ScaleAtLeast(context.Background(), 2); err != nil {
+		t.Fatalf("scale over TLS 1.3: %v", err)
+	}
+	if gotVersion != tls.VersionTLS13 {
+		t.Errorf("TLS version = %#x, want TLS 1.3 (%#x)", gotVersion, tls.VersionTLS13)
+	}
+	if gotCurve != tls.X25519MLKEM768 {
+		t.Errorf("TLS key exchange group = %v, want X25519MLKEM768", gotCurve)
+	}
+
+	// A TLS 1.2-only server must be rejected.
+	legacy := httptest.NewUnstartedServer(fake)
+	legacy.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	legacy.StartTLS()
+	defer legacy.Close()
+
+	lhost, lport, err := net.SplitHostPort(legacy.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk, err := newKubernetesWithCredentials(writeSA(t, legacy), lhost, lport, "igloo", "workers", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lk.ScaleAtLeast(context.Background(), 2); err == nil {
+		t.Fatal("expected TLS 1.2-only Kubernetes API server to be rejected")
 	}
 }

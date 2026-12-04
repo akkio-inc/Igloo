@@ -2,11 +2,25 @@ package sso
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/coreos/go-oidc/v3/oidc/oidctest"
 
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/config"
@@ -475,4 +489,162 @@ func TestAccessTokenIDClaim(t *testing.T) {
 		map[string]any{"uid": "00u-new"}), "api://igloo", time.Hour)); err == nil {
 		t.Error("a new account given bo's username was accepted")
 	}
+}
+
+// TestSigningAlgorithmAgilityAndMixedPQJWKS verifies that ID and access token
+// verification accept modern asymmetric algorithms (ES256, EdDSA), survive a
+// JWKS containing future post-quantum keys (RFC 9864 kty "AKP" / ML-DSA-65,
+// with or without "alg"), and always refuse symmetric HS256 and unsigned tokens.
+func TestSigningAlgorithmAgilityAndMixedPQJWKS(t *testing.T) {
+	ctx := context.Background()
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeRawJWT := func(header, payload map[string]any, sig []byte) string {
+		hb, _ := json.Marshal(header)
+		pb, _ := json.Marshal(payload)
+		h := base64.RawURLEncoding.EncodeToString(hb)
+		p := base64.RawURLEncoding.EncodeToString(pb)
+		return h + "." + p + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+	makeHS256 := func(payload map[string]any, secret []byte) string {
+		hb, _ := json.Marshal(map[string]any{"alg": "HS256", "typ": "JWT"})
+		pb, _ := json.Marshal(payload)
+		signingInput := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(pb)
+		mac := hmac.New(sha256.New, secret)
+		mac.Write([]byte(signingInput))
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+
+	runCase := func(t *testing.T, discoveryAlgs []string, idSigner crypto.Signer, idAlg, idKid string, atSigner crypto.Signer, atAlg, atKid string) {
+		t.Helper()
+		keysSrv := &oidctest.Server{
+			PublicKeys: []oidctest.PublicKey{
+				{PublicKey: ecKey.Public(), KeyID: "ec-1", Algorithm: oidc.ES256},
+				{PublicKey: edPub, KeyID: "ed-1", Algorithm: oidc.EdDSA},
+			},
+		}
+		var baseURL string
+		var lastNonce string
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+			doc := map[string]any{
+				"issuer":                 baseURL,
+				"authorization_endpoint": baseURL + "/auth",
+				"token_endpoint":         baseURL + "/token",
+				"jwks_uri":               baseURL + "/keys",
+			}
+			if discoveryAlgs != nil {
+				doc["id_token_signing_alg_values_supported"] = discoveryAlgs
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(doc)
+		})
+		// Inject future post-quantum AKP keys (both with and without "alg")
+		// ahead of the classical keys in the JWKS response.
+		mux.HandleFunc("GET /keys", func(w http.ResponseWriter, r *http.Request) {
+			rec := httptest.NewRecorder()
+			keysSrv.ServeHTTP(rec, r)
+			var jwks struct {
+				Keys []json.RawMessage `json:"keys"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &jwks); err != nil {
+				t.Fatalf("decode oidctest jwks: %v", err)
+			}
+			pqKeys := []json.RawMessage{
+				json.RawMessage(`{"kty":"AKP","kid":"pq-with-alg","alg":"ML-DSA-65","use":"sig","pub":"AQIDBA"}`),
+				json.RawMessage(`{"kty":"AKP","kid":"pq-no-alg","use":"sig","pub":"BQYHCA"}`),
+			}
+			jwks.Keys = append(pqKeys, jwks.Keys...)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(jwks)
+		})
+		mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+			now := time.Now()
+			rawClaims, _ := json.Marshal(map[string]any{
+				"iss":            baseURL,
+				"sub":            "s-ana",
+				"aud":            "igloo",
+				"exp":            now.Add(time.Hour).Unix(),
+				"iat":            now.Add(-time.Minute).Unix(),
+				"nonce":          lastNonce,
+				"email":          "ana@agency.com",
+				"email_verified": true,
+			})
+			idTok := oidctest.SignIDToken(idSigner, idKid, idAlg, string(rawClaims))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "opaque", "token_type": "Bearer", "expires_in": 3600, "id_token": idTok,
+			})
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		baseURL = srv.URL
+		keysSrv.SetIssuer(baseURL)
+
+		dir := auth.NewMemoryDirectory()
+		if _, err := dir.EnsureAdmin(ctx, "root", "v"); err != nil {
+			t.Fatal(err)
+		}
+		svc, err := New(Options{
+			Config: config.OIDC{
+				Issuer: baseURL, ClientID: "igloo", ClientSecret: "secret",
+				Scopes: []string{"openid", "email"}, UsernameClaim: "email",
+				CreateUsers: true, AccessTokenAudience: "api://igloo",
+			},
+			Users: dir, Accounts: dir, SSO: dir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, pending, err := svc.Begin(ctx, callback)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		lastNonce = pending.Nonce
+		id, err := svc.Finish(ctx, pending, "code-1")
+		if err != nil {
+			t.Fatalf("Finish (%s with mixed PQ JWKS): %v", idAlg, err)
+		}
+		user, err := svc.SignIn(ctx, id)
+		if err != nil {
+			t.Fatalf("SignIn: %v", err)
+		}
+
+		now := time.Now()
+		atClaims := map[string]any{
+			"iss": baseURL, "sub": "s-ana", "aud": "api://igloo",
+			"exp": now.Add(time.Hour).Unix(), "iat": now.Add(-time.Minute).Unix(),
+			"email": "ana@agency.com", "email_verified": true,
+		}
+		atRaw, _ := json.Marshal(atClaims)
+		atTok := oidctest.SignIDToken(atSigner, atKid, atAlg, string(atRaw))
+		if err := svc.VerifyAccessToken(ctx, user, atTok); err != nil {
+			t.Fatalf("VerifyAccessToken (%s with mixed PQ JWKS): %v", atAlg, err)
+		}
+
+		// Symmetric HS256 and unsigned "none" tokens must always be refused.
+		if err := svc.VerifyAccessToken(ctx, user, makeHS256(atClaims, []byte("secret"))); err == nil {
+			t.Error("HS256 access token was accepted")
+		}
+		noneTok := makeRawJWT(map[string]any{"alg": "none", "typ": "JWT"}, atClaims, nil)
+		if err := svc.VerifyAccessToken(ctx, user, noneTok); err == nil {
+			t.Error(`"none" access token was accepted`)
+		}
+	}
+
+	t.Run("ES256 ID and EdDSA access with PQ alg advertised", func(t *testing.T) {
+		runCase(t, []string{"ES256", "HS256", "ML-DSA-65"}, ecKey, oidc.ES256, "ec-1", edKey, oidc.EdDSA, "ed-1")
+	})
+	t.Run("EdDSA ID and ES256 access when discovery omits algorithms", func(t *testing.T) {
+		runCase(t, nil, edKey, oidc.EdDSA, "ed-1", ecKey, oidc.ES256, "ec-1")
+	})
 }
