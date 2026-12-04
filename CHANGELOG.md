@@ -24,6 +24,30 @@ The release workflow publishes the section whose heading matches the tag
 
 ### Fixed
 
+- A user with role `none` reads a model's methods as tables: `SELECT ...
+  FROM TABLE(model!GLOBAL_EXPLAIN())`, `SHOW_EVALUATION_METRICS`,
+  `EVALUATE` and every other method read in a query. Until now such a
+  statement was refused (`igloo_ml_result reads data that grants do not
+  cover, which needs the reader role`), though `CALL model!METHOD()` gave
+  the same user the same rows: a team's login with every grant on its
+  schema could train a model and predict with it, and not read what drives
+  it. An application's statements that learn a model for a team and score
+  the team's people with it (a table of the rows with a split, a view that
+  types the features, `CREATE IGLOO.ML.CLASSIFICATION` on the view,
+  `PREDICT` on the rows held out, `GLOBAL_EXPLAIN`, then every row's score
+  into a table) now run as that login for classification, regression and
+  k-means models; the first two stopped at `GLOBAL_EXPLAIN`. Such a user
+  still reads only what their grants cover: a method's input, the rows a
+  statement scores and the tables it reads next to a method's are checked
+  as in any query.
+- A model's method's result is its session's alone. Igloo computes a
+  method read as a table before the statement runs and keeps the result
+  under a random token, which the statement names and query history shows.
+  A statement could already name only the tokens its own session resolved,
+  by a check of its text. The function that reads a result now gives it
+  only to the session that computed it too: the token is of no use to
+  another user, whatever their role, or to the same user in another
+  session (`this statement's model results are gone`).
 - A statement stops reading a MySQL connection's table as soon as it no
   longer needs it, and MySQL stops working on it: when it is canceled, when
   it has the rows it asked for and when it fails, as statements through

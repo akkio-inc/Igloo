@@ -16,6 +16,7 @@ import (
 	pgerror "github.com/jeroenrinzema/psql-wire/errors"
 
 	"github.com/akkio-inc/igloo/internal/auth"
+	"github.com/akkio-inc/igloo/internal/models"
 	"github.com/akkio-inc/igloo/internal/sqllex"
 )
 
@@ -1032,7 +1033,7 @@ func (p planScans) total() int { return p.catalogTotal() + len(p.connections) }
 // use: generators and catalog listings, which read no table data and no
 // files. Everything else, including every function that reads files or
 // takes a table name (read_parquet, iceberg_scan, query_table, ...), is
-// refused.
+// refused, but for a model's method's result (see noneRoleFunction).
 var allowedFunctions = map[string]bool{
 	"range": true, "generate_series": true, "unnest": true, "repeat": true, "repeat_row": true,
 	"json_each": true, "json_tree": true, "pg_timezone_names": true, "icu_calendar_names": true,
@@ -1049,6 +1050,16 @@ var allowedFunctions = map[string]bool{
 	"igloo_task_history": true, "igloo_load_history": true, "igloo_usage": true, "igloo_alert_history": true,
 	"igloo_policy_references": true, "igloo_tag_references": true, "igloo_data_retention": true,
 	"igloo_erasure_requests": true,
+}
+
+// noneRoleFunction reports whether users with the none role may call the
+// table function name, in lower case: allowedFunctions, and the function
+// that reads a model's method's result. Their statements name only the
+// results they resolved (see checkModelCalls), which the function gives
+// to no other session, and which hold nothing their grants do not cover:
+// the method read its rows as the user, and the user may use the model.
+func noneRoleFunction(name string) bool {
+	return allowedFunctions[name] || name == models.ResultFunction
 }
 
 // planScans explains text on the session's connection and returns the
@@ -1126,7 +1137,7 @@ func (s *Server) scansOf(ctx context.Context, sess *session, plan any, strict bo
 				// children; writes to a table do): it would have to be
 				// accounted for like the known ones, and is not.
 				return denied("cannot tell what a %s scan reads", name)
-			case strict && tableFunctions[fn] && !allowedFunctions[fn]:
+			case strict && tableFunctions[fn] && !noneRoleFunction(fn):
 				return denied("%s reads data that grants do not cover, which needs the reader role", fn)
 			}
 			return visit(n["children"])

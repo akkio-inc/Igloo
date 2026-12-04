@@ -758,6 +758,13 @@ func New(engine Engine, opts Options, log *slog.Logger) (*Server, error) {
 	if s.modelRuntime.Blobs() == nil {
 		s.modelRuntime.SetBlobs(models.NewMemory())
 	}
+	// A method's result is its session's alone (see keepResult).
+	s.modelRuntime.SetReaderOf(func(ctx context.Context) any {
+		if sess := sessionFrom(ctx); sess != nil {
+			return sess
+		}
+		return nil
+	})
 	if e, ok := engine.(interface{ Forecasting() *tsforecast.Service }); ok {
 		s.forecasting = e.Forecasting()
 	}

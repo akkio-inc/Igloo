@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -724,4 +725,255 @@ func TestModelTrainsOnMaskedValues(t *testing.T) {
 		t.Errorf("a masked feature's importance: %q", got)
 	}
 	expectCode(t, ann, "CALL crm.pia_model!SHOW_FEATURE_IMPORTANCE()", "42704", "not authorized")
+}
+
+// TestModelResultsAreTheirSessions: a method's result read as a table is
+// its session's. Query history shows the token that names it, and the
+// token reads nothing anywhere else. Written by hand, or in a string for
+// DuckDB to run, it is refused, as every call of Igloo's own functions is;
+// and were a statement to get it to DuckDB all the same, the function
+// itself says the result is gone: to another user of any role, and to the
+// same user in another session.
+func TestModelResultsAreTheirSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cs := startCatalogServer(t)
+	mustExec(t, cs.admin, strings.Replace(leadsTable, "lake.public.leads", "lake.sales.prospects", 1))
+	for _, sql := range []string{
+		"CREATE USER nina WITH PASSWORD 'nina-password' ROLE none",
+		"CREATE USER omar WITH PASSWORD 'omar-password' ROLE none",
+		"CREATE USER rita WITH PASSWORD 'rita-password' ROLE reader",
+		"GRANT ALL ON SCHEMA lake.sales TO nina",
+		// Omar reads the table the model learned from: the model and its
+		// results are still not his.
+		"GRANT ALL ON SCHEMA lake.sales TO omar",
+	} {
+		mustExec(t, cs.admin, sql)
+	}
+	open := func(name string) *EmbeddedSession {
+		t.Helper()
+		user, err := cs.store.Get(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		es, err := cs.srv.OpenEmbedded(ctx, user, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = es.Close() })
+		return es
+	}
+	run := func(es *EmbeddedSession, sql string) ([]string, error) {
+		out := &collectWriter{}
+		err := es.Run(ctx, sql, out)
+		return out.rows, err
+	}
+	// bound prepares sql in es's session as DuckDB is given it, past the
+	// checks of a statement's text.
+	bound := func(es *EmbeddedSession, sql string) error {
+		st, err := prepare(context.WithValue(ctx, sessionKey{}, es.sess), es.sess.conn, sql, nil)
+		if err == nil {
+			err = st.close()
+		}
+		return err
+	}
+
+	nina := open("nina")
+	for _, sql := range []string{
+		"SET search_path = 'lake.sales,memory.main'",
+		"SET sql_dialect = 'snowflake'",
+		`CREATE IGLOO.ML.CLASSIFICATION ninas(INPUT_DATA => TABLE(prospects), TARGET_COLNAME => 'converted')`,
+	} {
+		if _, err := run(nina, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	if got, err := run(nina, "SELECT feature FROM TABLE(ninas!GLOBAL_EXPLAIN())"); err != nil || len(got) != 4 {
+		t.Fatalf("nina reads her model's method as a table: %q, %v", got, err)
+	}
+	if len(nina.sess.modelResults) != 1 {
+		t.Fatalf("nina's session keeps %d results, want 1", len(nina.sess.modelResults))
+	}
+	token := nina.sess.modelResults[0]
+	// Query history keeps her statement as it ran, with the token.
+	if text := newestRun(t, cs.history, models.ResultFunction+"('").Text; resultToken(t, text) != token {
+		t.Errorf("the history of nina's statement, %q, does not show its result's token", text)
+	}
+	byHand := "SELECT feature FROM " + models.ResultFunction + "('" + token + "')"
+	// DuckDB's query function runs a string as a query: the name of
+	// Igloo's function is in no call the checks see.
+	hidden := "SELECT feature FROM query('SELECT feature FROM igloo_ml_' || 'result(''" + token + "'')')"
+
+	// Her session reads its own result, however the token reaches DuckDB.
+	if err := bound(nina, byHand); err != nil {
+		t.Errorf("nina's session, given its own token: %v", err)
+	}
+	for _, name := range []string{"omar", "rita", "igloo", "nina"} {
+		other := open(name)
+		for _, dialect := range []string{"duckdb", "snowflake"} {
+			if _, err := run(other, "SET sql_dialect = '"+dialect+"'"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := run(other, byHand); err == nil || !strings.Contains(err.Error(), "Igloo's own") {
+				t.Errorf("%s, another session, in %s, naming the token by hand: %q, %v", name, dialect, got, err)
+			}
+			// No one may call query, which runs what Igloo cannot check.
+			if got, err := run(other, hidden); err == nil || !strings.Contains(err.Error(), "permission denied") {
+				t.Errorf("%s, another session, in %s, hiding the function's name: %q, %v", name, dialect, got, err)
+			}
+		}
+		// The session takes the token for one it resolved, as if a
+		// statement had got it past every check: DuckDB's function still
+		// gives it nothing.
+		other.sess.allowModel(token, cs.srv.modelRuntime.Gen())
+		if err := other.sess.checkModelCalls(byHand, cs.srv.modelRuntime.Gen()); err != nil {
+			t.Fatal(err)
+		}
+		if err := bound(other, byHand); err == nil || !strings.Contains(err.Error(), "results are gone") {
+			t.Errorf("%s, another session, given nina's token: %v", name, err)
+		}
+	}
+	// A statement outside any session reads none either.
+	conn, err := cs.srv.engine.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() //nolint:errcheck
+	if _, err := prepare(ctx, conn, byHand, nil); err == nil || !strings.Contains(err.Error(), "results are gone") {
+		t.Errorf("a statement outside any session, given nina's token: %v", err)
+	}
+	// Her session still reads it, and loses it when it ends.
+	if err := bound(nina, byHand); err != nil {
+		t.Errorf("nina's session, given its own token again: %v", err)
+	}
+	if err := nina.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again := open("nina")
+	if err := bound(again, byHand); err == nil || !strings.Contains(err.Error(), "results are gone") {
+		t.Errorf("nina's next session, given the token of the one that ended: %v", err)
+	}
+}
+
+// TestNoneRoleTrainsScoresAndExplains runs the statements an application
+// sends to learn a model for a team and to score the team's people with
+// it, as the team's own user: one with the none role and every grant on
+// the team's schema, in a catalog of Iceberg tables and views. It copies
+// the team's rows to a table with a split, reads a sample, makes a view
+// that types the features, trains on the view, predicts the rows held out,
+// reads what drives the model (a method read as a table), and writes
+// every row's score to a table. A team's user reads none of another
+// team's rows that way, and nothing of another team's model.
+func TestNoneRoleTrainsScoresAndExplains(t *testing.T) {
+	vc := newViewCatalog(t)
+	r := vc.replica(t, func(o *Options) { o.Grants = auth.NewMemoryGrants(o.Users) })
+	admin := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	leads := strings.TrimPrefix(leadsTable, "CREATE TABLE lake.public.leads AS")
+	for _, sql := range []string{
+		"CREATE SCHEMA lake.team_a",
+		"CREATE SCHEMA lake.team_b",
+		"CREATE TABLE lake.team_a.leads AS" + leads,
+		"CREATE TABLE lake.team_b.leads AS" + leads,
+		"CREATE USER tina WITH PASSWORD 'tina-password' ROLE none",
+		"CREATE USER toby WITH PASSWORD 'toby-password' ROLE none",
+		"GRANT ALL ON SCHEMA lake.team_a TO tina",
+		"GRANT ALL ON SCHEMA lake.team_b TO toby",
+	} {
+		mustExec(t, admin, sql)
+	}
+	const (
+		rows   = `"team_a"."MODEL_0123456789AB_ROWS"`
+		view   = `"team_a"."MODEL_0123456789AB_FEATURES"`
+		model  = `"team_a"."MODEL_0123456789AB"`
+		scores = `"team_a"."MODEL_SCORES"`
+		person = `CAST(q."person_id" AS VARCHAR)`
+		label  = `CASE WHEN TRY_CAST(q."converted" AS DOUBLE) = 1.0 THEN 1 WHEN lower(trim(CAST(q."converted" AS VARCHAR))) = 'true' THEN 1 ` +
+			`WHEN TRY_CAST(q."converted" AS DOUBLE) = 0.0 THEN 0 WHEN lower(trim(CAST(q."converted" AS VARCHAR))) = 'false' THEN 0 END`
+		features = `TRY_CAST(q."spend" AS DOUBLE) AS "SPEND", TRY_CAST(q."visits" AS DOUBLE) AS "VISITS", CAST(q."region" AS VARCHAR) AS "REGION"`
+		predict  = model + `!PREDICT(INPUT_DATA => {'SPEND': "SPEND", 'VISITS': "VISITS", 'REGION': "REGION"}):probability:"1"::FLOAT`
+		train    = `CREATE IGLOO.ML.CLASSIFICATION %s(INPUT_DATA => SYSTEM$QUERY_REFERENCE('SELECT "SPEND", "VISITS", "REGION", ROW_LABEL FROM %s ` +
+			`WHERE ROW_SPLIT <> 0'), TARGET_COLNAME => 'ROW_LABEL', CONFIG_OBJECT => {'data_split_method': 'no_split', 'max_iterations': 300, ` +
+			`'learn_rate': 0.06, 'seed': 7})`
+	)
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			tina := connect(t, r.url("tina", "tina-password"), mode)
+			mustExec(t, tina, "SET search_path = 'lake.team_a,memory.main'")
+			// Each statement in the dialect the application writes it in.
+			in := func(dialect string) *pgx.Conn {
+				t.Helper()
+				mustExec(t, tina, "SET sql_dialect = '"+dialect+"'")
+				return tina
+			}
+			t.Cleanup(func() {
+				for _, sql := range []string{"DROP VIEW IF EXISTS " + view, "DROP TABLE IF EXISTS " + rows, "DROP TABLE IF EXISTS " + scores,
+					"DROP IGLOO.ML.CLASSIFICATION IF EXISTS " + model} {
+					mustExec(t, in("snowflake"), sql)
+				}
+			})
+
+			// Learning.
+			mustExec(t, in("duckdb"), `CREATE TABLE `+rows+` AS SELECT q.*, CAST(hash(`+person+` || '#split') % 4 AS INTEGER) AS ROW_SPLIT `+
+				`FROM (SELECT * FROM leads) AS q WHERE q."converted" IS NOT NULL ORDER BY hash(`+person+`) LIMIT 250000`)
+			if n := count(t, in("duckdb"), `SELECT COUNT(*) FILTER (WHERE ROW_SPLIT <> 0) FROM `+rows+` AS q`); n < 800 || n > 1000 {
+				t.Errorf("%d of 1200 rows to learn from", n)
+			}
+			held := count(t, in("duckdb"), `SELECT COUNT(*) FROM `+rows+` AS q WHERE ROW_SPLIT = 0`)
+			if got := texts(t, in("duckdb"), `SELECT `+person+` AS ROW_PERSON, COALESCE(`+label+`, 0) AS ROW_LABEL, q.* FROM `+rows+
+				` AS q WHERE ROW_SPLIT <= 1`); len(got) < 500 {
+				t.Errorf("a sample of %d rows", len(got))
+			}
+			mustExec(t, in("duckdb"), `CREATE VIEW `+view+` AS SELECT `+person+` AS ROW_PERSON, q.ROW_SPLIT AS ROW_SPLIT, COALESCE(`+label+
+				`, 0) AS ROW_LABEL, `+features+` FROM `+rows+` AS q`)
+			mustExec(t, in("snowflake"), fmt.Sprintf(train, model, view))
+			// The rows held out, predicted: the model tells who converted.
+			if n := count(t, in("snowflake"), `SELECT COUNT(*) FROM (SELECT ROW_LABEL, `+predict+` AS ROW_SCORE FROM `+view+
+				` WHERE ROW_SPLIT = 0) WHERE (ROW_SCORE > 0.5) = (ROW_LABEL = 1)`); n < held*9/10 {
+				t.Errorf("%d of the %d rows held out predicted right", n, held)
+			}
+			// What drives it: the statement Igloo refused the none role.
+			if got := texts(t, in("snowflake"), `SELECT FEATURE, ATTRIBUTION FROM TABLE(`+model+`!GLOBAL_EXPLAIN())`); len(got) != 3 {
+				t.Errorf("GLOBAL_EXPLAIN as a table: %q", got)
+			}
+			if n := count(t, in("snowflake"), `SELECT COUNT(*) FROM TABLE(`+model+`!GLOBAL_EXPLAIN()) WHERE ATTRIBUTION > 0`); n < 2 {
+				t.Errorf("%d features with an attribution", n)
+			}
+			mustExec(t, in("snowflake"), "DROP VIEW IF EXISTS "+view)
+			mustExec(t, in("snowflake"), "DROP TABLE IF EXISTS "+rows)
+
+			// Scoring: every row's score replaces the model's old ones.
+			mustExec(t, in("duckdb"), `CREATE VIEW `+view+` AS SELECT `+person+` AS ROW_PERSON, `+features+` FROM (SELECT * FROM leads) AS q`)
+			mustExec(t, in("snowflake"), `CREATE TABLE IF NOT EXISTS `+scores+` (PERSON VARCHAR, MODEL_ID VARCHAR, SCORE FLOAT, SCORED_AT TIMESTAMP_NTZ)`)
+			for _, sql := range []string{
+				"BEGIN",
+				`DELETE FROM ` + scores + ` WHERE MODEL_ID = 'who-converts'`,
+				`INSERT INTO ` + scores + ` (PERSON, MODEL_ID, SCORE, SCORED_AT) SELECT ROW_PERSON, 'who-converts', ROW_SCORE, ` +
+					`CURRENT_TIMESTAMP()::TIMESTAMP_NTZ FROM (SELECT ROW_PERSON, ` + predict + ` AS ROW_SCORE FROM ` + view + `)`,
+				"COMMIT",
+			} {
+				mustExec(t, in("snowflake"), sql)
+			}
+			if n := count(t, in("snowflake"), `SELECT COUNT(*) FROM `+scores+` WHERE MODEL_ID = 'who-converts' AND SCORE BETWEEN 0 AND 1`); n != 1200 {
+				t.Errorf("%d of 1200 rows scored", n)
+			}
+
+			// Another team's rows are out of her reach: to learn from, as a
+			// method's input, and to score.
+			expectDenied(t, in("snowflake"), `CREATE IGLOO.ML.CLASSIFICATION "team_a"."STOLEN"(INPUT_DATA => SYSTEM$QUERY_REFERENCE(`+
+				`'SELECT spend, visits, region, converted FROM lake.team_b.leads'), TARGET_COLNAME => 'converted')`, "SELECT on table team_b.leads")
+			expectDenied(t, in("snowflake"), `SELECT COUNT(*) FROM TABLE(`+model+`!EVALUATE(INPUT_DATA => TABLE(lake.team_b.leads)))`,
+				"SELECT on table team_b.leads")
+			expectDenied(t, in("snowflake"), `SELECT `+model+`!PREDICT(INPUT_DATA => {*}) FROM lake.team_b.leads`, "SELECT on table team_b.leads")
+			expectDenied(t, in("snowflake"), `SELECT COUNT(*) FROM TABLE(`+model+`!GLOBAL_EXPLAIN()), lake.team_b.leads`,
+				"SELECT on table team_b.leads")
+
+			// And the other team's user reads nothing of her model.
+			toby := connect(t, r.url("toby", "toby-password"), mode)
+			mustExec(t, toby, "SET search_path = 'lake.team_b,memory.main'")
+			mustExec(t, toby, "SET sql_dialect = 'snowflake'")
+			expectCode(t, toby, `SELECT FEATURE FROM TABLE(`+model+`!GLOBAL_EXPLAIN())`, "42704", "does not exist or not authorized")
+			expectCode(t, toby, `SELECT `+model+`!PREDICT(INPUT_DATA => {'SPEND': 1}) FROM leads`, "42704", "does not exist or not authorized")
+			expectDenied(t, toby, `SELECT * FROM `+scores, "SELECT on table team_a.MODEL_SCORES")
+		})
+	}
 }

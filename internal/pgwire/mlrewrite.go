@@ -30,7 +30,12 @@ import (
 // as it is then. igloo_ml_predict reads the model's blob by its SHA-256,
 // on the server or on workers. Users may not call igloo_ml_predict or
 // igloo_ml_result themselves: their arguments are only ever what this
-// resolved, after its checks.
+// resolved, after its checks. igloo_ml_result itself gives a result only
+// to the session whose statement computed it (see models.Runtime.AddResult),
+// so a token that reached another session reads nothing there. That is
+// what lets users with the none role read results (see noneRoleFunction):
+// a result holds what its method computed from the model, which the user
+// may use, and from rows the user's own grants and policies let them read.
 
 const (
 	methodMarker  = "igloo_ml_method"
@@ -320,7 +325,7 @@ func (s *Server) keepResult(sess *session, res *models.Result, gen uint64) (stri
 	if s.modelRuntime.Gen() != gen {
 		return "", errModelsPurged
 	}
-	token := s.modelRuntime.AddResult(res)
+	token := s.modelRuntime.AddResult(sess, res)
 	sess.keepModelResult(s.modelRuntime, token)
 	sess.allowModel(token, gen)
 	return token, nil

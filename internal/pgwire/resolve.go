@@ -570,7 +570,7 @@ func (r *resolver) analyze(text string, view *object, depth int) (readSet, error
 				// Scans a table function makes show in the plan, unmatched.
 				break
 			}
-			if !allowedFunctions[strings.ToLower(f.name)] || f.schema != "" && !strings.EqualFold(f.schema, "main") {
+			if !noneRoleFunction(strings.ToLower(f.name)) || f.schema != "" && !strings.EqualFold(f.schema, "main") {
 				return rs, denied("%s reads data that grants do not cover, which needs the reader role", f.name)
 			}
 		}
