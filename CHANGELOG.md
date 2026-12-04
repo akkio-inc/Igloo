@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.17] - 2026-12-04
+
 ### Changed
 
 - The catalog is Lakekeeper 0.15.1, up from 0.14.0, in Docker Compose and
