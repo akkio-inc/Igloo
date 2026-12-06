@@ -291,6 +291,16 @@ func TestAIExplain(t *testing.T) {
 	}
 }
 
+func TestAISettingsRejectNonFinite(t *testing.T) {
+	for _, name := range []string{"ai_max_cost_usd", "ai_decision_threshold"} {
+		for _, value := range []string{"NaN", "+Inf", "-Inf"} {
+			if _, err := parseAISetting(&session{}, name, value); err == nil {
+				t.Errorf("%s accepted %s", name, value)
+			}
+		}
+	}
+}
+
 // TestAISettings reads and writes the session's AI settings.
 func TestAISettings(t *testing.T) {
 	t.Parallel()

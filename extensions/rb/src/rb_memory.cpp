@@ -76,15 +76,15 @@ void Account::Sync() {
 		FlushPending();
 	}
 	const int64_t now = bytes.load(std::memory_order_relaxed);
-	if (now <= reserved_hint.load(std::memory_order_relaxed)) {
-		return;
-	}
-	std::lock_guard<std::mutex> guard(lock);
 	if (budget > 0 && now > static_cast<int64_t>(budget)) {
 		throw OutOfMemoryException("%s: the bitmaps of one aggregate or expression hold %s, past rb_memory_budget (%s)",
 		                           BUDGET_EXCEEDED, StringUtil::BytesToHumanReadableString(now),
 		                           StringUtil::BytesToHumanReadableString(budget));
 	}
+	if (now <= reserved_hint.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(lock);
 	if (now <= static_cast<int64_t>(reserved)) {
 		return;
 	}

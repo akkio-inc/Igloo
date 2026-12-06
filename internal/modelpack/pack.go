@@ -221,6 +221,9 @@ func (p *Pack) Verify(name string) error {
 	if p.dir == "" {
 		return fmt.Errorf("the model pack is not set up (IGLOO_MODEL_DIR)")
 	}
+	if !nameRE.MatchString(name) {
+		return fmt.Errorf("model %q is %w", name, ErrNotInstalled)
+	}
 	_, _, err := p.verify(name, filepath.Join(p.dir, name))
 	return err
 }

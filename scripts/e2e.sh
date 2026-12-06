@@ -399,7 +399,7 @@ got="$(psql_admin -c '\d e2e_copy')"
 if grep -q "amount|numeric(10,2)" <<<"$got"; then pass '\d shows columns'; else fail "\\d: $got"; fi
 # Superset sets the search path to the schema of every query, and
 # load-media.sql above set it to one without views: nothing to warn about.
-if compose logs --no-color igloo 2>&1 | grep -q "could not keep views"; then
+if compose logs --no-color igloo 2>&1 | grep "could not keep views" >/dev/null; then
   fail "SET search_path to a schema without views logs a warning: $(compose logs --no-color igloo 2>&1 | grep -m1 "could not keep views")"
 else
   pass "SET search_path to a schema without views logs no warning"
@@ -973,7 +973,7 @@ else
 fi
 # A margin of the table, as a JSON value (a number or a string); a bare 0.30
 # would match the fractions of seconds of the events' timestamps.
-if docker logs "$project-lineage" 2>&1 | grep -qiE '"sql"|[:[,][[:space:]]*"?0\.30?"?[[:space:]]*[],}]|globex'; then
+if docker logs "$project-lineage" 2>&1 | grep -iE '"sql"|[:[,][[:space:]]*"?0\.30?"?[[:space:]]*[],}]|globex' >/dev/null; then
   fail "an OpenLineage event carries SQL or data"
 else
   pass "OpenLineage events carry neither SQL nor data"
@@ -1706,7 +1706,7 @@ fi
 psql_admin -c "SELECT count(*) FROM crm.people WHERE email = '$erase_email'" -c "SELECT count(*) FROM crm.people WHERE note = 'goes'" >/dev/null
 people_files="$(psql_admin -c "SELECT string_agg(chr(39) || file_path || chr(39), ',') FROM iceberg_metadata(lake.crm.people)")"
 cache_on=1
-curl -s "http://127.0.0.1:$http_port/metrics" | grep -q '^igloo_cache_limit_bytes 0$' && cache_on=0
+curl -s "http://127.0.0.1:$http_port/metrics" | grep '^igloo_cache_limit_bytes 0$' >/dev/null && cache_on=0
 if [ "$cache_on" = 1 ]; then
   expect "the read cache holds the person's files" "t" igloo "$admin_password" \
     "SELECT count(*) > 0 FROM cache_httpfs_cache_status_query() WHERE original_remote_path IN ($people_files)"
@@ -2025,7 +2025,7 @@ cached="$(psql_admin -c "SELECT sum(n), max(s) FROM cached")"
 compose restart igloo >/dev/null
 compose up -d --wait --wait-timeout 120 igloo >/dev/null
 expect "data survives a restart" "3" walt walt-password-1 "SELECT count(*) FROM e2e"
-if curl -s "http://127.0.0.1:$http_port/metrics" | grep -q '^igloo_cache_limit_bytes 0$'; then
+if curl -s "http://127.0.0.1:$http_port/metrics" | grep '^igloo_cache_limit_bytes 0$' >/dev/null; then
   printf '  skip  %s\n' "read cache: paused, the disk is almost full"
 else
   # The first read misses nothing: what the restore brought back DuckDB
@@ -2103,7 +2103,7 @@ expect "lets a writer copy it into the warehouse" "CREATE TABLE" walt walt-passw
 expect_error "but not the catalog's other tables" 42501 walt walt-password-1 "SELECT count(*) FROM partner.campaigns.private"
 if psql_admin -c "SHOW CONNECTIONS" | grep -q -e "$s3_secret"; then fail "a storage credential is shown"; else pass "storage credentials are never shown"; fi
 expect "nor recorded" "0" igloo "$admin_password" "SELECT count(*) FROM igloo.query_history WHERE query_text LIKE '%$s3_secret%'"
-if compose logs igloo 2>&1 | grep -q -e "$s3_secret"; then fail "a storage credential is in the logs"; else pass "nor logged"; fi
+if compose logs igloo 2>&1 | grep -F -e "$s3_secret" >/dev/null; then fail "a storage credential is in the logs"; else pass "nor logged"; fi
 expect_error "its tables are found when Igloo starts, so REFRESH is refused" 22023 igloo "$admin_password" "ALTER CONNECTION partner REFRESH"
 expect "dropping one detaches it" "DROP CONNECTION" igloo "$admin_password" "DROP CONNECTION mine"
 expect "admins join PostgreSQL, MySQL and Iceberg tables" "3|600" igloo "$admin_password" \
@@ -2169,7 +2169,7 @@ expect "and leaves them unnamed to readers without a grant on them" "0|1" rita r
      (SELECT count(*) FROM igloo.lineage WHERE downstream_name = 'e2e_regions' AND upstream_name IS NULL)"
 expect "connection passwords are never recorded" "0" igloo "$admin_password" \
   "SELECT count(*) FROM igloo.query_history WHERE query_text LIKE '%$crm_password%' OR query_text LIKE '%$ops_password%'"
-if compose logs igloo 2>&1 | grep -q -e "$crm_password" -e "$ops_password"; then fail "a connection password is in the logs"; else pass "nor logged"; fi
+if compose logs igloo 2>&1 | grep -F -e "$crm_password" -e "$ops_password" >/dev/null; then fail "a connection password is in the logs"; else pass "nor logged"; fi
 # Rotating the password: on the remote database, then in Igloo, no restart.
 crm_sql -c "ALTER ROLE crm PASSWORD 'crm-password-2'" >/dev/null
 warned "credentials rotate without a restart" crmdb "ALTER CONNECTION crmdb SET (password 'crm-password-2')"

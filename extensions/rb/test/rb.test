@@ -341,6 +341,13 @@ SET VARIABLE big = (SELECT bm FROM big)
 statement ok
 SET rb_memory_budget = '64KB'
 
+# A gradually growing aggregate must obey the budget even after its first
+# reservation, which rounds up to 4 MiB.
+statement error
+SELECT rb_count_distinct((hash(i) % 4294967295)::UINTEGER) FROM range(200000) r(i)
+----
+rb: bitmap memory budget exceeded
+
 statement error
 SELECT rb_cardinality(bm) FROM big
 ----

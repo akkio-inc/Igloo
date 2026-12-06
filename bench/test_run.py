@@ -65,6 +65,23 @@ class IglooTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_igloo("on")
 
+    def test_unknown_suite_fails_before_connecting(self):
+        argv = ["run.py", "--platform", "igloo", "--size", "c7g.4xlarge", "--scale", "1", "--suite", "missing"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(run, "connect") as connect, \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as exc:
+            run.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("no SQL queries found", errors.getvalue())
+        connect.assert_not_called()
+
+    def test_failed_query_closes_cursor(self):
+        conn = mock.Mock()
+        cur = conn.cursor.return_value
+        cur.execute.side_effect = RuntimeError("query failed")
+        with self.assertRaisesRegex(RuntimeError, "query failed"):
+            run.run_query(conn, "SELECT 1")
+        cur.close.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

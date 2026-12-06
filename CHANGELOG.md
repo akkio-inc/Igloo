@@ -9,6 +9,21 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- Distributed Top-K queries preserve the input rows needed by other window
+  functions when evaluating `QUALIFY`.
+- Flight SQL releases canceled statements when their session finishes its
+  current work, and bitmap aggregates enforce `rb_memory_budget` as they
+  grow and finalize.
+- Multi-table catalog commits honor every refresh hold. Model verification
+  validates names, and AI cost caps and decision thresholds reject non-finite
+  values.
+- Migration replays isolate scratch tables by run, discover empty custom
+  catalogs, and respect the source budget when setting statement timeouts.
+- The benchmark runner rejects empty suites and closes cursors after query
+  failures. `make tpch` propagates failures from `psql`.
+
 ## [1.0.0-rc.17] - 2026-12-04
 
 ### Changed

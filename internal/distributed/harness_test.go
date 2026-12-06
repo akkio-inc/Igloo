@@ -301,15 +301,25 @@ func newHarnessWith(t *testing.T, sf float64, files, n int, rb string, extension
 		h.exec(stmt)
 	}
 	if sf > 0 {
-		h.exec("INSTALL tpch")
-		h.exec("LOAD tpch")
-		h.exec(fmt.Sprintf("CALL dbgen(sf = %g)", sf))
+		h.generateTPCH(sf)
 		for _, name := range []string{"lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"} {
 			h.addTable(name, name, files)
 		}
 	}
 	h.startWorkers(n)
 	return h
+}
+
+// Concurrent calls to DuckDB's TPC-H generator can crash the test process,
+// even when they populate separate databases.
+var tpchGeneratorMu sync.Mutex
+
+func (h *harness) generateTPCH(sf float64) {
+	tpchGeneratorMu.Lock()
+	defer tpchGeneratorMu.Unlock()
+	h.exec("INSTALL tpch")
+	h.exec("LOAD tpch")
+	h.exec(fmt.Sprintf("CALL dbgen(sf = %g)", sf))
 }
 
 // packOnce installs Igloo's extension pack in IGLOO_TEST_EXTENSION_DIR

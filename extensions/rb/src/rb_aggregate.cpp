@@ -573,18 +573,21 @@ static void FinalizeEach(Vector &states, Vector &result, idx_t count, idx_t offs
 static void IdFinalizeCount(Vector &states, AggregateInputData &aggr, Vector &result, idx_t count, idx_t offset) {
 	Charged charged(aggr);
 	FinalizeEach<IdState, int64_t>(states, result, count, offset, [](IdState &st, Vector &) { return st.Count(); });
+	charged.Sync();
 }
 
 static void IdFinalizeBlob(Vector &states, AggregateInputData &aggr, Vector &result, idx_t count, idx_t offset) {
 	Charged charged(aggr);
 	FinalizeEach<IdState, string_t>(states, result, count, offset,
 	                                [](IdState &st, Vector &res) { return WriteBitmap(res, st.Finish()); });
+	charged.Sync();
 }
 
 static void PairFinalizeCount(Vector &states, AggregateInputData &aggr, Vector &result, idx_t count, idx_t offset) {
 	Charged charged(aggr);
 	FinalizeEach<PairState, int64_t>(states, result, count, offset,
 	                                 [](PairState &st, Vector &) { return st.Count(); });
+	charged.Sync();
 }
 
 //===--------------------------------------------------------------------===//
