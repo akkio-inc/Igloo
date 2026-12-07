@@ -721,6 +721,12 @@ func TestCleanRoomsInTheCatalog(t *testing.T) {
 		"SELECT * FROM igloo.tag_references", "SELECT * FROM igloo.policy_references", "SELECT * FROM igloo.lineage",
 		"SELECT * FROM igloo.table_usage", "SHOW OBJECTS", "SHOW OBJECTS IN SCHEMA marts",
 		"SELECT table_name, table_owner, comment, row_count FROM information_schema.tables WHERE table_owner IS NOT NULL",
+		"SELECT table_name FROM system.information_schema.tables",
+		"SELECT table_name, column_name FROM information_schema.columns",
+		"SELECT relname FROM pg_catalog.pg_class",
+		"SELECT tablename FROM pg_catalog.pg_tables",
+		"SELECT viewname FROM pg_catalog.pg_views",
+		"SELECT name FROM (SHOW ALL TABLES)",
 	}
 	for name, conn := range map[string]*pgx.Conn{"another party": rs.rita, "a writer": rs.w, "an admin": rs.admin} {
 		expectRows(t, conn, tables, "public.summary")

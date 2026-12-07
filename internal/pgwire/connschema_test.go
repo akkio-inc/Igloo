@@ -128,7 +128,13 @@ func testSchemaNamedLikeAConnections(t *testing.T, pg remoteDatabase, start func
 		// The connection's table still needs a grant on it, and a table
 		// only the connection has is not found by the catalog's schema.
 		expectDenied(t, conn, "SELECT count(*) FROM "+remoteAudit, "sf."+schema+".audit_events")
-		if _, err := conn.Exec(ctx, "SELECT count(*) FROM "+schema+".leads"); pgCode(err) != "42P01" {
+		code := "42P01"
+		if conn == nora {
+			// Her grant covers just audit_events, so the existence of another
+			// table in this schema is private.
+			code = "42501"
+		}
+		if _, err := conn.Exec(ctx, "SELECT count(*) FROM "+schema+".leads"); pgCode(err) != code {
 			t.Errorf("%s: a table only the connection has: %v", userName(t, conn), err)
 		}
 	}

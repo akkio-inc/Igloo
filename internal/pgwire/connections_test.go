@@ -412,18 +412,15 @@ func TestConnectionGrants(t *testing.T) {
 				expectDenied(t, rita, sql, "connection crm")
 				expectDenied(t, nina, sql, "")
 			}
-			// Metadata needs no grant, as for Iceberg tables.
-			for _, sql := range []string{
-				"DESCRIBE " + customers,
-				"SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'crm'",
-				"SELECT count(*) FROM duckdb_columns() WHERE database_name = 'crm'",
-			} {
-				expectAllowed(t, rita, sql)
-				expectAllowed(t, nina, sql)
+			for _, conn := range []*pgx.Conn{rita, nina} {
+				expectDenied(t, conn, "DESCRIBE "+customers)
+				expectRows(t, conn, "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'crm'", "0")
+				expectDenied(t, conn, "SELECT count(*) FROM duckdb_columns() WHERE database_name = 'crm'")
 			}
 
 			// A grant on one table.
 			mustExec(t, fs.admin, "GRANT SELECT ON TABLE "+customers+" TO "+userName(t, rita))
+			expectAllowed(t, rita, "DESCRIBE "+customers)
 			if n := count(t, rita, "SELECT count(*) FROM lake.public.audiences a JOIN "+customers+" c ON c.id = a.customer_id WHERE c.region = 'east'"); n != 2 {
 				t.Errorf("join with Iceberg's stand-in: %d", n)
 			}
@@ -649,6 +646,39 @@ func TestConnectionsInTheCatalog(t *testing.T) {
 			t.Errorf("%s sees a connection's tables without a grant: %q", userName(t, conn), got)
 		}
 	}
+	t.Run("reader metadata follows connection grants", func(t *testing.T) {
+		check := func(names, columns []string) {
+			t.Helper()
+			var schemas []string
+			if len(names) != 0 {
+				schemas = []string{schema}
+			}
+			expectRows(t, rita, "SELECT schema_name FROM information_schema.schemata WHERE catalog_name='crm' AND schema_name=$$"+schema+"$$", schemas...)
+			expectRows(t, rita, "SELECT nspname FROM pg_namespace WHERE nspname=$$"+schema+"$$", schemas...)
+			expectRows(t, rita, "SELECT table_name FROM information_schema.tables WHERE table_catalog='crm' ORDER BY 1", names...)
+			expectRows(t, rita, "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=$$"+schema+"$$ ORDER BY 1", names...)
+			expectRows(t, rita, "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname=$$"+schema+"$$ ORDER BY 1", names...)
+			expectRows(t, rita, "SELECT column_name FROM information_schema.columns WHERE table_catalog='crm' ORDER BY 1", columns...)
+			expectRows(t, rita, `SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+				JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$$`+schema+"$$ ORDER BY 1", columns...)
+		}
+		check(nil, nil)
+		for _, g := range []struct {
+			object  string
+			names   []string
+			columns []string
+		}{
+			{"TABLE " + customers, []string{"customers"}, []string{"id", "name", "region"}},
+			{"SCHEMA crm." + schema, []string{"customers", "pii"}, []string{"id", "id", "name", "region", "ssn"}},
+			{"CONNECTION crm", []string{"customers", "pii"}, []string{"id", "id", "name", "region", "ssn"}},
+		} {
+			user := userName(t, rita)
+			mustExec(t, fs.admin, "GRANT SELECT ON "+g.object+" TO "+user)
+			check(g.names, g.columns)
+			mustExec(t, fs.admin, "REVOKE SELECT ON "+g.object+" FROM "+user)
+			check(nil, nil)
+		}
+	})
 	// A grant on one table shows it, with its columns, and no other.
 	mustExec(t, fs.admin, "GRANT SELECT ON TABLE "+customers+" TO "+userName(t, nina))
 	fs.srv.sessions.expire(userName(t, nina))

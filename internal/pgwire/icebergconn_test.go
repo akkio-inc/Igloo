@@ -56,11 +56,23 @@ type remoteCatalog struct {
 
 const remoteCredential = "igloo-client:a-client-secret-for-tests"
 
+// Start the HTTP handler after publishing the URL it returns to native
+// clients in its configuration response.
+func newConnectionTestCatalog(t *testing.T, dir string) *icebergtest.Catalog {
+	t.Helper()
+	c := icebergtest.NewCatalog(dir)
+	c.Close()
+	srv := httptest.NewUnstartedServer(c)
+	c.URL = "http://" + srv.Listener.Addr().String() + "/catalog"
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return c
+}
+
 func newRemoteCatalog(t *testing.T) *remoteCatalog {
 	t.Helper()
 	rc := &remoteCatalog{dir: filepath.Join(t.TempDir(), "remote"), token: "token-1"}
-	rc.fake = icebergtest.NewCatalog(rc.dir)
-	t.Cleanup(rc.fake.Close)
+	rc.fake = newConnectionTestCatalog(t, rc.dir)
 	target, _ := url.Parse(rc.fake.URL)
 	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
 		r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = target.Scheme, target.Host, target.Host
@@ -154,8 +166,7 @@ func startIcebergServer(t *testing.T, store *federation.MemoryStore, rc *remoteC
 	cfg := config.Config{DuckDB: config.DuckDB{ExtensionDir: ext, TempDir: t.TempDir()}}
 	lakeDir := filepath.Join(t.TempDir(), "lake")
 	if lake {
-		fake := icebergtest.NewCatalog(lakeDir)
-		t.Cleanup(fake.Close)
+		fake := newConnectionTestCatalog(t, lakeDir)
 		cfg.Catalog = config.Catalog{URI: fake.URL, Warehouse: "test", Name: "lake", Schema: "public"}
 		cfg.Storage = config.Storage{Location: lakeDir, S3: config.S3{Region: "us-east-1", URLStyle: "path", AccessKeyID: "unused", SecretAccessKey: "unused"}}
 	}
@@ -336,7 +347,8 @@ func testIcebergConnection(t *testing.T, lake bool) {
 	}
 	// In other case it names no table: DuckDB looks tables of Iceberg REST
 	// catalogs up as their catalogs name them.
-	expectQueryFails(t, rita, "SELECT * FROM ext.sales.ORDERS", "does not exist")
+	expectQueryFails(t, is.admin, "SELECT * FROM ext.sales.ORDERS", "does not exist")
+	expectDenied(t, rita, "SELECT * FROM ext.sales.ORDERS")
 	// Nor through the files.
 	files := remoteDataFiles(t, rc.dir)
 	if len(files) == 0 {
@@ -348,11 +360,11 @@ func testIcebergConnection(t *testing.T, lake bool) {
 	expectDenied(t, walt, "CREATE TABLE lake.public.stolen AS SELECT * FROM "+pii, "")
 	expectDenied(t, walt, "INSERT INTO lake.public.audiences SELECT id, ssn FROM "+pii, "")
 	expectDenied(t, walt, "CREATE VIEW lake.public.v_pii AS SELECT * FROM "+pii, "")
-	// Metadata needs no grant, as for other connections.
-	expectAllowed(t, rita, "DESCRIBE "+orders)
+	expectDenied(t, rita, "DESCRIBE "+orders)
 
 	// A grant on one table.
 	mustExec(t, is.admin, "GRANT SELECT ON TABLE "+orders+" TO "+userName(t, rita))
+	expectAllowed(t, rita, "DESCRIBE "+orders)
 	if n := count(t, rita, "SELECT count(*) FROM lake.public.audiences a JOIN "+orders+" o ON o.customer_id = a.customer_id WHERE o.id < $1", 9); n != 6 {
 		t.Errorf("reader, join with a parameter: %d", n)
 	}

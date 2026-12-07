@@ -119,7 +119,7 @@ func TestRewriteCatalogQuery(t *testing.T) {
 		// SQLAlchemy 1.4's indexes (Superset).
 		"FROM pg_class t LEFT JOIN pg_attribute a ON t.oid = a.attrelid AND a.attnum = ANY(ix.indkey) WHERE x = ANY($1)": "FROM pg_class t LEFT JOIN pg_attribute a ON t.oid = a.attrelid AND list_contains(ix.indkey, a.attnum) WHERE x = ANY($1)",
 		// Metabase quotes the qualifier.
-		`SELECT * FROM "pg_catalog"."pg_class" AS "c" JOIN "pg_catalog"."pg_tables" t ON true, "pg_catalog".format_type(1, 2), '"pg_catalog"."pg_type"'`: `SELECT * FROM "pg_class" AS "c" JOIN "pg_catalog"."pg_tables" t ON true, format_type(1, 2), '"pg_catalog"."pg_type"'`,
+		`SELECT * FROM "pg_catalog"."pg_class" AS "c" JOIN "pg_catalog"."pg_tables" t ON true, "pg_catalog".format_type(1, 2), '"pg_catalog"."pg_type"'`: `SELECT * FROM "pg_class" AS "c" JOIN "pg_tables" t ON true, format_type(1, 2), '"pg_catalog"."pg_type"'`,
 	}
 	for in, want := range cases {
 		if got := rewriteCatalogQuery(in); got != want {
