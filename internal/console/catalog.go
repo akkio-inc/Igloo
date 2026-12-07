@@ -375,7 +375,7 @@ func (c *Console) object(w http.ResponseWriter, r *http.Request, req *request) {
 			is("table_catalog", "table_schema", "table_name"),
 		`SELECT upstream_type, upstream_database, upstream_schema, upstream_name, downstream_database, downstream_schema,
 			downstream_name, last_seen, statements, last_job FROM igloo.lineage`,
-		"SELECT sql FROM duckdb_views() WHERE NOT internal AND lower(schema_name) = lower("+s+") AND lower(view_name) = lower("+n+") LIMIT 1",
+		"SELECT definition FROM pg_catalog.pg_views WHERE lower(schemaname) = lower("+s+") AND lower(viewname) = lower("+n+") LIMIT 1",
 	)
 	if err != nil {
 		writeSQLError(w, err)

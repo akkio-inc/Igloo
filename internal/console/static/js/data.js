@@ -9,15 +9,18 @@ import { createGrid } from './grid.js';
 
 // Tables of the current database (the Iceberg catalog), and views: Igloo
 // keeps a copy of each catalog view in DuckDB's own database.
+// Only list a main schema if the Iceberg catalog has that namespace.
 const OBJECTS = `
-SELECT schema_name, table_name AS name, 'table' AS kind, database_name, current_database() AS catalog FROM duckdb_tables()
-  WHERE database_name = current_database() AND NOT temporary AND NOT internal
+SELECT table_schema AS schema_name, table_name AS name, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END AS kind,
+  table_catalog AS database_name, current_database() AS catalog
+FROM information_schema.tables
+WHERE (table_type = 'BASE TABLE' AND table_catalog = current_database())
+   OR (table_type = 'VIEW' AND table_catalog NOT IN ('temp', 'system') AND table_schema NOT IN ('information_schema', 'pg_catalog'))
 UNION ALL
-SELECT schema_name, view_name, 'view', database_name, current_database() FROM duckdb_views()
-  WHERE NOT temporary AND NOT internal AND schema_name NOT IN ('information_schema', 'pg_catalog')
-UNION ALL
-SELECT schema_name, NULL, 'schema', database_name, current_database() FROM duckdb_schemas()
-  WHERE database_name = current_database() AND NOT internal AND schema_name NOT IN ('information_schema', 'pg_catalog')
+SELECT schema_name, NULL, 'schema', catalog_name, current_database() FROM information_schema.schemata
+WHERE catalog_name = current_database() AND schema_name NOT IN ('information_schema', 'pg_catalog')
+  AND (schema_name <> 'main' OR EXISTS (
+    SELECT 1 FROM igloo.schemata WHERE catalog_name = current_database() AND schema_name = 'main'))
 ORDER BY 1, 2`;
 
 export function createData(app) {
@@ -124,22 +127,19 @@ export function createData(app) {
     const s = api.literal(o.schema);
     const n = api.literal(o.name);
     const d = api.literal(o.database);
+    const isView = o.kind === 'view';
     let info;
     try {
       // One request: column details (with comments), the object's comment,
       // a view's definition, and the policies and tags of a table.
       const results = await api.lookupAll(`
-SELECT c.column_name, c.data_type, c.is_nullable, coalesce(m.comment, c.comment) AS comment
-FROM duckdb_columns() c
-LEFT JOIN igloo_comments() m ON m.table_schema = c.schema_name AND m.table_name = c.table_name
-  AND lower(m.column_name) = lower(c.column_name)
-WHERE c.database_name = ${d} AND c.schema_name = ${s} AND c.table_name = ${n}
-ORDER BY c.column_index;
-SELECT coalesce(
-  (SELECT comment FROM igloo_comments() WHERE table_schema = ${s} AND table_name = ${n} AND column_name IS NULL LIMIT 1),
-  (SELECT comment FROM duckdb_tables() WHERE database_name = ${d} AND schema_name = ${s} AND table_name = ${n}),
-  (SELECT comment FROM duckdb_views() WHERE database_name = ${d} AND schema_name = ${s} AND view_name = ${n})) AS comment;
-SELECT sql FROM duckdb_views() WHERE database_name = ${d} AND schema_name = ${s} AND view_name = ${n};
+SELECT column_name, data_type, is_nullable = 'YES' AS is_nullable, column_comment AS comment
+FROM information_schema.columns
+WHERE table_catalog = ${d} AND table_schema = ${s} AND table_name = ${n}
+ORDER BY ordinal_position;
+SELECT (SELECT table_comment FROM information_schema.tables
+  WHERE table_catalog = ${d} AND table_schema = ${s} AND table_name = ${n}) AS comment;
+SELECT definition AS sql FROM pg_catalog.pg_views WHERE ${isView} AND schemaname = ${s} AND viewname = ${n};
 SELECT policy_name, policy_kind, ref_column_name, tag_name FROM igloo.policy_references
 WHERE ref_database_name = ${d} AND lower(ref_schema_name) = lower(${s}) AND lower(ref_entity_name) = lower(${n});
 SELECT column_name, tag_name, tag_value FROM igloo.tag_references
@@ -176,7 +176,7 @@ WHERE object_database = ${d} AND lower(object_schema) = lower(${s}) AND lower(ob
       definition: () => h('pre', { class: 'definition mono', text: info.definition }),
     };
     const names = [['columns', `Columns (${info.columns.length})`], ['sample', 'Sample rows']];
-    if (o.kind === 'view') names.push(['definition', 'Definition']);
+    if (isView) names.push(['definition', 'Definition']);
     const select = (key) => {
       for (const b of tabButtons) b.setAttribute('aria-selected', String(b.dataset.key === key));
       panel.classList.toggle('flush', key === 'sample');

@@ -279,7 +279,7 @@ csrf="$(sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p' <<<"$login")"
 if [ -n "$csrf" ]; then pass "console sign-in"; else fail "console sign-in: $login"; fi
 got="$(console_post /api/query '{"sql":"SELECT count(*) AS n FROM e2e"}' "$csrf")"
 if grep -q '"rows":\[\["3"\]\]' <<<"$got"; then pass "console runs a query as the user"; else fail "console query: $got"; fi
-got="$(console_post /api/query "{\"sql\":\"SELECT count(*) FROM duckdb_columns() WHERE table_name = 'e2e'\"}" "$csrf")"
+got="$(console_post /api/query "{\"sql\":\"SELECT count(*) FROM information_schema.columns WHERE table_catalog = 'lake' AND table_schema = 'public' AND table_name = 'e2e'\"}" "$csrf")"
 if grep -q '"rows":\[\["3"\]\]' <<<"$got"; then pass "console reads Iceberg columns"; else fail "console columns: $got"; fi
 got="$(console_post /api/query '{"sql":"DROP USER rita"}' "$csrf")"
 if grep -q '"code":"42501"' <<<"$got"; then pass "console statements are authorized as SQL ones"; else fail "console authorization: $got"; fi
@@ -1128,9 +1128,9 @@ expect_soon "its lineage" "TABLE|partners|spend" igloo "$admin_password" \
   "SELECT upstream_type, upstream_schema, upstream_name FROM igloo.lineage WHERE downstream_name = 'spend_by_client'"
 expect_error "but not with a table not granted" 42501 nora nora-password-1 \
   "SELECT count(*) FROM partners.spend, (SELECT max(n) FROM lake.public.contended)"
-# The view's SQL, which anyone can list, names the proxy's file URLs.
-proxy_url="$(psql_as nora nora-password-1 -c "SELECT regexp_extract(sql, '(http://127[.]0[.]0[.]1[^'']*)', 1)
-  FROM duckdb_views() WHERE view_name = 'spend'")" || true
+# The granted view's definition names the proxy's file URLs.
+proxy_url="$(psql_as nora nora-password-1 -c "SELECT regexp_extract(definition, '(http://127[.]0[.]0[.]1[^'']*)', 1)
+  FROM pg_catalog.pg_views WHERE schemaname = 'partners' AND viewname = 'spend'")" || true
 if [[ "$proxy_url" == http://127.0.0.1:* ]]; then pass "the external table's view lists proxy URLs"; else fail "proxy URL: $proxy_url"; fi
 expect_error "which users with role none cannot read directly" 42501 nora nora-password-1 \
   "SELECT count(*) FROM read_parquet('$proxy_url')"
@@ -2128,9 +2128,12 @@ got="$(psql_admin -c "EXPLAIN SELECT email FROM crmdb.sales.customers WHERE regi
 if grep -q "POSTGRES_SCAN" <<<"$got" && grep -q "region='east'" <<<"$got"; then pass "the filter is pushed down"; else fail "pushdown: $got"; fi
 expect_error "readers need a grant on a connection" 42501 rita rita-password-1 "SELECT count(*) FROM crmdb.sales.customers"
 expect_error "so do users with no role" 42501 nora nora-password-1 "SELECT count(*) FROM crmdb.sales.customers"
-expect "the system catalogs list connections' tables" "2" nora nora-password-1 \
-  "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'crmdb' AND table_schema = 'sales'"
+crm_sales_tables="SELECT count(*), string_agg(table_name, ',' ORDER BY table_name)
+  FROM information_schema.tables WHERE table_catalog = 'crmdb' AND table_schema = 'sales'"
+expect "nora sees no sales tables before a grant" "0|" nora nora-password-1 "$crm_sales_tables"
+expect "an admin sees both sales tables" "2|customers,pii" igloo "$admin_password" "$crm_sales_tables"
 expect "a grant on a table of a connection" "GRANT" igloo "$admin_password" "GRANT SELECT ON TABLE crmdb.sales.customers TO analysts"
+expect "nora sees only the granted sales table" "1|customers" nora nora-password-1 "$crm_sales_tables"
 expect "lets a user with no role join it with Iceberg tables" "3" nora nora-password-1 \
   "SELECT count(*) FROM e2e i JOIN crmdb.sales.customers c ON c.id = i.id"
 expect "a masking policy on a connection's table" "ALTER TABLE" igloo "$admin_password" \
@@ -2197,8 +2200,8 @@ crm_sql -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE 
 expect "and the connection keeps working" "1000" igloo "$admin_password" "SELECT count(*) FROM crmdb.sales.customers"
 # One database going down breaks nothing else.
 docker stop -t 1 "$project-crm" >/dev/null
-expect "with a database down, catalogs still list its tables" "2" nora nora-password-1 \
-  "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'crmdb' AND table_schema = 'sales'"
+expect "with the database down, nora still sees only her granted sales table" "1|customers" nora nora-password-1 "$crm_sales_tables"
+expect "an admin still sees both sales tables" "2|customers,pii" igloo "$admin_password" "$crm_sales_tables"
 expect "and so does the data catalog" "2|t" igloo "$admin_password" \
   "SELECT (SELECT count(*) FROM igloo.tables WHERE table_catalog = 'crmdb'), (SELECT count(*) > 0 FROM igloo.lineage)"
 expect "and everything else works" "3|3" rita rita-password-1 \
