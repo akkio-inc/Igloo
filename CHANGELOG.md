@@ -9,8 +9,37 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Changed
+
+- Built with Go 1.27.4 and current AWS SDK Go v2 patches; bundled RustFS is
+  1.0.7 in Docker Compose and the Helm chart, `cosign-installer` is 4.1.4,
+  and the site builds with Starlight 0.43.2 and `sharp` 0.35.6.
+
 ### Fixed
 
+- Multi-tenant catalog metadata isolation: `information_schema`, `pg_catalog`
+  compatibility views, and DuckDB metadata functions now filter schemas,
+  tables, views, columns, and attached connections by the caller's grants and
+  clean-room visibility, blocking raw metadata bypasses for non-admin users.
+- Pre-authorization bind and catalog errors no longer leak unauthorized table
+  names, column names (`Candidate bindings`), or fuzzy-match suggestions
+  (`Did you mean`) to callers without grants on those objects.
+- Repeated simple queries by `none`-role users now cache table-function lists,
+  unbound parse references, and verified direct single-table reads across
+  statements (with generation-based invalidation) instead of re-querying
+  `duckdb_functions()`, re-running `EXPLAIN`, and re-preparing on every call.
+- On macOS and BSD, client-disconnect detection uses `kqueue` `EV_EOF` so a
+  closed TLS peer with unread `close_notify` bytes still cancels its running
+  statement.
+- The catalog proxy refuses `remove-schemas` updates on single-table and
+  multi-table commits before forwarding them to Lakekeeper.
+- View creation and rename reject `+` and ASCII control characters upfront,
+  and `COMMENT ON COLUMN` skips committing a new schema version when the
+  comment is unchanged.
+- Compaction reads repeated position-delete file paths as an Arrow dictionary,
+  keeping large delete rewrites well within `IGLOO_MAINTENANCE_MEMORY`.
+- Migration reports skip Snowflake `RESULT_SCAN(...)` queries before sampling
+  with a clear reason instead of reporting them as replay failures.
 - Distributed Top-K queries preserve the input rows needed by other window
   functions when evaluating `QUALIFY`.
 - Flight SQL releases canceled statements when their session finishes its
