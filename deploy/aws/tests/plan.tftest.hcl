@@ -201,8 +201,17 @@ run "defaults" {
   }
 
   assert {
-    condition     = aws_db_instance.this.engine == "postgres" && aws_db_instance.this.engine_version == "17"
-    error_message = "RDS must run PostgreSQL 17."
+    condition     = aws_db_instance.this.engine == "postgres" && aws_db_instance.this.engine_version == "18"
+    error_message = "RDS must run PostgreSQL 18."
+  }
+
+  assert {
+    condition = (
+      aws_db_parameter_group.this.family == "postgres18" &&
+      aws_db_instance.this.parameter_group_name == aws_db_parameter_group.this.name &&
+      one([for p in aws_db_parameter_group.this.parameter : p.value if p.name == "ssl_groups"]) == "X25519MLKEM768,SecP256r1MLKEM768,X25519,prime256v1,secp384r1"
+    )
+    error_message = "RDS must attach a PostgreSQL 18 parameter group preferring hybrid post-quantum ssl_groups with classical fallback."
   }
 
   assert {

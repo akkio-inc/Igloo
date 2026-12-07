@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -138,14 +139,11 @@ func TestCatalogShowsOnlyWhatTheUserMaySee(t *testing.T) {
 		t.Errorf("an admin's SHOW OBJECTS IN SCHEMA sales: %q", got)
 	}
 
-	// information_schema lists every table's name, as before, but the
-	// owners, comments and sizes only of those the user may see.
+	// Names, comments and statistics have the same visibility.
 	info := `SELECT table_schema, table_name, table_owner, comment, TABLE_COMMENT, row_count, bytes, last_altered IS NOT NULL
 		FROM information_schema.tables WHERE table_catalog = 'lake' ORDER BY 1, 2`
 	if got, want := texts(t, nora, info), []string{
 		"public|orders|igloo|One row per order|One row per order|2|1000|true",
-		"public|secrets|NULL|NULL|NULL|NULL|NULL|false",
-		"sales|leads|NULL|NULL|NULL|NULL|NULL|false",
 	}; !slices.Equal(got, want) {
 		t.Errorf("nora's information_schema.tables: %q, want %q", got, want)
 	}
@@ -153,7 +151,7 @@ func TestCatalogShowsOnlyWhatTheUserMaySee(t *testing.T) {
 		t.Errorf("an admin's information_schema.tables: %q", got)
 	}
 	if got, want := texts(t, nora, "SELECT schema_name, schema_owner, comment FROM information_schema.schemata WHERE catalog_name = 'lake' ORDER BY 1"),
-		[]string{"main|duckdb|NULL", "public|igloo|Shared tables", "sales|duckdb|NULL"}; !slices.Equal(got, want) {
+		[]string{"main|duckdb|NULL", "public|igloo|Shared tables"}; !slices.Equal(got, want) {
 		t.Errorf("nora's information_schema.schemata: %q, want %q", got, want)
 	}
 	// Flight SQL's metadata commands read it as DuckDB's own.
@@ -186,6 +184,77 @@ func TestCatalogShowsOnlyWhatTheUserMaySee(t *testing.T) {
 	cs.srv.sessions.expire("nora")
 	if got := texts(t, nora, "SELECT * FROM igloo.tables"); len(got) != 0 {
 		t.Errorf("without grants, nora sees tables: %q", got)
+	}
+}
+
+func TestCatalogRelationVisibility(t *testing.T) {
+	t.Parallel()
+	cs := startCatalogServer(t)
+	nora := cs.user(t, "nora", auth.RoleNone, pgx.QueryExecModeCacheStatement)
+	for _, q := range []string{
+		"CREATE SCHEMA lake.alpha", "CREATE SCHEMA memory.alpha", "CREATE SCHEMA memory.sales",
+		"CREATE VIEW memory.alpha.summary AS SELECT 1 AS quantity",
+		"CREATE VIEW memory.sales.prospects AS SELECT 1 AS forecast",
+		"CREATE MACRO memory.alpha.visible_label(x) AS x",
+		"CREATE MACRO memory.sales.private_label(x) AS x",
+		"GRANT SELECT ON SCHEMA lake.alpha TO nora", "GRANT SELECT ON TABLE lake.public.orders TO nora",
+	} {
+		mustExec(t, cs.admin, q)
+	}
+	for _, q := range []string{
+		"SELECT table_name FROM information_schema.tables",
+		"SELECT table_name FROM system.information_schema.tables",
+		"SELECT relname FROM pg_catalog.pg_class",
+		"SELECT relname FROM system.pg_catalog.pg_class",
+		"SELECT tablename FROM pg_catalog.pg_tables UNION ALL SELECT viewname FROM pg_catalog.pg_views",
+		"SELECT name FROM (SHOW ALL TABLES)",
+	} {
+		expectRows(t, nora, "SELECT DISTINCT t.* FROM ("+q+") t(name) WHERE name IN ('orders','secrets','leads','summary','prospects') ORDER BY 1",
+			"orders", "summary")
+	}
+	for _, q := range []string{
+		"SELECT schema_name FROM information_schema.schemata",
+		"SELECT schema_name FROM system.information_schema.schemata",
+		"SELECT nspname FROM pg_catalog.pg_namespace",
+	} {
+		expectRows(t, nora, "SELECT DISTINCT t.* FROM ("+q+") t(name) WHERE name IN ('alpha','sales','public') ORDER BY 1",
+			"alpha", "public")
+	}
+	for _, q := range []string{
+		"SELECT column_name FROM information_schema.columns",
+		"SELECT column_name FROM system.information_schema.columns",
+		"SELECT attname FROM pg_catalog.pg_attribute",
+	} {
+		expectRows(t, nora, "SELECT DISTINCT t.* FROM ("+q+") t(name) WHERE name IN ('amount','code','quantity','forecast') ORDER BY 1",
+			"amount", "quantity")
+	}
+	expectRows(t, nora, "SHOW TABLES FROM lake.public", "orders")
+	expectRows(t, nora, "SELECT name FROM (SHOW TABLES) WHERE name IN ('orders','secrets')", "orders")
+	expectRows(t, nora, "SELECT viewname FROM pg_views WHERE definition LIKE '% AS forecast%'")
+	expectRows(t, nora, "SELECT DISTINCT proname FROM pg_catalog.pg_proc WHERE proname IN ('visible_label','private_label')", "visible_label")
+	expectRows(t, nora, "SELECT function_name FROM information_schema.functions WHERE function_name IN ('visible_label','private_label')", "visible_label")
+	oid := count(t, cs.admin, "SELECT oid FROM pg_class WHERE relname = 'prospects'")
+	expectRows(t, nora, fmt.Sprintf("SELECT pg_catalog.pg_get_viewdef(%d) IS NULL", oid), "true")
+	expectRows(t, nora, "SELECT pg_get_viewdef(oid, true) IS NOT NULL FROM pg_class WHERE relname = 'summary'", "true")
+	mustExec(t, cs.admin, "REVOKE SELECT ON SCHEMA lake.alpha FROM nora")
+	expectRows(t, nora, "SELECT viewname FROM pg_views WHERE viewname = 'summary'")
+}
+
+func TestCatalogSessionTemporaryObjects(t *testing.T) {
+	t.Parallel()
+	cs := startCatalogServer(t)
+	nora := cs.user(t, "nora", auth.RoleWriter, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, nora, "CREATE TEMP TABLE working_rows(quantity INTEGER)")
+	mustExec(t, nora, "CREATE TEMP VIEW working_view AS SELECT quantity FROM working_rows")
+	mustExec(t, cs.admin, "CREATE TEMP TABLE other_session_rows(quantity INTEGER)")
+	mustExec(t, cs.admin, "ALTER USER nora ROLE none")
+	for _, q := range []string{
+		"SELECT table_name FROM information_schema.tables WHERE table_catalog='temp'",
+		"SELECT relname FROM pg_class WHERE relnamespace=pg_my_temp_schema()",
+		"SELECT name FROM (SHOW ALL TABLES) WHERE temporary",
+	} {
+		expectRows(t, nora, "SELECT name FROM ("+q+") t(name) WHERE name IN ('working_rows','working_view','other_session_rows') ORDER BY 1",
+			"working_rows", "working_view")
 	}
 }
 

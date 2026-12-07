@@ -44,6 +44,17 @@ const PendingLifetime = 10 * time.Minute
 // discoveryRetry spaces out attempts to reach a provider that failed.
 const discoveryRetry = 30 * time.Second
 
+// asymmetricSigningAlgs lists every asymmetric JWT signature algorithm
+// go-oidc supports (excluding symmetric HS* and "none"). Used for access
+// tokens — whose signing algorithm need not match id_token_signing_alg_values_supported —
+// and as the fallback when a discovery document omits that field.
+var asymmetricSigningAlgs = []string{
+	oidc.RS256, oidc.RS384, oidc.RS512,
+	oidc.ES256, oidc.ES384, oidc.ES512,
+	oidc.PS256, oidc.PS384, oidc.PS512,
+	oidc.EdDSA,
+}
+
 // googleIssuer is shared by every Google account; only its "hd" claim says
 // which Workspace an account belongs to.
 const googleIssuer = "https://accounts.google.com"
@@ -223,7 +234,7 @@ func (s *Service) Finish(ctx context.Context, pending Pending, code string) (Ide
 	if !ok || raw == "" {
 		return Identity{}, errors.New("the identity provider returned no ID token; is the openid scope allowed?")
 	}
-	idToken, err := p.VerifierContext(ctx, &oidc.Config{ClientID: s.cfg.ClientID}).Verify(ctx, raw)
+	idToken, err := p.VerifierContext(ctx, s.idTokenVerifierConfig(p)).Verify(ctx, raw)
 	if err != nil {
 		return Identity{}, fmt.Errorf("verify the ID token: %w", err)
 	}
@@ -247,6 +258,20 @@ func (s *Service) Finish(ctx context.Context, pending Pending, code string) (Ide
 		id.AccountID = id.Subject
 	}
 	return id, nil
+}
+
+// idTokenVerifierConfig honors the provider's declared asymmetric signing
+// algorithms when discovery lists them, and otherwise allows every asymmetric
+// algorithm go-oidc supports rather than falling back to RS256 alone.
+func (s *Service) idTokenVerifierConfig(p *oidc.Provider) *oidc.Config {
+	cfg := &oidc.Config{ClientID: s.cfg.ClientID, Now: s.now}
+	var meta struct {
+		Algorithms []string `json:"id_token_signing_alg_values_supported"`
+	}
+	if err := p.Claims(&meta); err != nil || len(meta.Algorithms) == 0 {
+		cfg.SupportedSigningAlgs = asymmetricSigningAlgs
+	}
+	return cfg
 }
 
 // redactOAuthError keeps a token endpoint's error code and description but

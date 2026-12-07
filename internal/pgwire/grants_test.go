@@ -136,7 +136,7 @@ func TestNoneRoleReadsOnlyGrantedTables(t *testing.T) {
 				"SELECT (SELECT max(amount) FROM orders) AS m",
 				"SELECT * FROM orders WHERE id IN (SELECT id FROM orders)",
 				"SUMMARIZE orders",
-				"DESCRIBE secrets",
+				"DESCRIBE orders",
 				"EXPLAIN SELECT * FROM orders",
 				"SET VARIABLE top = (SELECT max(amount) FROM orders)",
 				"CALL pragma_table_info('orders')",
@@ -158,6 +158,7 @@ func TestNoneRoleReadsOnlyGrantedTables(t *testing.T) {
 				"EXPLAIN SELECT * FROM secrets",
 				"SET VARIABLE x = (SELECT max(code) FROM secrets)",
 				"SUMMARIZE secrets",
+				"DESCRIBE secrets",
 			} {
 				expectDenied(t, nina, sql, "secrets")
 			}
@@ -193,7 +194,7 @@ func TestNoneRoleCannotReadFilesOrBypassAnalysis(t *testing.T) {
 		// the write before the role check names it; both deny with 42501.
 		"COPY orders TO 's3://bucket/out.parquet'":                  "",
 		"SELECT 1; SELECT * FROM lake.sales.leads":                  "sales.leads",
-		"SELECT * FROM orders, (FROM duckdb_tables()), sales.leads": "sales.leads",
+		"SELECT * FROM orders, (FROM duckdb_tables()), sales.leads": "duckdb_tables",
 	} {
 		if reason == "" {
 			expectDenied(t, nina, sql)

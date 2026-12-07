@@ -22,6 +22,10 @@ it): the extract holds query text as the source recorded it. To go from the
 quick start to a report on your own Snowflake queries with no data copied,
 follow [your first report](../docs/migrating.md#your-first-report).
 
+The report skips `RESULT_SCAN(...)` before sampling because it reads rows
+cached by an earlier statement. `LAST_QUERY_ID()` on its own returns a query
+identifier and remains eligible for replay.
+
 ## Layout
 
 | Module | What it does |

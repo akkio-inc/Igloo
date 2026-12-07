@@ -147,6 +147,9 @@ func TestDataRetention(t *testing.T) {
 	if after, _ := files(); !slices.Equal(after, before) {
 		t.Fatalf("files with deletes newer than the retention were rewritten: %v", after)
 	}
+	// Even a zero retention requires the delete to predate the cutoff.
+	// Snapshot timestamps and the cutoff both have millisecond precision.
+	time.Sleep(time.Until(time.UnixMilli(cat.tbl.CurrentSnapshot().TimestampMs + 1)))
 	if _, err := m.purgeDeleted(ctx, cat.tbl, 0, log); err != nil {
 		t.Fatal(err)
 	}

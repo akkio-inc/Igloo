@@ -625,7 +625,7 @@ postgresql:
 # Bundled S3-compatible store (RustFS), for development and on-prem only.
 objectStorage:
   enabled: false
-  image: rustfs/rustfs:1.0.6
+  image: rustfs/rustfs:1.0.7
   bucket: igloo
   persistence:
     size: 50Gi

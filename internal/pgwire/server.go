@@ -382,28 +382,29 @@ var serverParameters = wire.Parameters{
 
 // Server is a Postgres-protocol front end for the query engine.
 type Server struct {
-	wire        *wire.Server
-	requireTLS  bool
-	engine      Engine
-	users       auth.Store
-	metrics     *Metrics
-	log         *slog.Logger
-	sessions    *registry
-	roleRefresh time.Duration
-	timeout     time.Duration
-	loginWait   time.Duration
-	maxConns    int
-	conns       atomic.Int32
-	version     string
-	ddl         *ddl.Manager
-	activity    *activity.Tracker
-	grants      auth.GrantStore
-	audit       *audit.Log
-	catalog     string
-	tasks       *tasks.Scheduler
-	notify      *notify.Service
-	clones      *clone.Manager
-	erasure     *erasure.Service
+	metadataDefs atomic.Pointer[metadataDefinitions]
+	wire         *wire.Server
+	requireTLS   bool
+	engine       Engine
+	users        auth.Store
+	metrics      *Metrics
+	log          *slog.Logger
+	sessions     *registry
+	roleRefresh  time.Duration
+	timeout      time.Duration
+	loginWait    time.Duration
+	maxConns     int
+	conns        atomic.Int32
+	version      string
+	ddl          *ddl.Manager
+	activity     *activity.Tracker
+	grants       auth.GrantStore
+	audit        *audit.Log
+	catalog      string
+	tasks        *tasks.Scheduler
+	notify       *notify.Service
+	clones       *clone.Manager
+	erasure      *erasure.Service
 	// ai runs the AI functions; aiMaxCalls and aiMaxCost are a statement's
 	// default caps on them (IGLOO_AI_MAX_CALLS, IGLOO_AI_MAX_COST_USD).
 	ai         *ai.Runtime
@@ -628,6 +629,9 @@ type Server struct {
 	// tables and views are the indexes of tables and views the checks
 	// resolve names with (see indexedTables).
 	tables, views tableIndex
+	// tableFns lists the table functions visible to sessions without private
+	// macros (see tableFunctions). Published snapshots are immutable.
+	tableFns atomic.Pointer[tableFunctionList]
 	// columns is what DuckDB bound of tables' columns, for planning
 	// statements for workers (see boundColumns).
 	columns columnCache
@@ -951,6 +955,16 @@ type session struct {
 	// memo keeps what the checks of the statement being prepared would
 	// otherwise ask DuckDB more than once; nil outside prepareChecked.
 	memo *checkMemo
+	// The most recent verified read of one fully qualified base table.
+	directRead *directRead
+	// binds counts DuckDB binds on this connection, including the auxiliary
+	// statements run by authorization. syntax contains only unbound reads.
+	binds    atomic.Uint64
+	syntax   readSyntaxCache
+	tableFns *tableFunctionList
+	// pendingCatalog is set when DDL may be visible only in this transaction.
+	// Its commit changes what other sessions bind, as well as the DDL itself.
+	pendingCatalog *Server
 	// noIndexes keeps the statement being prepared from reading bitmap
 	// indexes (see rerunWithoutIndexes), and noBitmaps from counting in
 	// roaring bitmaps at all (see rerunWithoutBitmaps).
@@ -1273,7 +1287,10 @@ func (s *Server) openSession(ctx context.Context) (context.Context, error) {
 	// connection, so none finds a table that DDL is swapping in steps missing
 	// (see shareCatalog); running the statement after that holds nothing
 	// more.
-	conn.SetBindHold(func() func() { return s.shareCatalog(sess) })
+	conn.SetBindHold(func() func() {
+		sess.binds.Add(1)
+		return s.shareCatalog(sess)
+	})
 	// A C++ exception that escapes DuckDB in one of this connection's calls
 	// that bind, run or drop a plan, which nothing can catch, ends this
 	// session rather than the process (see parked): the iceberg extension's
@@ -1305,6 +1322,12 @@ func (s *Server) openSession(ctx context.Context) (context.Context, error) {
 			s.releaseSessionConn(sess)
 			return ctx, errors.Join(fmt.Errorf("set up session catalog: %w", err), meter.Close())
 		}
+	}
+	if err := s.recordMetadataDefinitions(ctx, sess); err != nil {
+		s.sessions.remove(sess)
+		sess.conn = nil
+		s.releaseSessionConn(sess)
+		return ctx, errors.Join(err, meter.Close())
 	}
 	s.metrics.sessionOpened(string(sess.user.Role))
 	return ctx, nil
@@ -1852,7 +1875,7 @@ func txStatus(ctx context.Context) types.ServerStatus {
 // loaded first (see Engine.LoadSchemas): ones that read columns, and ones
 // that read table OIDs, because loading a schema gives the table a new OID
 // and clients such as psql look up an OID before listing its columns.
-var listsColumns = regexp.MustCompile(`(?i)\b(pg_attribute|pg_class|information_schema"?\s*\.\s*"?columns|pg_information_schema_columns|duckdb_columns)\b`)
+var listsColumns = regexp.MustCompile(`(?i)\b(pg_attribute|pg_class|information_schema"?\s*\.\s*"?columns|(pg|native)_information_schema_columns|duckdb_columns|pg_show_all_tables)\b`)
 
 // listsCatalog matches a statement whose run lists the catalog's tables and
 // views and so, unlike a plain data read, holds the catalog lock shared while
@@ -1868,7 +1891,7 @@ var listsCatalog = regexp.MustCompile(`(?is)(^\s*(SHOW|DESCRIBE|DESC|PRAGMA)\b)|
 	`duckdb_tables|duckdb_views|duckdb_columns|duckdb_constraints|duckdb_databases|duckdb_schemas|` +
 	`information_schema|information_schema_tables|information_schema_schemata|information_schema_functions|` +
 	`pg_catalog|pg_class|pg_attribute|pg_namespace|pg_tables|pg_views|pg_matviews|` +
-	`pg_information_schema_columns|pg_description|pg_type|pg_proc)\b`)
+	`native_information_schema_(schemata|tables|columns)|pg_show_all_tables|pg_get_viewdef|pg_information_schema_columns|pg_description|pg_type|pg_proc)\b`)
 
 var deallocateAll = regexp.MustCompile(`(?is)^\s*DEALLOCATE\s+(?:PREPARE\s+)?ALL\s*;?\s*$`)
 
@@ -2495,6 +2518,21 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 			// long it took.
 			parts, st.filled = *st.filled, nil
 		}
+		executedDDL := st.stmtType == duckdb.STATEMENT_TYPE_EXECUTE && sess.executeHolds(st.query)
+		if err == nil && (changesCatalog(st.stmtType) || executedDDL) {
+			if tablesOnly(st) {
+				s.ddlGen.Add(1)
+			} else {
+				s.catalogChanged()
+			}
+			sess.ddlCount++
+			if sess.inTx {
+				sess.pendingCatalog = s
+			}
+			if executedDDL {
+				sess.temps, sess.tempMacros = true, true
+			}
+		}
 		releaseCatalog()
 		s.finishResult(fill, err)
 		var used *audit.Resources
@@ -2540,18 +2578,8 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		s.metrics.query(start, err)
 		sess.observe(st, err)
 		if err == nil {
-			switch {
-			case changesCatalog(st.stmtType) && tablesOnly(st):
-				// DuckDB made the change, which the catalog proxy saw: its
-				// listings and the tables' versions follow it already
-				// (see resultGeneration).
-				s.ddlGen.Add(1)
-				sess.ddlCount++
-			case changesCatalog(st.stmtType):
-				s.catalogChanged()
-				sess.ddlCount++
-			case st.stmtType == duckdb.STATEMENT_TYPE_SET || st.stmtType == duckdb.STATEMENT_TYPE_VARIABLE_SET,
-				st.stmtType == duckdb.STATEMENT_TYPE_PRAGMA:
+			if st.stmtType == duckdb.STATEMENT_TYPE_SET || st.stmtType == duckdb.STATEMENT_TYPE_VARIABLE_SET ||
+				st.stmtType == duckdb.STATEMENT_TYPE_PRAGMA {
 				// A PRAGMA may change a setting too.
 				sess.settingGen++
 			}
@@ -2970,7 +2998,10 @@ func (s *Server) rewrite(ctx context.Context, sess *session, user auth.User, tex
 // columns through ID domains' ids where it may (see idcount.go), before
 // the pair counts, and returns what it counts through them.
 func (s *Server) rewriteCounting(ctx context.Context, sess *session, user auth.User, text string, ids bool) (string, *idCounts) {
-	query := rewriteCurrentSetting(rewriteSystemSchemaRefs(text, s.catalogName()))
+	local := s.engine.LocalDatabase()
+	query := rewriteNativeCatalogRefs(text, local)
+	query = rewriteShowTables(query, local)
+	query = rewriteCurrentSetting(rewriteSystemSchemaRefs(query, s.catalogName()))
 	query = rewriteHistoryRefs(rewriteSessionUser(rewriteCatalogQuery(query), user.Name), s.engine.LocalDatabase())
 	if s.ddl != nil {
 		query = s.withoutIcebergCascade(ctx, sess, s.ddl.RewriteViewRefs(query))
@@ -3161,10 +3192,18 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 		}
 	} else if strings.Contains(strings.TrimRight(strings.TrimSpace(query), "; \t\r\n"), ";") {
 		// Preparing may run statements that change the catalog or the
-		// session's settings; count it as doing both.
-		s.catalogChanged()
-		sess.settingGen++
-		sess.ddlCount++
+		// session's settings, including DDL in an explicit transaction.
+		if n, err := s.engine.CountStatements(query); n > 1 || err != nil {
+			defer s.holdCatalog(sess)()
+			// The last statement's checks must see changes made by the
+			// preceding statements, as must the next caller after this batch.
+			s.catalogChanged()
+			defer s.catalogChanged()
+			sess.pendingCatalog = s
+			sess.temps, sess.tempMacros = true, true
+			sess.settingGen++
+			sess.ddlCount++
+		}
 	}
 	// Policies are applied to one statement at a time, before it runs;
 	// preparing several runs all but the last.
@@ -3275,11 +3314,20 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 			query = s.ddl.RewriteViewRefs(query)
 			st, err = prepare(ctx, sess.conn, query, oids)
 		}
-		err = s.ddl.Explain(err)
+		if why := s.ddl.Explain(err); why != err {
+			// The stored error describes binding the view definition as its
+			// creator. Its own references may be hidden from this caller.
+			if limited, check := s.restrictBindDiagnostics(ctx, user); limited || check != nil {
+				err = errBindVisibility
+			} else {
+				err = why
+			}
+		}
 	}
 	if err != nil && s.external != nil && missingRelation.MatchString(err.Error()) {
 		// Or an external table another replica just created.
 		if changed, _ := s.external.Sync(ctx); changed {
+			s.catalogChanged()
 			external, perr := s.external.Prepare(ctx, query)
 			if perr != nil {
 				return fail(pgerror.WithCode(perr, codeExternal))
@@ -3312,6 +3360,7 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 	if err != nil {
 		sess.observe(nil, err)
 		err = shownParameterError(query, err, func(name string) bool { return s.isDuckDBSetting(ctx, sess, name) })
+		err = s.bindDiagnostic(ctx, sess, user, query, err)
 		return fail(pgError(s.connectionHint(ctx, err)))
 	}
 	st.bitmaps = bitmaps
@@ -3339,9 +3388,10 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 		s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
 		s.metrics.query(time.Now(), err)
 		_ = st.close()
-		return fail(pgError(err))
+		return fail(pgError(s.bindDiagnostic(ctx, sess, user, protected, err)))
 	}
 	st.guard = g
+	binds := sess.binds.Load()
 	if user.Role != auth.RoleAdmin && st.stmtType == duckdb.STATEMENT_TYPE_SET {
 		// A parameter no one has is not one only admins may set.
 		if err := s.unknownParameter(ctx, sess, query); err != nil {
@@ -3409,11 +3459,14 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 	// checked against the statement as written and as rewritten to the
 	// relations Igloo answers it with.
 	st.listsCatalog = listsCatalog.MatchString(text) || listsCatalog.MatchString(query)
+	if st.access != nil {
+		st.access.ranStatements = sess.binds.Load() != binds
+	}
 	if ranWrites || st.access != nil && st.access.ranStatements {
 		// Checking grants ran statements on the session's connection.
 		if err := st.reprepare(ctx, sess.conn); err != nil {
 			_ = st.close()
-			return fail(pgError(err))
+			return fail(pgError(s.bindDiagnostic(ctx, sess, user, st.query, err)))
 		}
 	}
 	return st, nil
@@ -3483,21 +3536,17 @@ func startsQuery(query string) bool {
 // table nobody checked by replacing a view, attaching a connection or
 // changing the search path before it runs. force decides again regardless,
 // as after policies rewrote the statement anew.
-func (s *Server) recheckGrants(ctx context.Context, sess *session, st *statement, force bool) error {
-	if st.access == nil {
-		// An admin's statement that reads no connection.
-		return nil
-	}
-	user, err := s.refreshUser(ctx, sess)
-	if err != nil {
-		return err
-	}
-	if !force && !s.grantsStale(ctx, sess, user, st) {
+func (s *Server) recheckGrants(ctx context.Context, sess *session, user auth.User, st *statement, force bool) error {
+	// Only an unrestricted admin may proceed without an access record.
+	if st.access == nil && user.Role == auth.RoleAdmin ||
+		st.access != nil && !force && !s.grantsStale(ctx, sess, user, st) {
 		return nil
 	}
 	// A refusal leaves st.access as it was, stale, so the statement is
 	// decided again if it is run again.
 	var acc *access
+	var err error
+	binds := sess.binds.Load()
 	if roleErr := authorize(user.Role, st.stmtType, st.sourceText()); roleErr != nil {
 		if acc, err = s.authorizeByGrants(ctx, sess, user, st, st.sourceText(), roleErr); err != nil {
 			s.log.Info("statement denied", "user", user.Name, "role", user.Role, "err", err)
@@ -3514,9 +3563,10 @@ func (s *Server) recheckGrants(ctx context.Context, sess *session, st *statement
 		st.access = nil
 		return nil
 	}
+	acc.ranStatements = sess.binds.Load() != binds
 	if acc.ranStatements {
 		if err := st.reprepare(ctx, sess.conn); err != nil {
-			return pgError(err)
+			return pgError(s.bindDiagnostic(ctx, sess, user, st.query, err))
 		}
 	}
 	st.access = acc
@@ -3530,7 +3580,8 @@ func (s *Server) grantsStale(ctx context.Context, sess *session, user auth.User,
 	privs, err := s.privileges(ctx, sess, user)
 	return err != nil || !(privs == st.access.privs || st.access.privs == nil && user.Role == auth.RoleAdmin) ||
 		time.Since(st.access.checked) >= s.roleRefresh ||
-		st.access.catalogGen != s.catalogGeneration() || st.access.settingGen != sess.settingGen
+		st.access.catalogGen != s.catalogGeneration() || st.access.settingGen != sess.settingGen ||
+		st.access.metadataPolicyGen != s.gov.gen.Load()
 }
 
 // statementTimeoutCommand handles SET, RESET and SHOW statement_timeout,

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"net"
 	"slices"
 	"strconv"
@@ -71,7 +72,7 @@ func loadAI(cfg *Config, lookup func(string) (string, bool), addErr func(string,
 	}
 	if v := get("IGLOO_AI_MAX_COST_USD", "1"); v != "" {
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 {
+		if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 			addErr("IGLOO_AI_MAX_COST_USD must be an amount in US dollars, 0 for no cap, got %q", v)
 		}
 		a.MaxCostUSD = f

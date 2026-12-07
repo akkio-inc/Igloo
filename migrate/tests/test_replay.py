@@ -1,8 +1,9 @@
 import decimal
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
-from migrate import compare, inventory, replay, statements, workload
+from migrate import cli, compare, inventory, replay, statements, workload
 from migrate.igloo import Attempt, IglooTable
 from migrate.sources import Rerun
 
@@ -49,12 +50,23 @@ class FakeIgloo:
 
 def settings(**kw):
     base = dict(source_dialect="snowflake", native=None, max_rows=1000, replay_writes=False,
-                scratch=("lake", "igloo_migrate_scratch"))
+                scratch=("lake", "igloo_migrate_scratch"), scratch_run="test")
     base.update(kw)
     return replay.Settings(**base)
 
 
 class PlanTest(unittest.TestCase):
+    def test_result_scan_is_skipped_before_sampling(self):
+        cached = shape("SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))", executions=20, tables_read=[])
+        ordinary = shape("SELECT * FROM orders")
+        results, chosen, _ = replay.plan([cached, ordinary], MAPPER, settings(), sample=1,
+                                         sample_by="executions", seed=0)
+        self.assertEqual(chosen, [ordinary])
+        self.assertEqual(cached.cls, "SELECT")
+        self.assertEqual(results[cached.id].outcome, "not replayed")
+        self.assertEqual(results[cached.id].reason, "reads an earlier statement's result (RESULT_SCAN)")
+        self.assertEqual(results[cached.id].attempts, [])
+
     def test_outcomes_before_replay(self):
         shapes = [
             shape("SELECT * FROM orders", executions=5),
@@ -134,7 +146,7 @@ class ReplayTest(unittest.TestCase):
         s, r = self.run_one("INSERT INTO orders (id) SELECT id FROM regions", igloo, settings(replay_writes=True),
                             source_type="INSERT")
         self.assertEqual(r.outcome, "unchanged")
-        target = f"lake.igloo_migrate_scratch.orders__{s.id}"
+        target = f"lake.igloo_migrate_scratch.orders__{s.id}_test"
         self.assertEqual(igloo.setup[0], f"CREATE OR REPLACE TABLE {target} CLONE lake.sales.orders")
         self.assertEqual(igloo.ran[0][1], f"INSERT INTO {target} (id) SELECT id FROM regions")
         self.assertEqual(igloo.setup[-1], f"DROP TABLE IF EXISTS {target}")
@@ -165,7 +177,7 @@ class ReplayTest(unittest.TestCase):
         s, r = self.run_one("INSERT INTO orders SELECT IFF(a > 1, 1, 0) FROM regions", igloo,
                             settings(replay_writes=True, native="snowflake"), source_type="INSERT")
         self.assertEqual(r.outcome, "translated")
-        target = f"lake.igloo_migrate_scratch.orders__{s.id}"
+        target = f"lake.igloo_migrate_scratch.orders__{s.id}_test"
         clone = f"CREATE OR REPLACE TABLE {target} CLONE lake.sales.orders"
         drop = f"DROP TABLE IF EXISTS {target}"
         # Cloned before as written, before native dialect, and before sqlglot; dropped at the end.
@@ -177,9 +189,20 @@ class ReplayTest(unittest.TestCase):
         s, r = self.run_one("CREATE TABLE summary AS SELECT IFF(a > 1, 1, 0) FROM orders", igloo,
                             settings(replay_writes=True, native="snowflake"), source_type="CREATE_TABLE_AS_SELECT")
         self.assertEqual(r.outcome, "translated")
-        target = f"lake.igloo_migrate_scratch.summary__{s.id}"
+        target = f"lake.igloo_migrate_scratch.summary__{s.id}_test"
         drop = f"DROP TABLE IF EXISTS {target}"
         self.assertEqual(igloo.setup, [drop, drop, drop, drop])
+
+    def test_write_replays_in_the_same_schema_use_separate_tables(self):
+        setup = []
+        for _ in range(2):
+            igloo = FakeIgloo(works=("INSERT",))
+            st = replay.Settings("snowflake", None, 1000, True, ("lake", "igloo_migrate_scratch"), keep_scratch=True)
+            _, r = self.run_one("INSERT INTO orders SELECT id FROM regions", igloo, st, source_type="INSERT")
+            self.assertEqual(r.outcome, "unchanged")
+            self.assertEqual(len(igloo.setup), 1)
+            setup.append(igloo.setup[0])
+        self.assertNotEqual(*setup)
 
     def test_write_rename_and_scratch_errors_are_handled_and_redacted(self):
         igloo = FakeIgloo(works=("INSERT",))
@@ -211,6 +234,17 @@ class ReplayTest(unittest.TestCase):
 
 
 class CompareTest(unittest.TestCase):
+    def test_source_budget_below_minimum_statement_timeout(self):
+        s = shape("SELECT * FROM orders")
+        attempt = Attempt("as written", s.text, ok=True, rows=1, checksum="checksum")
+        result = replay.Result(s.id, "unchanged", attempts=[attempt], comparison={})
+        args = SimpleNamespace(compare=1, source="snowflake", source_budget=0.001, timeout=60, max_compare_rows=1000)
+        src = SimpleNamespace(name="Snowflake", unit="credits", meter=mock.Mock(), rerun=mock.Mock())
+        src.meter.seconds_within.return_value = 0.5
+        cli._compare_on_source(args, src, [s], {s.id: result}, {})
+        src.rerun.assert_not_called()
+        self.assertEqual(result.comparison["rerun"]["verdict"], "not compared")
+
     def test_history_check(self):
         s = shape("SELECT * FROM orders", rows_last=3)
         ok = replay.history_check(s, Attempt("as written", "", ok=True, rows=3), {})

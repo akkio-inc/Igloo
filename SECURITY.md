@@ -384,7 +384,10 @@ reference for every setting mentioned here.
 - **Transport.** TLS is on when `IGLOO_TLS_CERT_FILE` and `IGLOO_TLS_KEY_FILE`
   are set, and unencrypted SQL sessions are then refused unless
   `IGLOO_TLS_REQUIRED=false` (the web console and Flight SQL then serve TLS
-  only). Without TLS, queries and results cross the
+  only). TLS 1.3 connections negotiate hybrid post-quantum key exchange
+  (`X25519MLKEM768`) by default; internal cluster links (coordinator–worker
+  mTLS and the scale-to-zero gateway's Kubernetes API client) require TLS 1.3.
+  Without TLS, queries and results cross the
   network unencrypted. Enable TLS before accepting connections from outside a
   private network. The single-machine stack accepts local connections only by
   default.

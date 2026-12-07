@@ -166,6 +166,7 @@ const tempObjects = `SELECT kind, name FROM (
 // ones every session starts with (see sessionCatalogSetup), as a new
 // session has them.
 func (s *Server) discardTemp(ctx context.Context, sess *session) error {
+	sess.tableFns = nil
 	// These list every attached database's tables (see names).
 	release := s.shareCatalog(sess)
 	objects, err := queryRows(ctx, sess.conn, tempObjects)

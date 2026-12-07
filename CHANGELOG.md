@@ -9,6 +9,59 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.18] - 2026-12-07
+
+### Changed
+
+- Hardened post-quantum TLS and OIDC signing algorithm agility: the
+  scale-to-zero gateway's Kubernetes client requires TLS 1.3 (negotiating
+  hybrid `X25519MLKEM768`), the AWS RDS module upgrades PostgreSQL to 18 with
+  post-quantum `ssl_groups`, and OIDC verification accepts asymmetric `RS*`,
+  `ES*`, `PS*`, and `EdDSA` tokens while continuing to refuse `HS256` and
+  `none`.
+- Built with Go 1.27.4 and current AWS SDK Go v2 patches; bundled RustFS is
+  1.0.7 in Docker Compose and the Helm chart, `cosign-installer` is 4.1.4,
+  and the site builds with Starlight 0.43.2 and `sharp` 0.35.6.
+
+### Fixed
+
+- Multi-tenant catalog metadata isolation: `information_schema`, `pg_catalog`
+  compatibility views, DuckDB metadata functions, and the web console's
+  catalog and Data Browser now filter schemas, tables, views, columns, and
+  attached connections by the caller's grants and clean-room visibility,
+  blocking raw metadata bypasses for non-admin users.
+- Pre-authorization bind and catalog errors no longer leak unauthorized table
+  names, column names (`Candidate bindings`), or fuzzy-match suggestions
+  (`Did you mean`) to callers without grants on those objects.
+- Repeated simple queries by `none`-role users now cache table-function lists,
+  unbound parse references, and verified direct single-table reads across
+  statements (with generation-based invalidation) instead of re-querying
+  `duckdb_functions()`, re-running `EXPLAIN`, and re-preparing on every call.
+- On macOS and BSD, client-disconnect detection uses `kqueue` `EV_EOF` so a
+  closed TLS peer with unread `close_notify` bytes still cancels its running
+  statement.
+- The catalog proxy refuses `remove-schemas` updates on single-table and
+  multi-table commits before forwarding them to Lakekeeper.
+- View creation and rename reject `+` and ASCII control characters upfront,
+  and `COMMENT ON COLUMN` skips committing a new schema version when the
+  comment is unchanged.
+- Compaction reads repeated position-delete file paths as an Arrow dictionary,
+  keeping large delete rewrites well within `IGLOO_MAINTENANCE_MEMORY`.
+- Migration reports skip Snowflake `RESULT_SCAN(...)` queries before sampling
+  with a clear reason instead of reporting them as replay failures.
+- Distributed Top-K queries preserve the input rows needed by other window
+  functions when evaluating `QUALIFY`.
+- Flight SQL releases canceled statements when their session finishes its
+  current work, and bitmap aggregates enforce `rb_memory_budget` as they
+  grow and finalize.
+- Multi-table catalog commits honor every refresh hold. Model verification
+  validates names, and AI cost caps and decision thresholds reject non-finite
+  values.
+- Migration replays isolate scratch tables by run, discover empty custom
+  catalogs, and respect the source budget when setting statement timeouts.
+- The benchmark runner rejects empty suites and closes cursors after query
+  failures. `make tpch` propagates failures from `psql`.
+
 ## [1.0.0-rc.17] - 2026-12-04
 
 ### Changed

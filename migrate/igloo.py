@@ -188,7 +188,9 @@ class Igloo:
             lake = lake or cat
             t = IglooTable(cat, sch, name, "mirrored", rows, nbytes, altered.isoformat() if altered else None)
             out[t.key] = t
-        lake = lake or "lake"
+        if lake is None:
+            current = conn.execute("SELECT current_database()").fetchone()[0]
+            lake = current if current and current not in SKIP_CATALOGS else "lake"
         for cat, sch, name in conn.execute(
                 "SELECT table_catalog, table_schema, table_name FROM information_schema.tables").fetchall():
             if cat in SKIP_CATALOGS or sch in ("information_schema", "pg_catalog"):

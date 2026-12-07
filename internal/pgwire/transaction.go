@@ -152,6 +152,9 @@ func (sess *session) runTransaction(ctx context.Context, st *statement, w wire.D
 		}
 		return w.Complete("ROLLBACK")
 	}
+	if sess.pendingCatalog != nil && isTransactionEnd(st.query) {
+		defer sess.publishCatalog()()
+	}
 	return run()
 }
 
@@ -266,8 +269,25 @@ func (s *Server) namesCatalogSchema(ctx context.Context, sess *session, sc *scan
 
 // exec runs a statement of Igloo's own on the session's connection.
 func (sess *session) exec(ctx context.Context, query string) error {
+	if sess.pendingCatalog != nil && isTransactionEnd(query) {
+		defer sess.publishCatalog()()
+	}
 	_, err := sess.conn.ExecContext(ctx, query, nil)
 	return err
+}
+
+// publishCatalog brackets a commit or rollback of catalog DDL, including
+// an implicit commit made by outsideTransaction. No shared lookup can observe
+// the newly committed definitions under the previous generation.
+func (sess *session) publishCatalog() func() {
+	s := sess.pendingCatalog
+	release := s.holdCatalog(sess)
+	return func() {
+		s.catalogChanged()
+		sess.pendingCatalog = nil
+		sess.tableFns = nil
+		release()
+	}
 }
 
 // noTransaction reports whether err is DuckDB finding no transaction to

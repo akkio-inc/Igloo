@@ -209,6 +209,7 @@ type refNode struct {
 
 // fnNode is a function call in a parse.
 type fnNode struct {
+	catalog    string
 	loc        int
 	schema     string
 	name       string
@@ -220,6 +221,8 @@ type fnNode struct {
 // parseScan is what a parse holds, for policies: every table reference
 // and function call, wherever it is, and whether it has parameters.
 type parseScan struct {
+	// metadata includes DESCRIBE inputs, which reveal columns but read no rows.
+	metadata  bool
 	refs      []*refNode
 	functions []*fnNode
 	params    bool
@@ -288,7 +291,9 @@ func (ps *parseScan) walk(n any, sc *cteScope) {
 		case "SHOW_REF":
 			switch str(n["show_type"]) {
 			case "DESCRIBE":
-				return
+				if !ps.metadata {
+					return
+				}
 			case "SUMMARY":
 				// SUMMARIZE name parses as SUMMARIZE SELECT * FROM name,
 				// with a select list that is not in the text.
@@ -305,7 +310,7 @@ func (ps *parseScan) walk(n any, sc *cteScope) {
 			}
 		case "TABLE_FUNCTION":
 			if f, ok := n["function"].(map[string]any); ok {
-				ps.functions = append(ps.functions, &fnNode{loc: location(f["query_location"]), schema: str(f["schema"]),
+				ps.functions = append(ps.functions, &fnNode{loc: location(f["query_location"]), catalog: str(f["catalog"]), schema: str(f["schema"]),
 					name: str(f["function_name"]), args: asList(f["children"]), tableValue: true})
 				ps.walk(f["children"], sc)
 			}
@@ -318,7 +323,7 @@ func (ps *parseScan) walk(n any, sc *cteScope) {
 		}
 		switch str(n["class"]) {
 		case "FUNCTION":
-			ps.functions = append(ps.functions, &fnNode{loc: location(n["query_location"]), schema: str(n["schema"]),
+			ps.functions = append(ps.functions, &fnNode{loc: location(n["query_location"]), catalog: str(n["catalog"]), schema: str(n["schema"]),
 				name: str(n["function_name"]), operator: n["is_operator"] == true, args: asList(n["children"])})
 		case "PARAMETER":
 			ps.params = true

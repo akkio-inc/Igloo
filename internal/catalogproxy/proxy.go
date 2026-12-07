@@ -392,7 +392,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "BadRequestException", "the request is too large")
 		return
 	}
-	body = withDefaults(rest, body)
+	if r.Method == http.MethodPost {
+		var refusal *result
+		body, refusal = preparePost(rest, body)
+		if refusal != nil {
+			refusal.write(w)
+			return
+		}
+	}
 	if p.takeCommit(w, r, rest, body) {
 		return
 	}

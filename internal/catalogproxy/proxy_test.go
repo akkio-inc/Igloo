@@ -138,6 +138,62 @@ func wantSuccess(t *testing.T, endpoint string, status int, body string) {
 	}
 }
 
+func TestRemoveSchemasRefusedBeforeCommit(t *testing.T) {
+	e := newEnv(t)
+	const set = `{"action":"set-properties","updates":{"note":"test"}}`
+	const remove = `{"action":"remove-schemas","schema-ids":[0]}`
+	check := func(path, body string) {
+		t.Helper()
+		status, response := e.do(t, http.MethodPost, path, body)
+		if status != http.StatusForbidden || errorType([]byte(response)) != "ForbiddenException" ||
+			!strings.Contains(response, "schemas are not removed from live tables") {
+			t.Fatalf("%s: got %d %s", path, status, response)
+		}
+		if got := e.faults.Commits(); len(got) != 0 {
+			t.Fatalf("%s reached the upstream catalog: %v", path, got)
+		}
+	}
+	check("namespaces/public/tables/t", `{"updates":[`+set+`,`+remove+`]}`)
+	check("transactions/commit", `{"table-changes":[
+		{"identifier":{"namespace":["public"],"name":"other"},"updates":[`+set+`]},
+		{"identifier":{"namespace":["public"],"name":"t"},"updates":[`+remove+`]}
+	]}`)
+
+	// A refresh hold normally accepts this snapshot without forwarding it.
+	// The forbidden update must be refused before the hold consumes it.
+	h := e.proxy.HoldCommit([]string{"public"}, "t", e.dir)
+	defer h.Release()
+	h.Arm(10)
+	path, body := e.heldCommit("table", 1, 10)
+	check(path, strings.Replace(body, `"updates": [`, `"updates": [`+remove+",", 1))
+	if _, taken := h.Taken(); taken {
+		t.Fatal("refresh captured a forbidden commit")
+	}
+}
+
+func TestSchemaAndSnapshotUpdatesPassThrough(t *testing.T) {
+	const updates = `{"action":"add-schema","schema":{"type":"struct","schema-id":1,"fields":[
+		{"id":1,"name":"n","required":false,"type":"int"},{"id":2,"name":"v","required":false,"type":"string"}]}},
+		{"action":"set-current-schema","schema-id":-1},
+		{"action":"set-properties","updates":{"note":"remove-schemas"}},`
+	for _, endpoint := range endpoints {
+		t.Run(endpoint, func(t *testing.T) {
+			e := newEnv(t)
+			path, body := e.appendCommit(endpoint, 1, 0)
+			body = strings.Replace(body, `"updates": [`, `"updates": [`+updates, 1)
+			status, response := e.do(t, http.MethodPost, path, body)
+			wantSuccess(t, endpoint, status, response)
+			if got := e.faults.Commits(); !slices.Equal(got, []string{body}) {
+				t.Fatalf("upstream commits: %v, want the original body once", got)
+			}
+			meta := e.fake.Metadata("public", "t")
+			if meta.CurrentSchema().ID != 1 || meta.Properties()["note"] != "remove-schemas" || !slices.Equal(e.snapshots(), []int64{1}) {
+				t.Error("catalog did not apply the schema, property, and snapshot updates")
+			}
+		})
+	}
+}
+
 // TestCommitAppliedButNotConfirmed covers a commit the catalog applied but
 // did not confirm: it answered 503, the connection dropped, or no answer
 // came in time. The commit lands once and DuckDB hears it did, whether

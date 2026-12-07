@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func (fixedMetadata) TableChanged(string, string)           {}
 
 // newCatalogConsole is a console whose server has a stand-in catalog,
 // lake: public.orders, made from public.secrets and made into
-// public.report. nora, whose role is none, may read orders only.
+// public.report. Nora has SELECT on orders and the rates view.
 func newCatalogConsole(t *testing.T) *testConsole {
 	t.Helper()
 	ctx := context.Background()
@@ -41,14 +42,14 @@ func newCatalogConsole(t *testing.T) *testConsole {
 		t.Fatal(err)
 	}
 	users := &store{users: map[string]auth.User{}}
-	for name, role := range map[string]auth.Role{"igloo": auth.RoleAdmin, "walt": auth.RoleWriter, "nora": auth.RoleNone} {
+	for name, role := range map[string]auth.Role{"igloo": auth.RoleAdmin, "walt": auth.RoleWriter, "rita": auth.RoleReader, "nora": auth.RoleNone} {
 		users.add(t, name, name+"-password", role)
 	}
 	history := audit.New(audit.NewMemoryStore(1000, 1000), audit.Options{}, log)
 	eng.SetHistory(history, pgwire.HistoryViewer)
 	at := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	md := &catalog.Metadata{
-		Schemas: []catalog.SchemaMeta{{Name: "public", Comment: "Shared tables"}},
+		Schemas: []catalog.SchemaMeta{{Name: "public", Comment: "Shared tables"}, {Name: "main"}},
 		Tables: []catalog.TableMeta{
 			{Schema: "public", Name: "orders", Comment: "One row per order", LastModified: at, Rows: 2, Bytes: 1000, Files: 1, Snapshots: 2,
 				Columns: []catalog.ColumnMeta{{Name: "id", Type: "INTEGER"}, {Name: "amount", Type: "INTEGER", Comment: "In cents"}}},
@@ -56,9 +57,19 @@ func newCatalogConsole(t *testing.T) *testConsole {
 				Columns: []catalog.ColumnMeta{{Name: "id", Type: "INTEGER"}, {Name: "code", Type: "VARCHAR", Comment: "The code itself"}}},
 			{Schema: "public", Name: "report", Comment: "Daily report", LastModified: at, Rows: 2, Bytes: 100, Files: 1, Snapshots: 1,
 				Columns: []catalog.ColumnMeta{{Name: "id", Type: "INTEGER"}, {Name: "amount", Type: "INTEGER"}}},
+			{Schema: "public", Name: "rates", View: true, Comment: "Standard rates",
+				Columns: []catalog.ColumnMeta{{Name: "rate", Type: "INTEGER", Comment: "Percent"}}},
+			{Schema: "public", Name: "draft_rates", View: true, Columns: []catalog.ColumnMeta{{Name: "draft", Type: "INTEGER"}}},
 		},
 	}
-	sql, err := pgwire.New(eng, pgwire.Options{Users: users, Grants: auth.NewMemoryGrants(users), Catalog: "lake", Audit: history,
+	// The stand-in catalog has no Iceberg DDL manager to resolve a SQL
+	// GRANT on a mirrored view. Seed the same table-level privilege.
+	grants := auth.NewMemoryGrants(users)
+	if err := grants.Grant(ctx, []auth.Grant{{Grantee: "nora", GranteeType: auth.GranteeUser, GrantedBy: "igloo",
+		Privilege: auth.PrivilegeSelect, Object: auth.Object{Schema: "public", Table: "rates"}}}); err != nil {
+		t.Fatal(err)
+	}
+	sql, err := pgwire.New(eng, pgwire.Options{Users: users, Grants: grants, Catalog: "lake", Audit: history,
 		Metadata: fixedMetadata{md}}, log)
 	if err != nil {
 		t.Fatal(err)
@@ -72,9 +83,12 @@ func newCatalogConsole(t *testing.T) *testConsole {
 		"CREATE SCHEMA lake.public",
 		"CREATE TABLE lake.public.secrets (id INTEGER, code VARCHAR)",
 		"INSERT INTO lake.public.secrets VALUES (1, 'x')",
-		"CREATE TABLE lake.public.orders (id INTEGER, amount INTEGER)",
+		"CREATE TABLE lake.public.orders (id INTEGER NOT NULL, amount INTEGER)",
 		"INSERT INTO lake.public.orders SELECT id, 10 FROM lake.public.secrets",
 		"CREATE TABLE lake.public.report AS SELECT * FROM lake.public.orders",
+		"CREATE SCHEMA memory.public",
+		"CREATE VIEW memory.public.rates AS SELECT 25 AS rate",
+		"CREATE VIEW memory.public.draft_rates AS SELECT 30 AS draft",
 		"CREATE TAG pii",
 		"ALTER TABLE lake.public.orders ALTER COLUMN amount SET TAG pii = 'money'",
 		"GRANT SELECT ON TABLE lake.public.orders TO nora",
@@ -131,7 +145,7 @@ func TestCatalogSearch(t *testing.T) {
 	admin := tc.signedIn(t, "igloo")
 	nora := tc.signedIn(t, "nora")
 
-	if got := names(searchFor(t, admin, "")); len(got) != 3 {
+	if got := names(searchFor(t, admin, "")); len(got) != 5 {
 		t.Errorf("everything: %q", got)
 	}
 	for q, want := range map[string]string{
@@ -155,10 +169,10 @@ func TestCatalogSearch(t *testing.T) {
 	}
 
 	// Nora finds only what she may see, whatever she searches for.
-	if got := names(searchFor(t, nora, "")); len(got) != 1 || got[0] != "public.orders" {
+	if got := names(searchFor(t, nora, "")); !slices.Equal(got, []string{"public.orders", "public.rates"}) {
 		t.Errorf("nora's catalog: %q", got)
 	}
-	for _, q := range []string{"launch", "code", "secrets", "report", "daily"} {
+	for _, q := range []string{"launch", "code", "secrets", "report", "daily", "draft"} {
 		if got := searchFor(t, nora, q); len(got) != 0 {
 			t.Errorf("nora searching %q finds %q", q, names(got))
 		}
@@ -169,19 +183,22 @@ func TestCatalogObject(t *testing.T) {
 	tc := newCatalogConsole(t)
 	admin := tc.signedIn(t, "igloo")
 	nora := tc.signedIn(t, "nora")
+	const objectURL = "/api/catalog/object?catalog=lake&schema=public&name="
 
 	type graph struct {
 		Nodes []node
 		Edges []edge
 	}
-	var page struct {
+	type objectPage struct {
 		Object     map[string]any
+		Definition string
 		Columns    []map[string]any
 		Tags       []map[string]any
 		Lineage    graph
 		CanComment bool `json:"can_comment"`
 	}
-	status, body := admin.get("/api/catalog/object?catalog=lake&schema=public&name=ORDERS")
+	var page objectPage
+	status, body := admin.get(objectURL + "ORDERS")
 	if status != http.StatusOK {
 		t.Fatalf("admin: %d %s", status, body)
 	}
@@ -203,13 +220,16 @@ func TestCatalogObject(t *testing.T) {
 		t.Errorf("the admin's lineage: %+v", page.Lineage)
 	}
 
-	status, body = nora.get("/api/catalog/object?catalog=lake&schema=public&name=orders")
+	status, body = nora.get(objectURL + "orders")
 	if status != http.StatusOK {
 		t.Fatalf("nora: %d %s", status, body)
 	}
-	page.CanComment = true
+	page = objectPage{CanComment: true}
 	if err := json.Unmarshal([]byte(body), &page); err != nil {
 		t.Fatal(err)
+	}
+	if page.Object["table_name"] != "orders" || len(page.Columns) != 2 || page.Definition != "" {
+		t.Errorf("nora's granted table: %s", body)
 	}
 	if got := labels(page.Lineage); len(got) != 3 || got["1 hidden upstream table"] != -1 || got["1 hidden downstream table"] != 1 || page.CanComment {
 		t.Errorf("nora's page: %+v %v", page.Lineage, page.CanComment)
@@ -219,13 +239,20 @@ func TestCatalogObject(t *testing.T) {
 			t.Errorf("nora's page shows %q: %s", hidden, body)
 		}
 	}
-	// A table she may not see is not found, just as one that does not
-	// exist.
-	statusHidden, bodyHidden := nora.get("/api/catalog/object?catalog=lake&schema=public&name=secrets")
-	statusMissing, bodyMissing := nora.get("/api/catalog/object?catalog=lake&schema=public&name=nothing")
-	if statusHidden != http.StatusNotFound || statusMissing != http.StatusNotFound ||
-		strings.Replace(bodyHidden, "secrets", "nothing", 1) != bodyMissing {
-		t.Errorf("hidden: %d %s; missing: %d %s", statusHidden, bodyHidden, statusMissing, bodyMissing)
+	// Ungranted tables and views look the same as a missing object.
+	statusMissing, bodyMissing := nora.get(objectURL + "nothing")
+	for _, name := range []string{"secrets", "draft_rates"} {
+		status, body := nora.get(objectURL + name)
+		if status != http.StatusNotFound || statusMissing != http.StatusNotFound || strings.Replace(body, name, "nothing", 1) != bodyMissing {
+			t.Errorf("%s: %d %s; missing: %d %s", name, status, body, statusMissing, bodyMissing)
+		}
+	}
+
+	status, body = nora.get(objectURL + "RATES")
+	var view objectPage
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &view) != nil || view.Object["table_type"] != "VIEW" ||
+		!strings.Contains(view.Definition, "SELECT 25 AS rate") {
+		t.Errorf("nora's granted view: %d %s", status, body)
 	}
 }
 
@@ -241,9 +268,9 @@ func TestCatalogComment(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("walt: %d %s", resp.StatusCode, body)
 	}
-	_, events := walt.query("SELECT comment FROM duckdb_tables() WHERE table_name = 'notes'")
-	if len(events) < 3 || events[2].Rows == nil || *events[2].Rows[0][0] != text {
-		t.Errorf("the comment was not set: %+v", events)
+	rows := walt.rows("SELECT table_comment FROM information_schema.tables WHERE table_catalog = 'lake' AND table_schema = 'main' AND table_name = 'notes'")
+	if len(rows) != 1 || rows[0][0] == nil || *rows[0][0] != text {
+		t.Errorf("the comment was not set: %v", rows)
 	}
 	resp = nora.do("POST", "/api/catalog/comment", map[string]any{"kind": "table", "schema": "lake", "name": "notes", "comment": "x"}, nil)
 	var e map[string]string

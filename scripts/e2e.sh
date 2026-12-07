@@ -279,7 +279,7 @@ csrf="$(sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p' <<<"$login")"
 if [ -n "$csrf" ]; then pass "console sign-in"; else fail "console sign-in: $login"; fi
 got="$(console_post /api/query '{"sql":"SELECT count(*) AS n FROM e2e"}' "$csrf")"
 if grep -q '"rows":\[\["3"\]\]' <<<"$got"; then pass "console runs a query as the user"; else fail "console query: $got"; fi
-got="$(console_post /api/query "{\"sql\":\"SELECT count(*) FROM duckdb_columns() WHERE table_name = 'e2e'\"}" "$csrf")"
+got="$(console_post /api/query "{\"sql\":\"SELECT count(*) FROM information_schema.columns WHERE table_catalog = 'lake' AND table_schema = 'public' AND table_name = 'e2e'\"}" "$csrf")"
 if grep -q '"rows":\[\["3"\]\]' <<<"$got"; then pass "console reads Iceberg columns"; else fail "console columns: $got"; fi
 got="$(console_post /api/query '{"sql":"DROP USER rita"}' "$csrf")"
 if grep -q '"code":"42501"' <<<"$got"; then pass "console statements are authorized as SQL ones"; else fail "console authorization: $got"; fi
@@ -399,7 +399,7 @@ got="$(psql_admin -c '\d e2e_copy')"
 if grep -q "amount|numeric(10,2)" <<<"$got"; then pass '\d shows columns'; else fail "\\d: $got"; fi
 # Superset sets the search path to the schema of every query, and
 # load-media.sql above set it to one without views: nothing to warn about.
-if compose logs --no-color igloo 2>&1 | grep -q "could not keep views"; then
+if compose logs --no-color igloo 2>&1 | grep "could not keep views" >/dev/null; then
   fail "SET search_path to a schema without views logs a warning: $(compose logs --no-color igloo 2>&1 | grep -m1 "could not keep views")"
 else
   pass "SET search_path to a schema without views logs no warning"
@@ -973,7 +973,9 @@ else
 fi
 # A margin of the table, as a JSON value (a number or a string); a bare 0.30
 # would match the fractions of seconds of the events' timestamps.
-if docker logs "$project-lineage" 2>&1 | grep -qiE '"sql"|[:[,][[:space:]]*"?0\.30?"?[[:space:]]*[],}]|globex'; then
+if ! lineage_events="$(docker logs "$project-lineage" 2>&1)"; then
+  fail "could not read the OpenLineage events"
+elif grep -iE '"sql"|[:[,][[:space:]]*"?0\.30?"?[[:space:]]*[],}]|globex' <<<"$lineage_events" >/dev/null; then
   fail "an OpenLineage event carries SQL or data"
 else
   pass "OpenLineage events carry neither SQL nor data"
@@ -1126,9 +1128,9 @@ expect_soon "its lineage" "TABLE|partners|spend" igloo "$admin_password" \
   "SELECT upstream_type, upstream_schema, upstream_name FROM igloo.lineage WHERE downstream_name = 'spend_by_client'"
 expect_error "but not with a table not granted" 42501 nora nora-password-1 \
   "SELECT count(*) FROM partners.spend, (SELECT max(n) FROM lake.public.contended)"
-# The view's SQL, which anyone can list, names the proxy's file URLs.
-proxy_url="$(psql_as nora nora-password-1 -c "SELECT regexp_extract(sql, '(http://127[.]0[.]0[.]1[^'']*)', 1)
-  FROM duckdb_views() WHERE view_name = 'spend'")" || true
+# The granted view's definition names the proxy's file URLs.
+proxy_url="$(psql_as nora nora-password-1 -c "SELECT regexp_extract(definition, '(http://127[.]0[.]0[.]1[^'']*)', 1)
+  FROM pg_catalog.pg_views WHERE schemaname = 'partners' AND viewname = 'spend'")" || true
 if [[ "$proxy_url" == http://127.0.0.1:* ]]; then pass "the external table's view lists proxy URLs"; else fail "proxy URL: $proxy_url"; fi
 expect_error "which users with role none cannot read directly" 42501 nora nora-password-1 \
   "SELECT count(*) FROM read_parquet('$proxy_url')"
@@ -1706,7 +1708,7 @@ fi
 psql_admin -c "SELECT count(*) FROM crm.people WHERE email = '$erase_email'" -c "SELECT count(*) FROM crm.people WHERE note = 'goes'" >/dev/null
 people_files="$(psql_admin -c "SELECT string_agg(chr(39) || file_path || chr(39), ',') FROM iceberg_metadata(lake.crm.people)")"
 cache_on=1
-curl -s "http://127.0.0.1:$http_port/metrics" | grep -q '^igloo_cache_limit_bytes 0$' && cache_on=0
+curl -s "http://127.0.0.1:$http_port/metrics" | grep '^igloo_cache_limit_bytes 0$' >/dev/null && cache_on=0
 if [ "$cache_on" = 1 ]; then
   expect "the read cache holds the person's files" "t" igloo "$admin_password" \
     "SELECT count(*) > 0 FROM cache_httpfs_cache_status_query() WHERE original_remote_path IN ($people_files)"
@@ -2025,7 +2027,7 @@ cached="$(psql_admin -c "SELECT sum(n), max(s) FROM cached")"
 compose restart igloo >/dev/null
 compose up -d --wait --wait-timeout 120 igloo >/dev/null
 expect "data survives a restart" "3" walt walt-password-1 "SELECT count(*) FROM e2e"
-if curl -s "http://127.0.0.1:$http_port/metrics" | grep -q '^igloo_cache_limit_bytes 0$'; then
+if curl -s "http://127.0.0.1:$http_port/metrics" | grep '^igloo_cache_limit_bytes 0$' >/dev/null; then
   printf '  skip  %s\n' "read cache: paused, the disk is almost full"
 else
   # The first read misses nothing: what the restore brought back DuckDB
@@ -2101,9 +2103,21 @@ expect "a grant on one table" "GRANT" igloo "$admin_password" "GRANT SELECT ON T
 expect "lets a writer copy it into the warehouse" "CREATE TABLE" walt walt-password-1 \
   "CREATE TABLE e2e_spend AS SELECT channel, sum(spend) AS spend FROM partner.campaigns.spend GROUP BY 1"
 expect_error "but not the catalog's other tables" 42501 walt walt-password-1 "SELECT count(*) FROM partner.campaigns.private"
-if psql_admin -c "SHOW CONNECTIONS" | grep -q -e "$s3_secret"; then fail "a storage credential is shown"; else pass "storage credentials are never shown"; fi
+if ! shown_connections="$(psql_admin -c "SHOW CONNECTIONS")"; then
+  fail "could not display connections"
+elif grep -Fq -e "$s3_secret" <<<"$shown_connections"; then
+  fail "a storage credential is shown"
+else
+  pass "storage credentials are never shown"
+fi
 expect "nor recorded" "0" igloo "$admin_password" "SELECT count(*) FROM igloo.query_history WHERE query_text LIKE '%$s3_secret%'"
-if compose logs igloo 2>&1 | grep -q -e "$s3_secret"; then fail "a storage credential is in the logs"; else pass "nor logged"; fi
+if ! igloo_logs="$(compose logs igloo 2>&1)"; then
+  fail "could not read Igloo's logs"
+elif grep -Fq -e "$s3_secret" <<<"$igloo_logs"; then
+  fail "a storage credential is in the logs"
+else
+  pass "nor logged"
+fi
 expect_error "its tables are found when Igloo starts, so REFRESH is refused" 22023 igloo "$admin_password" "ALTER CONNECTION partner REFRESH"
 expect "dropping one detaches it" "DROP CONNECTION" igloo "$admin_password" "DROP CONNECTION mine"
 expect "admins join PostgreSQL, MySQL and Iceberg tables" "3|600" igloo "$admin_password" \
@@ -2114,9 +2128,12 @@ got="$(psql_admin -c "EXPLAIN SELECT email FROM crmdb.sales.customers WHERE regi
 if grep -q "POSTGRES_SCAN" <<<"$got" && grep -q "region='east'" <<<"$got"; then pass "the filter is pushed down"; else fail "pushdown: $got"; fi
 expect_error "readers need a grant on a connection" 42501 rita rita-password-1 "SELECT count(*) FROM crmdb.sales.customers"
 expect_error "so do users with no role" 42501 nora nora-password-1 "SELECT count(*) FROM crmdb.sales.customers"
-expect "the system catalogs list connections' tables" "2" nora nora-password-1 \
-  "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'crmdb' AND table_schema = 'sales'"
+crm_sales_tables="SELECT count(*), string_agg(table_name, ',' ORDER BY table_name)
+  FROM information_schema.tables WHERE table_catalog = 'crmdb' AND table_schema = 'sales'"
+expect "nora sees no sales tables before a grant" "0|" nora nora-password-1 "$crm_sales_tables"
+expect "an admin sees both sales tables" "2|customers,pii" igloo "$admin_password" "$crm_sales_tables"
 expect "a grant on a table of a connection" "GRANT" igloo "$admin_password" "GRANT SELECT ON TABLE crmdb.sales.customers TO analysts"
+expect "nora sees only the granted sales table" "1|customers" nora nora-password-1 "$crm_sales_tables"
 expect "lets a user with no role join it with Iceberg tables" "3" nora nora-password-1 \
   "SELECT count(*) FROM e2e i JOIN crmdb.sales.customers c ON c.id = i.id"
 expect "a masking policy on a connection's table" "ALTER TABLE" igloo "$admin_password" \
@@ -2169,7 +2186,13 @@ expect "and leaves them unnamed to readers without a grant on them" "0|1" rita r
      (SELECT count(*) FROM igloo.lineage WHERE downstream_name = 'e2e_regions' AND upstream_name IS NULL)"
 expect "connection passwords are never recorded" "0" igloo "$admin_password" \
   "SELECT count(*) FROM igloo.query_history WHERE query_text LIKE '%$crm_password%' OR query_text LIKE '%$ops_password%'"
-if compose logs igloo 2>&1 | grep -q -e "$crm_password" -e "$ops_password"; then fail "a connection password is in the logs"; else pass "nor logged"; fi
+if ! igloo_logs="$(compose logs igloo 2>&1)"; then
+  fail "could not read Igloo's logs"
+elif grep -Fq -e "$crm_password" -e "$ops_password" <<<"$igloo_logs"; then
+  fail "a connection password is in the logs"
+else
+  pass "nor logged"
+fi
 # Rotating the password: on the remote database, then in Igloo, no restart.
 crm_sql -c "ALTER ROLE crm PASSWORD 'crm-password-2'" >/dev/null
 warned "credentials rotate without a restart" crmdb "ALTER CONNECTION crmdb SET (password 'crm-password-2')"
@@ -2177,8 +2200,8 @@ crm_sql -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE 
 expect "and the connection keeps working" "1000" igloo "$admin_password" "SELECT count(*) FROM crmdb.sales.customers"
 # One database going down breaks nothing else.
 docker stop -t 1 "$project-crm" >/dev/null
-expect "with a database down, catalogs still list its tables" "2" nora nora-password-1 \
-  "SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'crmdb' AND table_schema = 'sales'"
+expect "with the database down, nora still sees only her granted sales table" "1|customers" nora nora-password-1 "$crm_sales_tables"
+expect "an admin still sees both sales tables" "2|customers,pii" igloo "$admin_password" "$crm_sales_tables"
 expect "and so does the data catalog" "2|t" igloo "$admin_password" \
   "SELECT (SELECT count(*) FROM igloo.tables WHERE table_catalog = 'crmdb'), (SELECT count(*) > 0 FROM igloo.lineage)"
 expect "and everything else works" "3|3" rita rita-password-1 \

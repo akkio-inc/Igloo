@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import random
 import re
+import secrets
 from dataclasses import asdict, dataclass, field
 
 from . import compare, inventory, sqltext, statements
@@ -68,6 +69,7 @@ class Settings:
     replay_writes: bool
     scratch: tuple[str, str] | None  # (catalog, schema)
     keep_scratch: bool = False
+    scratch_run: str = field(default_factory=lambda: secrets.token_hex(8))
 
 
 def plan(shapes, mapper: inventory.Mapper, settings: Settings, sample: int, sample_by: str, seed: int):
@@ -87,6 +89,8 @@ def plan(shapes, mapper: inventory.Mapper, settings: Settings, sample: int, samp
             r.outcome, r.reason = "failed on source", sqltext.first_line(sqltext.redact_message(s.source_error))
         elif s.cls in ("DDL", "other"):
             r.outcome, r.reason = "not replayed", f"{s.cls} statements are not replayed"
+        elif statements.reads_previous_result(s.text, settings.source_dialect):
+            r.outcome, r.reason = "not replayed", "reads an earlier statement's result (RESULT_SCAN)"
         elif s.cls in statements.WRITE_CLASSES and not settings.replay_writes:
             r.outcome, r.reason = "not replayed", "writes are replayed only with --replay-writes"
         elif cov.status == "source metadata":
@@ -195,7 +199,7 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
     if target is None or not target.written:
         result.outcome, result.reason = "not replayed", "cannot tell which table it writes"
         return result
-    name = f"{target.key[2]}__{shape.id}"
+    name = f"{target.key[2]}__{shape.id}_{settings.scratch_run}"
     scratch_t = (catalog, scratch, name)
     renames = dict(cov.renames)
     renames[target.written] = scratch_t

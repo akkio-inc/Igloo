@@ -587,7 +587,7 @@ workers:
 | `postgresql.persistence.size` / `storageClass` | `10Gi` / `""` | |
 | `postgresql.resources` | `250m` / `256Mi`, limit `1Gi` | |
 | `objectStorage.enabled` | `false` | Bundled RustFS (development and on-prem) |
-| `objectStorage.image` | `rustfs/rustfs:1.0.6` | |
+| `objectStorage.image` | `rustfs/rustfs:1.0.7` | |
 | `objectStorage.bucket` | `igloo` | Bucket created before Igloo starts |
 | `objectStorage.persistence.size` / `storageClass` | `50Gi` / `""` | |
 | `objectStorage.resources` | `250m` / `512Mi`, limit `2Gi` | |

@@ -21,7 +21,10 @@ import (
 // refusing the table.
 func TestCompactionAppliesLargeDeletesAFileAtATime(t *testing.T) {
 	db := openDuckDB(t)
-	dir := t.TempDir()
+	// At over 320 bytes per path, 65,536 expanded paths alone exceed 20 MiB,
+	// even on machines where the temporary directory has a short name.
+	component := strings.Repeat("w", 160)
+	dir := filepath.Join(t.TempDir(), component, component)
 	w := wideTable{files: 6, rows: 200_000, ints: 2, reps: 2}
 	cat := w.table(t, db, dir)
 	files := dataFiles(t, cat.tbl)

@@ -35,7 +35,11 @@ func (s *Service) VerifyAccessToken(ctx context.Context, user auth.User, token s
 		return err
 	}
 	ctx = oidc.ClientContext(ctx, s.http)
-	verified, err := p.VerifierContext(ctx, &oidc.Config{ClientID: s.cfg.AccessTokenAudience, Now: s.now}).Verify(ctx, token)
+	verified, err := p.VerifierContext(ctx, &oidc.Config{
+		ClientID:             s.cfg.AccessTokenAudience,
+		SupportedSigningAlgs: asymmetricSigningAlgs,
+		Now:                  s.now,
+	}).Verify(ctx, token)
 	if err != nil {
 		return fmt.Errorf("verify the access token: %w", err)
 	}

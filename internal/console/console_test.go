@@ -12,7 +12,10 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +25,7 @@ import (
 	"github.com/akkio-inc/igloo/internal/config"
 	"github.com/akkio-inc/igloo/internal/engine"
 	"github.com/akkio-inc/igloo/internal/pgwire"
+	"github.com/akkio-inc/igloo/internal/sqllex"
 	"github.com/akkio-inc/igloo/internal/tasks"
 )
 
@@ -632,26 +636,116 @@ func TestQuery(t *testing.T) {
 	}
 }
 
-// TestDataBrowserReadsPolicies runs the data browser's queries of a
-// table's policies and tags, as data.js sends them.
-func TestDataBrowserReadsPolicies(t *testing.T) {
-	tc := newTestConsole(t, false)
-	reader := tc.signedIn(t, "rita")
-	_, events := reader.query(`SELECT policy_name, policy_kind, ref_column_name, tag_name FROM igloo.policy_references
-WHERE ref_database_name = 'memory' AND lower(ref_schema_name) = lower('main') AND lower(ref_entity_name) = lower('t');
-SELECT column_name, tag_name, tag_value FROM igloo.tag_references
-WHERE object_database = 'memory' AND lower(object_schema) = lower('main') AND lower(object_name) = lower('t');`)
-	completed := 0
-	for _, ev := range events {
-		if ev.Error != nil {
-			t.Fatalf("error: %+v", ev.Error)
-		}
-		if ev.Complete != nil {
-			completed++
-		}
+// Run the shipped SQL so a change to the browser's queries is tested with
+// the same grants, column names and text values as the page uses.
+func TestDataBrowserQueries(t *testing.T) {
+	tc := newCatalogConsole(t)
+	js, err := staticFiles.ReadFile("static/js/data.js")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if completed != 2 {
-		t.Errorf("%d of 2 queries completed", completed)
+	template := func(prefix string) string {
+		t.Helper()
+		_, tail, found := strings.Cut(string(js), prefix+"`")
+		sql, _, closed := strings.Cut(tail, "`")
+		if !found || !closed {
+			t.Fatalf("missing SQL template after %q", prefix)
+		}
+		return sql
+	}
+	objects := template("const OBJECTS = ")
+	detail := template("api.lookupAll(")
+
+	for _, name := range []string{"nora", "rita", "walt"} {
+		t.Run(name, func(t *testing.T) {
+			user, err := tc.users.Get(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lookup := func(sql string) []result {
+				t.Helper()
+				// The production session starts in the Iceberg catalog.
+				stmts := []string{"SET search_path = 'lake.public,memory.public'"}
+				for _, stmt := range sqllex.Split(sql) {
+					stmts = append(stmts, stmt.Text)
+				}
+				results, err := tc.lookupAll(t.Context(), user, httptest.NewRequest("POST", "/api/query", nil), stmts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return results[1:]
+			}
+			tree := lookup(objects)[0]
+			if !slices.Equal(tree.Columns, []string{"schema_name", "name", "kind", "database_name", "catalog"}) {
+				t.Fatalf("tree columns: %v", tree.Columns)
+			}
+			var public [][]any
+			mainSchema := false
+			for _, row := range tree.Rows {
+				if row[3] == "temp" || row[3] == "system" {
+					t.Errorf("unexpected tree entry: %v", row)
+				}
+				if row[0] == "public" {
+					public = append(public, row)
+				}
+				if row[0] == "main" && row[2] == "schema" {
+					mainSchema = true
+				}
+			}
+			if mainSchema != (user.Role != auth.RoleNone) {
+				t.Errorf("main schema listed: %v", mainSchema)
+			}
+			var want [][]any
+			if user.Role != auth.RoleNone {
+				want = append(want, []any{"public", "draft_rates", "view", "memory", "lake"})
+			}
+			want = append(want, []any{"public", "orders", "table", "lake", "lake"}, []any{"public", "rates", "view", "memory", "lake"})
+			if user.Role != auth.RoleNone {
+				want = append(want, []any{"public", "report", "table", "lake", "lake"}, []any{"public", "secrets", "table", "lake", "lake"})
+			}
+			want = append(want, []any{"public", nil, "schema", "lake", "lake"})
+			if !reflect.DeepEqual(public, want) {
+				t.Errorf("public tree: got %v, want %v", public, want)
+			}
+
+			details := func(db, table, kind string) []result {
+				t.Helper()
+				params := strings.NewReplacer("${d}", quoteLiteral(db), "${s}", "'public'", "${n}", quoteLiteral(table), "${isView}", strconv.FormatBool(kind == "view"))
+				results := lookup(params.Replace(detail))
+				columns := [][]string{{"column_name", "data_type", "is_nullable", "comment"}, {"comment"}, {"sql"},
+					{"policy_name", "policy_kind", "ref_column_name", "tag_name"}, {"column_name", "tag_name", "tag_value"}}
+				if len(results) != len(columns) {
+					t.Fatalf("%s: got %d detail results, want %d", table, len(results), len(columns))
+				}
+				for i, r := range results {
+					if !slices.Equal(r.Columns, columns[i]) {
+						t.Fatalf("%s result %d: columns %v, want %v", table, i, r.Columns, columns[i])
+					}
+				}
+				return results
+			}
+			table := details("lake", "orders", "table")
+			if !reflect.DeepEqual(table[0].Rows, [][]any{{"id", "INTEGER", "f", nil}, {"amount", "INTEGER", "t", "In cents"}}) ||
+				!reflect.DeepEqual(table[1].Rows, [][]any{{"One row per order"}}) || len(table[2].Rows) != 0 ||
+				!reflect.DeepEqual(table[4].Rows, [][]any{{"amount", "pii", "money"}}) {
+				t.Errorf("orders details: %+v", table)
+			}
+			view := details("memory", "rates", "view")
+			if !reflect.DeepEqual(view[0].Rows, [][]any{{"rate", "INTEGER", "t", "Percent"}}) ||
+				!reflect.DeepEqual(view[1].Rows, [][]any{{"Standard rates"}}) || len(view[2].Rows) != 1 ||
+				!strings.Contains(str(view[2].Rows[0][0]), "SELECT 25 AS rate") {
+				t.Errorf("rates details: %+v", view)
+			}
+			if user.Role == auth.RoleNone {
+				hidden := details("lake", "secrets", "table")
+				if len(hidden[0].Rows) != 0 || !reflect.DeepEqual(hidden[1].Rows, [][]any{{nil}}) || len(hidden[2].Rows) != 0 {
+					t.Errorf("ungranted table: %+v", hidden)
+				}
+				if hidden := details("memory", "draft_rates", "view"); len(hidden[0].Rows) != 0 || len(hidden[2].Rows) != 0 {
+					t.Errorf("ungranted view: %+v", hidden)
+				}
+			}
+		})
 	}
 }
 

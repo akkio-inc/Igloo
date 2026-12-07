@@ -39,6 +39,9 @@ func TestAI(t *testing.T) {
 		{"IGLOO_AI_CACHE_RETENTION": "0"},
 		{"IGLOO_AI_MAX_CALLS": "-1"},
 		{"IGLOO_AI_MAX_COST_USD": "lots"},
+		{"IGLOO_AI_MAX_COST_USD": "NaN"},
+		{"IGLOO_AI_MAX_COST_USD": "+Inf"},
+		{"IGLOO_AI_MAX_COST_USD": "-Inf"},
 		{"IGLOO_AI_REQUEST_TIMEOUT": "never"},
 	} {
 		bad["IGLOO_ADMIN_PASSWORD"] = "password"

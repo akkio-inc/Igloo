@@ -217,10 +217,13 @@ func withViewSchemas(setting, db, schema, catalog, local string, hasCopies func(
 
 // resolver resolves names for one statement on one session.
 type resolver struct {
-	s    *Server
-	ctx  context.Context
-	sess *session
-	path searchPath
+	// liveDefinitions asks for the definitions in this connection's snapshot
+	// when authorizing the origin of catalog scans.
+	liveDefinitions bool
+	s               *Server
+	ctx             context.Context
+	sess            *session
+	path            searchPath
 	// databases are the attached databases' types, by lower-cased name.
 	databases map[string]string
 	catalog   string
@@ -311,7 +314,7 @@ func (r *resolver) load(names []string) error {
 		}
 		return nil
 	}
-	if !r.sess.temps && !slices.ContainsFunc(missing, func(n string) bool { return setupTempViews[n] }) {
+	if !r.liveDefinitions && !r.sess.temps && !slices.ContainsFunc(missing, func(n string) bool { return setupTempViews[n] }) {
 		// A session with no temporary tables or views of its own, and a name
 		// none of the views it starts with has, sees the tables and views
 		// every session sees, which the server keeps indexes of: no listing,
@@ -557,20 +560,17 @@ func (r *resolver) analyze(text string, view *object, depth int) (readSet, error
 	if depth > maxViewDepth {
 		return rs, denied("views nest more than %d deep", maxViewDepth)
 	}
-	ast, err := r.serialize(text)
+	w, err := r.readSyntax(text)
 	if err != nil {
 		return rs, denied("cannot analyze which tables this statement reads: %v", err)
 	}
-	w := &astWalk{}
-	w.walk(ast, nil)
-
 	if !r.lenient {
 		for _, f := range w.tableFunctions {
 			if r.connectionsOnly {
 				// Scans a table function makes show in the plan, unmatched.
 				break
 			}
-			if !noneRoleFunction(strings.ToLower(f.name)) || f.schema != "" && !strings.EqualFold(f.schema, "main") {
+			if !noneRoleFunction(strings.ToLower(f.name)) && !targetedMetadata(strings.ToLower(f.name)) || f.schema != "" && !strings.EqualFold(f.schema, "main") {
 				return rs, denied("%s reads data that grants do not cover, which needs the reader role", f.name)
 			}
 		}
@@ -652,7 +652,7 @@ func (r *resolver) reads(o object, depth int) (readSet, error) {
 	}
 	var rs readSet
 	switch {
-	case o.view && o.internal:
+	case o.view && (o.internal || r.s.trustedMetadataView(o)):
 	case o.external:
 		// Reading an external table is reading the table, whatever its
 		// view does: Igloo wrote the view, over files only it can reach.

@@ -108,28 +108,32 @@ func (p *Proxy) takeCommit(w http.ResponseWriter, r *http.Request, rest string, 
 	if c == nil {
 		return false
 	}
-	var h *CommitHold
-	for _, t := range c.tables {
-		if m := tablePath.FindStringSubmatch(t.path); m != nil && h == nil {
-			h = p.holdOf(tableKey(namespace(m[1]), unescape(m[2])))
-		}
-	}
-	if h == nil {
-		return false
-	}
 	// What the hold could keep is one table's commit of one snapshot.
 	var s *snapshot
 	if len(c.tables) == 1 && len(c.tables[0].snapshots) == 1 && !c.tables[0].creates {
 		s = &c.tables[0].snapshots[0]
 	}
-	kept, refused := h.take(s)
-	switch {
-	case refused:
-		writeError(w, http.StatusConflict, "CommitFailedException", "a refresh is replacing the table's files")
-		return true
-	case !kept:
+	kept := false
+	for _, t := range c.tables {
+		m := tablePath.FindStringSubmatch(t.path)
+		if m == nil {
+			continue
+		}
+		h := p.holdOf(tableKey(namespace(m[1]), unescape(m[2])))
+		if h == nil {
+			continue
+		}
+		accepted, refused := h.take(s)
+		if refused {
+			writeError(w, http.StatusConflict, "CommitFailedException", "a refresh is replacing the table's files")
+			return true
+		}
+		kept = kept || accepted
+	}
+	if !kept {
 		return false
-	case !c.single:
+	}
+	if !c.single {
 		w.WriteHeader(http.StatusNoContent)
 		return true
 	}

@@ -24,8 +24,8 @@ import (
 // A client that closes only its side of the connection, to read on, looks the same.
 // No PostgreSQL client does, and a proxy passes on its client's closing the same way.
 
-// clientCheckEvery is how often the sockets of sessions running a statement are
-// looked at: a system call each.
+// clientCheckEvery is how often the server checks the sockets of sessions
+// running a statement.
 const clientCheckEvery = time.Second
 
 // clientSocket returns the socket of c, a connection the listener accepted, or nil
