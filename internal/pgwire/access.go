@@ -42,8 +42,8 @@ type access struct {
 	written []auth.Object
 	// connectionsChecked is set once reads from connections were checked.
 	connectionsChecked bool
-	// ranStatements says the checks ran statements on the session's
-	// connection, after which the statement is prepared again.
+	// ranStatements records whether checking this access bound SQL on the
+	// session connection after the user's statement was prepared.
 	ranStatements bool
 	// checked is when the decision was made, with which privileges, and
 	// with the catalog and session settings at which generations. DuckDB
@@ -53,7 +53,9 @@ type access struct {
 	checked    time.Time
 	privs      *auth.Privileges
 	catalogGen uint64
-	settingGen uint64
+	// A new clean room can restrict a formerly unrestricted catalog read.
+	metadataPolicyGen uint64
+	settingGen        uint64
 }
 
 // catalogGeneration changes whenever a change to the catalog may change
@@ -118,7 +120,8 @@ func tablesOnly(st *statement) bool {
 func changesCatalog(t duckdb.StmtType) bool {
 	switch t {
 	case duckdb.STATEMENT_TYPE_CREATE, duckdb.STATEMENT_TYPE_DROP, duckdb.STATEMENT_TYPE_ALTER,
-		duckdb.STATEMENT_TYPE_CREATE_FUNC, duckdb.STATEMENT_TYPE_ATTACH, duckdb.STATEMENT_TYPE_DETACH:
+		duckdb.STATEMENT_TYPE_CREATE_FUNC, duckdb.STATEMENT_TYPE_ATTACH, duckdb.STATEMENT_TYPE_DETACH,
+		duckdb.STATEMENT_TYPE_LOAD, duckdb.STATEMENT_TYPE_EXTENSION:
 		return true
 	}
 	return false
@@ -155,7 +158,7 @@ func (s *Server) authorizeByGrants(ctx context.Context, sess *session, user auth
 		return nil, roleErr
 	}
 
-	acc := &access{checked: time.Now(), privs: privs, catalogGen: s.catalogGeneration(), settingGen: sess.settingGen, ranStatements: true}
+	acc := &access{checked: time.Now(), privs: privs, catalogGen: s.catalogGeneration(), settingGen: sess.settingGen, metadataPolicyGen: s.gov.gen.Load()}
 	needs, written, err := s.writeNeeds(ctx, sess, st.stmtType, query)
 	if errors.Is(err, errNoGrantPath) {
 		return nil, roleErr
@@ -167,7 +170,7 @@ func (s *Server) authorizeByGrants(ctx context.Context, sess *session, user auth
 	if rank[user.Role] < rank[auth.RoleReader] {
 		// What the statement reads is what runs: the statement as
 		// policies rewrote it.
-		read, err := s.readTables(ctx, sess, st, st.query)
+		read, err := s.readTables(ctx, sess, user, privs, st, st.query)
 		if err != nil {
 			return nil, err
 		}
@@ -624,16 +627,31 @@ func (s *Server) catalogCandidates(ctx context.Context, sess *session, name []st
 // built-in role does not allow reading. It refuses statements that read
 // files or other locations directly, and ones whose reads it cannot
 // account for.
-func (s *Server) readTables(ctx context.Context, sess *session, st *statement, query string) ([]auth.Object, error) {
+func (s *Server) readTables(ctx context.Context, sess *session, user auth.User, privs *auth.Privileges, st *statement, query string) ([]auth.Object, error) {
 	planText, parseText, err := readTexts(st.stmtType, query, st.prepared)
 	if err != nil {
 		return nil, err
 	}
-	if planText == "" {
+	if planText == "" || st.stmtType == duckdb.STATEMENT_TYPE_SELECT && planText == parseText && integerSelect.MatchString(planText) {
 		return nil, nil
+	}
+	key, reusable := s.directReadKey(ctx, sess, user, privs, st)
+	if prev := sess.directRead; reusable && prev != nil && prev.key == key {
+		// External definitions have their own refresh cycle. Ask about the
+		// exact relation on every hit even if every local generation matches.
+		external := false
+		if s.external != nil {
+			_, external = s.external.IsExternal(prev.table.Schema, prev.table.Table)
+		}
+		if !external {
+			return []auth.Object{prev.table}, nil
+		}
 	}
 	scans, err := s.planScans(ctx, sess, planText)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.checkMetadataPlan(ctx, sess, user, planText, parseText, scans); err != nil {
 		return nil, err
 	}
 	if scans.total() == 0 {
@@ -666,6 +684,15 @@ func (s *Server) readTables(ctx context.Context, sess *session, st *statement, q
 	for _, named := range scans.named {
 		if !slices.ContainsFunc(slices.Concat(reads.tables, reads.policyTables), func(o auth.Object) bool { return o.Equal(named) }) {
 			return nil, denied("cannot verify which tables this statement reads (%s)", named)
+		}
+	}
+	if reusable && scans.total() == 1 && !scans.metadata && scans.external == 0 && scans.tableFns == 0 &&
+		len(reads.tables) == 1 && len(reads.connObjects) == 0 && len(reads.policyTables) == 0 {
+		if r.directBase(parseText, reads.tables[0]) {
+			// Building the plan can refresh catalog listings.
+			if now, ok := s.directReadKey(ctx, sess, user, privs, st); ok && now == key {
+				sess.directRead = &directRead{key: key, table: reads.tables[0]}
+			}
 		}
 	}
 	return append(reads.tables, reads.connObjects...), nil
@@ -1004,6 +1031,9 @@ func matchParen(s string, open int) int {
 // planScans is what a statement's unoptimized plan reads from the catalog
 // and from connections.
 type planScans struct {
+	// metadata marks scans whose SQL origin or described target needs checking.
+	metadata   bool
+	unfiltered string
 	// iceberg counts Iceberg scans, which do not say which table they
 	// read.
 	iceberg int
@@ -1037,13 +1067,9 @@ func (p planScans) total() int { return p.catalogTotal() + len(p.connections) }
 var allowedFunctions = map[string]bool{
 	"range": true, "generate_series": true, "unnest": true, "repeat": true, "repeat_row": true,
 	"json_each": true, "json_tree": true, "pg_timezone_names": true, "icu_calendar_names": true,
-	"duckdb_approx_database_count": true, "duckdb_columns": true, "duckdb_constraints": true,
-	"duckdb_databases": true, "duckdb_dependencies": true, "duckdb_extensions": true,
-	"duckdb_functions": true, "duckdb_indexes": true, "duckdb_keywords": true, "duckdb_optimizers": true,
-	"duckdb_schemas": true, "duckdb_sequences": true, "duckdb_settings": true, "duckdb_tables": true,
-	"duckdb_types": true, "duckdb_variables": true, "duckdb_views": true,
-	"pragma_collations": true, "pragma_database_size": true, "pragma_metadata_info": true,
-	"pragma_platform": true, "pragma_show": true, "pragma_table_info": true, "pragma_user_agent": true,
+	"duckdb_extensions": true, "duckdb_keywords": true, "duckdb_optimizers": true,
+	"duckdb_settings": true, "duckdb_variables": true,
+	"pragma_collations": true, "pragma_platform": true, "pragma_user_agent": true,
 	"pragma_version": true,
 	"igloo_comments": true, "igloo_query_history": true, "igloo_login_history": true,
 	"igloo_schemata": true, "igloo_tables": true, "igloo_columns": true, "igloo_lineage": true, "igloo_table_usage": true,
@@ -1092,12 +1118,12 @@ func (s *Server) scansOf(ctx context.Context, sess *session, plan any, strict bo
 	catalogName, local := s.catalogName(), s.engine.LocalDatabase()
 	connections := len(s.connectionCatalogs()) > 0
 
-	var visit func(n any) error
-	visit = func(n any) error {
+	var visit func(n any, filtered bool) error
+	visit = func(n any, filtered bool) error {
 		switch n := n.(type) {
 		case []any:
 			for _, c := range n {
-				if err := visit(c); err != nil {
+				if err := visit(c, filtered); err != nil {
 					return err
 				}
 			}
@@ -1106,6 +1132,15 @@ func (s *Server) scansOf(ctx context.Context, sess *session, plan any, strict bo
 			fn := strings.ToLower(strings.TrimSpace(name))
 			extra, _ := n["extra_info"].(map[string]any)
 			table, hasTable := extra["Table"].(string)
+			if fn == "filter" && hasVisibilityFilter(extra["Expressions"]) {
+				filtered = true
+			}
+			if rawMetadata[fn] && !filtered {
+				scans.unfiltered = fn
+			}
+			if rawMetadata[fn] || targetedMetadata(fn) || fn == "chunk_get" || fn == "column_data_get" {
+				scans.metadata = true
+			}
 			if tableArgFunctions[fn] && fn != "iceberg_scan" {
 				scans.tableFns++
 			}
@@ -1137,14 +1172,14 @@ func (s *Server) scansOf(ctx context.Context, sess *session, plan any, strict bo
 				// children; writes to a table do): it would have to be
 				// accounted for like the known ones, and is not.
 				return denied("cannot tell what a %s scan reads", name)
-			case strict && tableFunctions[fn] && !noneRoleFunction(fn):
+			case strict && tableFunctions[fn] && !noneRoleFunction(fn) && !rawMetadata[fn] && !targetedMetadata(fn):
 				return denied("%s reads data that grants do not cover, which needs the reader role", fn)
 			}
-			return visit(n["children"])
+			return visit(n["children"], filtered)
 		}
 		return nil
 	}
-	return scans, visit(plan)
+	return scans, visit(plan, false)
 }
 
 // isLeaf reports whether a plan node has no children.
@@ -1158,14 +1193,9 @@ func (s *Server) tableFunctions(ctx context.Context, sess *session) (map[string]
 	if m := sess.memo; m != nil && m.tableFns != nil {
 		return m.tableFns, nil
 	}
-	names, err := queryStrings(ctx, sess, `SELECT DISTINCT system.main.lower(function_name) FROM system.main.duckdb_functions()
-		WHERE function_type IN ('table', 'table_macro')`)
+	m, err := s.visibleTableFunctions(ctx, sess)
 	if err != nil {
 		return nil, err
-	}
-	m := make(map[string]bool, len(names))
-	for _, n := range names {
-		m[n] = true
 	}
 	if sess.memo != nil {
 		sess.memo.tableFns = m

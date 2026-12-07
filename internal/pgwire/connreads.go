@@ -180,8 +180,9 @@ func isConnectionType(t string) bool {
 // with their reads added for the history. On an error the caller keeps
 // what it had.
 func (s *Server) authorizeConnectionReads(ctx context.Context, sess *session, user auth.User, st *statement, acc *access) (*access, error) {
+	generation := s.gov.gen.Load()
 	admin := user.Role == auth.RoleAdmin
-	if len(s.connectionCatalogs()) == 0 {
+	if len(s.connectionCatalogs()) == 0 && (admin || acc != nil && acc.connectionsChecked || !s.gov.snapshot(ctx).Confines()) {
 		// Nothing to read yet.
 		if admin || acc != nil {
 			return acc, nil
@@ -189,7 +190,7 @@ func (s *Server) authorizeConnectionReads(ctx context.Context, sess *session, us
 		// Grants only tell when the decision is stale; without them it is
 		// stale at once, and cheap to make again.
 		privs, _ := s.privileges(ctx, sess, user)
-		return &access{checked: time.Now(), privs: privs, catalogGen: s.catalogGeneration(), settingGen: sess.settingGen}, nil
+		return &access{checked: time.Now(), privs: privs, catalogGen: s.catalogGeneration(), settingGen: sess.settingGen, metadataPolicyGen: generation}, nil
 	}
 	if st.stmtType == duckdb.STATEMENT_TYPE_DETACH {
 		// Even admins drop connections with DROP CONNECTION: a detached
@@ -211,7 +212,7 @@ func (s *Server) authorizeConnectionReads(ctx context.Context, sess *session, us
 	planText, parseText, err := connectionTexts(st.stmtType, st.query, st.prepared)
 	var objects []auth.Object
 	if err == nil && planText != "" {
-		objects, err = s.connectionReads(ctx, sess, planText, parseText, st.policyMarker())
+		objects, err = s.connectionReads(ctx, sess, user, planText, parseText, st.policyMarker())
 	}
 	if admin && (err != nil || len(objects) == 0) {
 		// Admins may read anything; what they read is only for the
@@ -227,7 +228,8 @@ func (s *Server) authorizeConnectionReads(ctx context.Context, sess *session, us
 	} else {
 		out = access{checked: time.Now(), catalogGen: s.catalogGeneration(), settingGen: sess.settingGen}
 	}
-	out.connectionsChecked, out.ranStatements = true, out.ranStatements || planText != ""
+	out.metadataPolicyGen = generation
+	out.connectionsChecked = true
 	out.read = append(slices.Clone(out.read), objects...)
 	if !admin {
 		privs, err := s.privileges(ctx, sess, user)
@@ -256,7 +258,7 @@ func (s *Server) authorizeViewReads(ctx context.Context, sess *session, user aut
 	if user.Role == auth.RoleAdmin || len(s.connectionCatalogs()) == 0 {
 		return nil
 	}
-	objects, err := s.connectionReads(ctx, sess, query, query, "")
+	objects, err := s.connectionReads(ctx, sess, user, query, query, "")
 	if err != nil || len(objects) == 0 {
 		return err
 	}
@@ -276,7 +278,7 @@ func (s *Server) authorizeViewReads(ctx context.Context, sess *session, user aut
 // planText, which DuckDB plans, and parseText, its query as written, may
 // read, or an error when that cannot be worked out. policyMarker marks the
 // tables that policies read in a statement they rewrote.
-func (s *Server) connectionReads(ctx context.Context, sess *session, planText, parseText, policyMarker string) ([]auth.Object, error) {
+func (s *Server) connectionReads(ctx context.Context, sess *session, user auth.User, planText, parseText, policyMarker string) ([]auth.Object, error) {
 	plan, err := s.explain(ctx, sess, planText)
 	if err != nil {
 		return nil, denied("cannot analyze which tables of connections this statement reads: %v", err)
@@ -284,6 +286,11 @@ func (s *Server) connectionReads(ctx context.Context, sess *session, planText, p
 	scans, err := s.scansOf(ctx, sess, plan, false)
 	if err != nil {
 		return nil, err
+	}
+	if user.Role != auth.RoleAdmin {
+		if err := s.checkMetadataPlan(ctx, sess, user, planText, parseText, scans); err != nil {
+			return nil, err
+		}
 	}
 	// With connections to Iceberg REST catalogs, a scan of Iceberg may be
 	// one of theirs, and a table function may name one of their tables.
@@ -355,9 +362,23 @@ func mentionsTableArgFunction(text string) bool {
 // parse for the tables it names, for users of any role. An empty planText
 // means the statement reads no table.
 func connectionTexts(t duckdb.StmtType, query, prepared string) (planText, parseText string, err error) {
+	// DuckDB may report a query-producing PRAGMA as SELECT. EXPLAIN
+	// cannot wrap a PRAGMA, so check the corresponding table function.
+	sc := &scanner{s: query}
+	if sc.keywords("PRAGMA") {
+		switch name := strings.ToLower(sc.word()); name {
+		case "table_info", "show":
+			sc.keywords(strings.ToUpper(name))
+			q := "SELECT * FROM system.main.pragma_" + name + sc.rest()
+			return q, q, nil
+		case "version", "platform", "user_agent", "collations":
+			return "", "", nil
+		}
+		return "", "", denied("use a filtered catalog view to list metadata")
+	}
 	switch t {
 	case duckdb.STATEMENT_TYPE_TRANSACTION, duckdb.STATEMENT_TYPE_DROP, duckdb.STATEMENT_TYPE_ALTER,
-		duckdb.STATEMENT_TYPE_PRAGMA, duckdb.STATEMENT_TYPE_ATTACH, duckdb.STATEMENT_TYPE_DETACH,
+		duckdb.STATEMENT_TYPE_ATTACH, duckdb.STATEMENT_TYPE_DETACH,
 		duckdb.STATEMENT_TYPE_CREATE_FUNC, duckdb.STATEMENT_TYPE_PREPARE, duckdb.STATEMENT_TYPE_EXTENSION,
 		duckdb.STATEMENT_TYPE_LOAD, duckdb.STATEMENT_TYPE_VACUUM, duckdb.STATEMENT_TYPE_ANALYZE:
 		// None reads a table's rows; those that only admins may run are
@@ -485,7 +506,7 @@ func isCopyFrom(query string) bool {
 // a macro could. Such a PIVOT is refused; listing its columns works.
 func (s *Server) pivotReachesConnection(ctx context.Context, sess *session, query string) error {
 	ext := s.connectionCatalogs()
-	if len(ext) == 0 {
+	if len(ext) == 0 && !s.gov.snapshot(ctx).Confines() {
 		return nil
 	}
 	r, err := s.newResolver(ctx, sess)
@@ -494,6 +515,12 @@ func (s *Server) pivotReachesConnection(ctx context.Context, sess *session, quer
 	}
 	refused := denied("a PIVOT that takes its columns from data that may come from a connection runs before Igloo can check it; " +
 		"list the columns instead, as in PIVOT ... ON col IN ('a', 'b')")
+	// Dynamic pivot binds its column names before a plan is available.
+	// Follow even internal aliases and temporary macros for this check.
+	macros, err := metadataMacros(ctx, sess)
+	if err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	var check func(text string, depth int) error
 	check = func(text string, depth int) error {
@@ -509,7 +536,7 @@ func (s *Server) pivotReachesConnection(ctx context.Context, sess *session, quer
 		}
 		var fresh []string
 		for _, n := range names {
-			if _, ok := ext[n]; ok {
+			if _, ok := ext[n]; ok || rawMetadata[n] || targetedMetadata(n) || n == "show" || n == "describe" || n == "desc" || n == "query" || n == "query_table" {
 				return refused
 			}
 			if !seen[n] {
@@ -524,11 +551,16 @@ func (s *Server) pivotReachesConnection(ctx context.Context, sess *session, quer
 			return refused
 		}
 		for _, n := range fresh {
+			for _, m := range macros[n] {
+				if err := check(m.body, depth+1); err != nil {
+					return err
+				}
+			}
 			for _, o := range r.objects[n] {
 				switch {
 				case r.isConnection(o.db):
 					return refused
-				case o.view && !o.internal:
+				case o.view:
 					if err := check(viewBody(o.sql), depth+1); err != nil {
 						return err
 					}

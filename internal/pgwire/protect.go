@@ -508,6 +508,8 @@ func (g *governance) externalFiles(prefix string) bool {
 // concern, worked out from the protected tables and the definitions of the
 // session's views and macros. Names are lower-cased.
 type sensitivity struct {
+	// transaction identifies a private DuckDB catalog snapshot.
+	transaction string
 	// snap is the policies it was worked out under, and catalogGen the
 	// catalog's views, macros, functions and connections (resultGeneration).
 	// A snapshot is replaced whenever the policies change, those of Igloo's
@@ -553,6 +555,15 @@ var safeTableFunctions = func() map[string]bool {
 	for f := range allowedFunctions {
 		m[f] = true
 	}
+	// The metadata guard checks origins and targets separately from row policies.
+	for f := range rawMetadata {
+		// Samples and storage statistics expose values for which the raw
+		// scan cannot apply row access or masking policies.
+		if f != "duckdb_table_sample" && f != "pragma_storage_info" {
+			m[f] = true
+		}
+	}
+	m["pragma_table_info"], m["pragma_show"] = true, true
 	for _, f := range propertyFunctions {
 		m[f] = true
 	}
@@ -691,10 +702,18 @@ func (s *Server) checkPath(path string, allowWarehouse bool) error {
 // turn.
 func (s *Server) sensitivity(ctx context.Context, sess *session, snap *policy.Snapshot) (*sensitivity, bool, error) {
 	cg := s.resultGeneration()
-	if c := sess.sens; c != nil && c.snap == snap && c.catalogGen == cg {
-		return c, false, nil
+	var transaction string
+	if sess.inTx {
+		id, err := queryStrings(ctx, sess, "SELECT system.main.current_transaction_id()::VARCHAR")
+		if err != nil {
+			return nil, true, err
+		}
+		transaction = id[0]
 	}
-	shared := !sess.temps && !sess.tempMacros
+	if c := sess.sens; c != nil && c.snap == snap && c.catalogGen == cg && c.transaction == transaction {
+		return c, sess.inTx, nil
+	}
+	shared := !sess.temps && !sess.tempMacros && !sess.inTx
 	if shared {
 		s.sharedSens.mu.Lock()
 		c := s.sharedSens.sens
@@ -720,7 +739,7 @@ func (s *Server) sensitivity(ctx context.Context, sess *session, snap *policy.Sn
 		toks            defTokens
 	}
 	var defs []def
-	sens := &sensitivity{snap: snap, catalogGen: cg, names: map[string]bool{}, risky: map[string]bool{},
+	sens := &sensitivity{snap: snap, catalogGen: cg, transaction: transaction, names: map[string]bool{}, risky: map[string]bool{},
 		viewProtected: map[string]bool{}, viewRisky: map[string]bool{}, macroProtected: map[string]bool{},
 		macroRisky: map[string]bool{}, macros: map[string]bool{}, unsafeFns: map[string]bool{}}
 	dest := make([]driver.Value, 5)
@@ -805,7 +824,7 @@ func (s *Server) sensitivity(ctx context.Context, sess *session, snap *policy.Sn
 	for changed := true; changed; {
 		changed = false
 		for i, d := range defs {
-			if !risky[i] && (d.toks.paths || d.toks.mentions(sens.unsafeFns) || d.toks.mentions(sens.risky)) {
+			if !risky[i] && (d.toks.opaque || d.toks.paths || d.toks.mentions(sens.unsafeFns) || d.toks.mentions(sens.risky)) {
 				risky[i], sens.risky[d.name], changed = true, true, true
 				mark(false, d)
 			}
@@ -991,6 +1010,9 @@ func (sens *sensitivity) triggers(query string, admin bool) bool {
 // rewritten again before it runs once that may have changed.
 type guard struct {
 	policyGen, catalogGen, settingGen uint64
+	// role is the built-in role whose pre-bind checks and rewrites produced
+	// this statement. Rechecking grants alone cannot replay those steps.
+	role auth.Role
 	// privs are the grants and roles it was rewritten for; touched says it
 	// reads a protected table, which makes them matter.
 	privs   *auth.Privileges
@@ -1055,7 +1077,12 @@ func policyRules(t duckdb.StmtType, query string) error {
 func (s *Server) policyRewrite(ctx context.Context, sess *session, user auth.User, t duckdb.StmtType, query string, oids []uint32,
 	pins []indexPin) (string, *guard, bool, error) {
 	snap := s.gov.snapshot(ctx)
-	g := &guard{policyGen: s.gov.gen.Load(), catalogGen: s.catalogGeneration(), settingGen: sess.settingGen}
+	g := &guard{role: user.Role, policyGen: s.gov.gen.Load(), catalogGen: s.catalogGeneration(), settingGen: sess.settingGen}
+	// Transaction control reads no rows. In an aborted transaction DuckDB
+	// must receive ROLLBACK before it can answer any catalog lookup.
+	if t == duckdb.STATEMENT_TYPE_TRANSACTION {
+		return query, g, false, nil
+	}
 	ddl := t == duckdb.STATEMENT_TYPE_DROP || t == duckdb.STATEMENT_TYPE_ALTER || t == duckdb.STATEMENT_TYPE_CREATE
 	if !ddl && snap.Empty() {
 		// Nothing to apply and nothing to read of the catalog. Holding it
@@ -2038,16 +2065,12 @@ func trimContext(err error) error {
 // the policies, the catalog, the session's settings or, for a statement
 // that reads protected tables, the user's roles changed since it was
 // rewritten. It reports whether the statement changed.
-func (s *Server) recheckPolicies(ctx context.Context, sess *session, st *statement) (bool, error) {
+func (s *Server) recheckPolicies(ctx context.Context, sess *session, user auth.User, st *statement) (bool, error) {
 	g := st.guard
 	if g == nil {
 		return false, nil
 	}
 	s.gov.snapshot(ctx)
-	user, err := s.refreshUser(ctx, sess)
-	if err != nil {
-		return false, err
-	}
 	stale := g.policyGen != s.gov.gen.Load() || g.catalogGen != s.catalogGeneration() || g.settingGen != sess.settingGen
 	if !stale && g.touched {
 		privs, err := s.privileges(ctx, sess, user)
@@ -2091,8 +2114,19 @@ func (s *Server) recheckPolicies(ctx context.Context, sess *session, st *stateme
 	return true, nil
 }
 
-// recheck checks a prepared statement again before it runs: its policies,
-// then its grants.
+// preparedUser refreshes the authority for an execution. A role change
+// requires a fresh Parse, including any model inputs resolved before bind.
+func (s *Server) preparedUser(ctx context.Context, sess *session, st *statement) (auth.User, error) {
+	user, err := s.refreshUser(ctx, sess)
+	if err != nil {
+		return user, err
+	}
+	if st.guard != nil && st.guard.role != user.Role {
+		return user, denied("prepare the statement again for the session's new role")
+	}
+	return user, s.refreshAccess(ctx, sess, user)
+}
+
 // needsRecheck reports whether rechecking st could do anything: its grants
 // could allow otherwise now (see grantsStale), or its policies could apply
 // otherwise, as policies, the catalog or the session's settings changed, or
@@ -2104,14 +2138,11 @@ func (s *Server) recheckPolicies(ctx context.Context, sess *session, st *stateme
 // policies, as changed elsewhere, failing for any not read for too long
 // (see refreshAccess); neither holds the catalog lock.
 func (s *Server) needsRecheck(ctx context.Context, sess *session, st *statement) (bool, error) {
-	user, err := s.refreshUser(ctx, sess)
-	if err == nil {
-		err = s.refreshAccess(ctx, sess, user)
-	}
+	user, err := s.preparedUser(ctx, sess, st)
 	if err != nil {
 		return false, err
 	}
-	if st.access != nil && s.grantsStale(ctx, sess, user, st) {
+	if st.access == nil && user.Role != auth.RoleAdmin || st.access != nil && s.grantsStale(ctx, sess, user, st) {
 		return true, nil
 	}
 	g := st.guard
@@ -2130,18 +2161,15 @@ func (st *statement) inert() bool {
 }
 
 func (s *Server) recheck(ctx context.Context, sess *session, st *statement) error {
-	user, err := s.refreshUser(ctx, sess)
-	if err == nil {
-		err = s.refreshAccess(ctx, sess, user)
-	}
+	user, err := s.preparedUser(ctx, sess, st)
 	if err != nil {
 		return err
 	}
-	changed, err := s.recheckPolicies(ctx, sess, st)
+	changed, err := s.recheckPolicies(ctx, sess, user, st)
 	if err != nil {
 		return err
 	}
-	return s.recheckGrants(ctx, sess, st, changed)
+	return s.recheckGrants(ctx, sess, user, st, changed)
 }
 
 // sourceText is the statement as the client sent it, before policies and

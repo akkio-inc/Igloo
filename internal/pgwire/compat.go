@@ -178,7 +178,7 @@ var sessionRelations = []string{
 	"pg_policy", "pg_trigger", "pg_statistic_ext", "pg_publication", "pg_publication_rel",
 	"pg_publication_namespace", "pg_publication_tables", "pg_partitioned_table", "pg_rewrite", "pg_description",
 	"pg_matviews", "pg_collation", "pg_index", "pg_opclass", "pg_settings", "pg_range", "pg_proc",
-	"pg_stat_user_tables",
+	"pg_stat_user_tables", "pg_tables", "pg_views",
 }
 
 // rewriteCatalogNames points names of the system catalogs, quoted or not,
@@ -540,6 +540,111 @@ func rewriteHistoryRefs(query, local string) string {
 	return out.String()
 }
 
+// Direct references to DuckDB's system catalog get its original column
+// layout, with the same access checks as the client compatibility views.
+func rewriteNativeCatalogRefs(query, local string) string {
+	if !strings.Contains(strings.ToLower(query), "system") {
+		return query
+	}
+	toks := nameTokens(query)
+	var out strings.Builder
+	last := 0
+	for i := 0; i+4 < len(toks); i++ {
+		if !strings.EqualFold(toks[i].name, "system") || i > 0 && toks[i-1].dot ||
+			!toks[i+1].dot || !toks[i+3].dot {
+			continue
+		}
+		name := strings.ToLower(toks[i+4].name)
+		switch strings.ToLower(toks[i+2].name) {
+		case "information_schema":
+			if name != "schemata" && name != "tables" && name != "columns" {
+				continue
+			}
+			out.WriteString(query[last:toks[i].start])
+			out.WriteString(quoteIdent(local) + "." + quoteIdent(engine.HistorySchema) + "." +
+				quoteIdent(engine.NativeInformationSchemaView(name)))
+			last = toks[i+4].end
+		case "pg_catalog":
+			if !slices.Contains(sessionRelations, name) && name != "pg_get_viewdef" {
+				continue
+			}
+			out.WriteString(query[last:toks[i].start])
+			last = toks[i+2].start
+		}
+	}
+	if last == 0 {
+		return query
+	}
+	out.WriteString(query[last:])
+	return out.String()
+}
+
+// rewriteShowTables also handles SHOW used as a subquery. Its ordinary form
+// lists distinct names on DuckDB's search path. The expanded form preserves
+// DuckDB's column lists, types and temporary flag.
+func rewriteShowTables(query, local string) string {
+	if !strings.Contains(strings.ToLower(query), "show") {
+		return query
+	}
+	var out strings.Builder
+	last := 0
+	toks := nameTokens(query)
+	for i, tok := range toks {
+		if !strings.EqualFold(tok.name, "show") || tok.start < last {
+			continue
+		}
+		if i > 0 {
+			prev := toks[i-1]
+			p := query[prev.start:prev.end]
+			if p != "(" && p != ";" && !strings.EqualFold(p, "EXPLAIN") && !strings.EqualFold(p, "AS") &&
+				!strings.EqualFold(p, "ANALYZE") {
+				continue
+			}
+		}
+		sc := scanner{s: query, i: tok.start}
+		if !sc.keywords("SHOW") {
+			continue
+		}
+		all := sc.keywords("ALL")
+		if !sc.keywords("TABLES") {
+			continue
+		}
+		var replacement string
+		if all {
+			replacement = "SELECT * FROM temp.main.pg_show_all_tables"
+		} else {
+			filter := "system.main.in_search_path(table_catalog, table_schema)"
+			if sc.keywords("FROM") {
+				name, ok := sc.name()
+				if !ok || len(name) > 2 {
+					continue
+				}
+				db := "system.main.lower(table_catalog)"
+				schema := "system.main.lower(table_schema)"
+				target := quoteLiteral(strings.ToLower(name[0]))
+				if len(name) == 2 {
+					filter = db + " = " + target + " AND " + schema + " = " + quoteLiteral(strings.ToLower(name[1]))
+				} else {
+					filter = db + " = " + target + " OR (" + schema + " = " + target +
+						" AND table_catalog = system.main.current_database() AND NOT EXISTS " +
+						"(SELECT 1 FROM temp.main.pg_database WHERE system.main.lower(datname) = " + target + "))"
+				}
+			}
+			replacement = "SELECT DISTINCT table_name AS name FROM " + quoteIdent(local) + "." +
+				quoteIdent(engine.HistorySchema) + "." + quoteIdent(engine.NativeInformationSchemaView("tables")) +
+				" WHERE " + filter + " ORDER BY name"
+		}
+		out.WriteString(query[last:tok.start])
+		out.WriteString(replacement)
+		last = sc.i
+	}
+	if last == 0 {
+		return query
+	}
+	out.WriteString(query[last:])
+	return out.String()
+}
+
 // nameTok is a name, a dot, or (with neither) anything else in a query.
 type nameTok struct {
 	start, end int
@@ -557,6 +662,8 @@ func nameTokens(query string) []nameTok {
 		start := pos
 		pos += len(seg.Text)
 		switch seg.Kind {
+		case sqllex.Comment:
+			continue
 		case sqllex.Ident:
 			if len(seg.Text) >= 2 {
 				toks = append(toks, nameTok{start: start, end: pos, name: sqllex.UnquoteIdent(seg.Text)})
@@ -670,6 +777,11 @@ func sessionCatalogSetup(user string, superuser bool, version string, rb bool) [
 		pgNamespaceView,
 		pgTypeView,
 		pgAttributeView,
+		`CREATE OR REPLACE TEMP VIEW pg_show_all_tables AS SELECT t.* REPLACE (
+			list_filter(column_names, col -> NOT col ILIKE '\_igloo\_id\_%' ESCAPE '\') AS column_names,
+			list_filter(column_types, (typ, i) -> NOT t.column_names[i] ILIKE '\_igloo\_id\_%' ESCAPE '\') AS column_types)
+			FROM (SHOW ALL TABLES) t
+			WHERE system.main.igloo_metadata_visible(t."database", t."schema", t.name)`,
 		formatTypeMacro,
 		// Comments, which DuckDB does not read from Iceberg metadata; see
 		// igloo_comments().
@@ -680,26 +792,30 @@ func sessionCatalogSetup(user string, superuser bool, version string, rb bool) [
 			(SELECT description FROM pg_description d WHERE d.objoid = obj AND d.objsubid = 0 LIMIT 1)`,
 		`CREATE OR REPLACE TEMP MACRO col_description(obj, column_number) AS
 			(SELECT description FROM pg_description d WHERE d.objoid = obj AND d.objsubid = column_number LIMIT 1)`,
-		// DuckDB's own pg_class and pg_database, plus columns newer psql
-		// versions read. pg_namespace lists only the current database's
-		// schemas, so relations in a schema of the same name elsewhere, such
-		// as the views Igloo keeps in its local database, are given that
-		// schema's OID, and temporary ones pg_temp's; otherwise clients
-		// joining the two drop them.
-		fmt.Sprintf(`CREATE OR REPLACE TEMP VIEW pg_class AS SELECT c.* REPLACE (NULL::VARCHAR[] AS reloptions,
-			CASE WHEN s.database_name = 'temp' THEN %d ELSE coalesce(n.oid, c.relnamespace) END AS relnamespace),
+		// The schema OID on a relation must be the one pg_namespace exposes,
+		// including for a local mirror of an Iceberg view.
+		`CREATE OR REPLACE TEMP VIEW pg_class AS SELECT c.* REPLACE (NULL::VARCHAR[] AS reloptions,
+			n.oid AS relnamespace),
 			false AS relforcerowsecurity
-			FROM pg_catalog.pg_class c
-			LEFT JOIN duckdb_schemas() s ON s.oid = c.relnamespace
-			LEFT JOIN (SELECT nspname, min(oid) AS oid FROM pg_catalog.pg_namespace GROUP BY nspname) n
-				ON n.nspname = s.schema_name`, pgTempNamespace),
+			FROM system.pg_catalog.pg_class c
+			JOIN system.main.duckdb_schemas() s ON s.oid = c.relnamespace
+			JOIN temp.main.pg_namespace n ON n.nspname = CASE WHEN s.database_name = 'temp' THEN 'pg_temp' ELSE s.schema_name END
+			LEFT JOIN system.main.duckdb_indexes() i ON c.relkind = 'i' AND i.index_oid = c.oid AND i.schema_oid = s.oid
+			WHERE system.main.igloo_metadata_visible(s.database_name, s.schema_name,
+				CASE WHEN c.relkind = 'i' THEN i.table_name ELSE c.relname END)`,
+		`CREATE OR REPLACE TEMP VIEW pg_tables AS SELECT schema_name AS schemaname, table_name AS tablename,
+			'duckdb' AS tableowner, NULL AS tablespace, index_count > 0 AS hasindexes, false AS hasrules, false AS hastriggers
+			FROM system.main.duckdb_tables() WHERE system.main.igloo_metadata_visible(database_name, schema_name, table_name)`,
+		`CREATE OR REPLACE TEMP VIEW pg_views AS SELECT schema_name AS schemaname, view_name AS viewname,
+			'duckdb' AS viewowner, sql AS definition FROM system.main.duckdb_views()
+			WHERE system.main.igloo_metadata_visible(database_name, schema_name, view_name)`,
 		fmt.Sprintf(`CREATE OR REPLACE TEMP MACRO pg_my_temp_schema() AS %d`, pgTempNamespace),
 		`CREATE OR REPLACE TEMP MACRO pg_is_other_temp_schema(oid) AS false`,
 		`CREATE OR REPLACE TEMP VIEW pg_database AS SELECT *, 6 AS encoding, 0::BIGINT AS datdba,
 			'c' AS datlocprovider, 'C' AS datcollate, 'C' AS datctype, NULL::VARCHAR AS daticulocale,
 			NULL::VARCHAR AS datlocale, NULL::VARCHAR AS daticurules, NULL::VARCHAR AS datcollversion,
 			-1 AS datconnlimit, 0::BIGINT AS dattablespace, NULL::VARCHAR[] AS datacl
-			FROM pg_catalog.pg_database`,
+			FROM system.pg_catalog.pg_database WHERE system.main.igloo_metadata_visible(datname, '', '')`,
 		fmt.Sprintf(`CREATE OR REPLACE TEMP VIEW pg_roles AS SELECT
 			0::BIGINT AS oid, %[1]s AS rolname, %[2]t AS rolsuper, true AS rolinherit,
 			%[2]t AS rolcreaterole, %[2]t AS rolcreatedb, true AS rolcanlogin,
@@ -751,10 +867,11 @@ func sessionCatalogSetup(user string, superuser bool, version string, rb bool) [
 			'pg_catalog' AS udt_schema, (SELECT typname FROM pg_type WHERE oid = (` + pgTypeOID + `)) AS udt_name,
 			coalesce(k.comment, c.column_comment) AS column_comment),
 			coalesce(k.comment, c.column_comment) AS comment
-			FROM information_schema.columns c
+			FROM system.information_schema.columns c
 			LEFT JOIN system.main.igloo_comments() k ON k.table_catalog = c.table_catalog AND k.table_schema = c.table_schema
 				AND k.table_name = c.table_name AND k.column_name = c.column_name
-			WHERE NOT c.column_name ILIKE '\_igloo\_id\_%' ESCAPE '\'`,
+			WHERE NOT c.column_name ILIKE '\_igloo\_id\_%' ESCAPE '\'
+				AND system.main.igloo_metadata_visible(c.table_catalog, c.table_schema, c.table_name)`,
 		// Metabase's row count estimates; Iceberg tables have none here.
 		`CREATE OR REPLACE TEMP VIEW pg_stat_user_tables AS SELECT 0::BIGINT AS relid, ''::VARCHAR AS schemaname,
 			''::VARCHAR AS relname, 0::BIGINT AS seq_scan, 0::BIGINT AS idx_scan, 0::BIGINT AS n_live_tup,
@@ -763,7 +880,9 @@ func sessionCatalogSetup(user string, superuser bool, version string, rb bool) [
 		`CREATE OR REPLACE TEMP VIEW pg_range AS SELECT 0::BIGINT AS rngtypid, 0::BIGINT AS rngsubtype,
 			0::BIGINT AS rngmultitypid, 0::BIGINT AS rngcollation, 0::BIGINT AS rngsubopc,
 			NULL::VARCHAR AS rngcanonical, NULL::VARCHAR AS rngsubdiff WHERE false`,
-		`CREATE OR REPLACE TEMP VIEW pg_proc AS SELECT * FROM pg_catalog.pg_proc
+		`CREATE OR REPLACE TEMP VIEW pg_proc AS SELECT p.* FROM system.pg_catalog.pg_proc p
+			JOIN system.main.duckdb_schemas() s ON s.oid = p.pronamespace
+			WHERE system.main.igloo_metadata_visible(s.database_name, s.schema_name, p.proname)
 			UNION ALL BY NAME SELECT proname, ` + fmt.Sprint(pgCatalogNamespace) + `::BIGINT AS pronamespace,
 				'f' AS prokind, false AS proretset
 			FROM (SELECT typreceive FROM pg_type UNION ALL SELECT typsend FROM pg_type) t(proname)`,
@@ -788,8 +907,8 @@ func sessionCatalogSetup(user string, superuser bool, version string, rb bool) [
 		`CREATE OR REPLACE TEMP MACRO _pg_expandarray(arr) AS
 			unnest(list_transform(range(1, len(arr) + 1), i -> {'x': arr[i], 'n': i}))`,
 		toCharMacro,
-		`CREATE OR REPLACE TEMP MACRO pg_get_viewdef(oid) AS (SELECT sql FROM duckdb_views() WHERE view_oid = oid),
-			(oid, pretty) AS (SELECT sql FROM duckdb_views() WHERE view_oid = oid)`,
+		`CREATE OR REPLACE TEMP MACRO pg_get_viewdef(p_oid) AS ` + visibleViewDefinition +
+			`, (p_oid, pretty) AS ` + visibleViewDefinition,
 		// The sf_ macros that statements translated from Snowflake's
 		// dialect call, in every session: views, tasks and the like
 		// created in that dialect keep calling them.
@@ -979,18 +1098,18 @@ const pgCatalogNamespace = 11
 // its temp database. Ibis looks temporary views up there.
 const pgTempNamespace = 99
 
-// pgNamespaceView adds to DuckDB's pg_namespace, which lists the current
-// database's schemas, pg_catalog, pg_temp and the local database's schema
-// of the history views, so clients list those as igloo.query_history and
-// igloo.login_history.
+const visibleViewDefinition = `(SELECT v.sql FROM system.main.duckdb_views() v
+	WHERE v.view_oid = p_oid AND system.main.igloo_metadata_visible(v.database_name, v.schema_name, v.view_name))`
+
+// PostgreSQL addresses schemas by name within one database. Give matching
+// names (including a schema with local mirror views) one stable visible OID.
 var pgNamespaceView = fmt.Sprintf(`CREATE OR REPLACE TEMP VIEW pg_namespace AS
-	SELECT * FROM pg_catalog.pg_namespace
-	UNION ALL SELECT %d, 'pg_catalog', 0, NULL
-	UNION ALL SELECT %d, 'pg_temp', 0, NULL
-	UNION ALL SELECT oid, schema_name, 0, NULL FROM duckdb_schemas()
-		WHERE schema_name = '%s' AND database_name NOT IN (current_database(), 'temp', 'system')
-		AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = '%[3]s')`,
-	pgCatalogNamespace, pgTempNamespace, engine.HistorySchema)
+	SELECT CASE nspname WHEN 'pg_catalog' THEN %d WHEN 'pg_temp' THEN %d
+		ELSE coalesce(min(oid) FILTER (WHERE database_name = current_database()), min(oid)) END AS oid,
+		nspname, 0 AS nspowner, NULL AS nspacl
+	FROM (SELECT oid, database_name, CASE WHEN database_name = 'temp' THEN 'pg_temp' ELSE schema_name END AS nspname
+		FROM system.main.duckdb_schemas() WHERE system.main.igloo_metadata_visible(database_name, schema_name, '')) s
+	GROUP BY nspname`, pgCatalogNamespace, pgTempNamespace)
 
 // pgTypes lists the PostgreSQL types Igloo sends: oid, name, length and
 // category.
@@ -1064,7 +1183,8 @@ var pgAttributeView = `CREATE OR REPLACE TEMP VIEW pg_attribute AS SELECT
 	'' AS attgenerated, false AS attisdropped, true AS attislocal, 0 AS attinhcount,
 	0::BIGINT AS attcollation, NULL::VARCHAR AS attcompression, NULL::VARCHAR[] AS attacl,
 	NULL::VARCHAR[] AS attoptions, NULL::VARCHAR[] AS attfdwoptions, NULL::VARCHAR AS attmissingval
-	FROM duckdb_columns() WHERE NOT column_name ILIKE '\_igloo\_id\_%' ESCAPE '\'`
+	FROM system.main.duckdb_columns() WHERE NOT column_name ILIKE '\_igloo\_id\_%' ESCAPE '\'
+	AND system.main.igloo_metadata_visible(database_name, schema_name, table_name)`
 
 // formatTypeMacro renders type names as PostgreSQL does, for the OIDs in
 // pgTypeView.
@@ -1084,23 +1204,24 @@ END`
 // OIDs that pg_class, pg_attribute and pg_namespace give the tables, views,
 // columns and schemas.
 const pgDescriptionView = `CREATE OR REPLACE TEMP VIEW pg_description AS
+	WITH comments AS MATERIALIZED (SELECT * FROM system.main.igloo_comments())
 	SELECT t.table_oid::BIGINT AS objoid, 1259::BIGINT AS classoid, 0 AS objsubid, c.comment AS description
-	FROM igloo_comments() c JOIN duckdb_tables() t ON t.database_name = c.table_catalog
+	FROM comments c JOIN system.main.duckdb_tables() t ON t.database_name = c.table_catalog
 		AND t.schema_name = c.table_schema AND t.table_name = c.table_name
-	WHERE c.column_name IS NULL
+	WHERE c.column_name IS NULL AND system.main.igloo_metadata_visible(t.database_name, t.schema_name, t.table_name)
 	UNION ALL
 	SELECT v.view_oid::BIGINT, 1259::BIGINT, 0, c.comment
-	FROM igloo_comments() c JOIN duckdb_views() v ON v.database_name = c.table_catalog
+	FROM comments c JOIN system.main.duckdb_views() v ON v.database_name = c.table_catalog
 		AND v.schema_name = c.table_schema AND v.view_name = c.table_name
-	WHERE c.column_name IS NULL
+	WHERE c.column_name IS NULL AND system.main.igloo_metadata_visible(v.database_name, v.schema_name, v.view_name)
 	UNION ALL
 	SELECT col.table_oid::BIGINT, 1259::BIGINT, col.column_index, c.comment
-	FROM igloo_comments() c JOIN duckdb_columns() col ON col.database_name = c.table_catalog
+	FROM comments c JOIN system.main.duckdb_columns() col ON col.database_name = c.table_catalog
 		AND col.schema_name = c.table_schema AND col.table_name = c.table_name
 		AND lower(col.column_name) = lower(c.column_name)
-	WHERE c.column_name IS NOT NULL
+	WHERE c.column_name IS NOT NULL AND system.main.igloo_metadata_visible(col.database_name, col.schema_name, col.table_name)
 	UNION ALL
 	SELECT s.oid::BIGINT, 2615::BIGINT, 0, c.comment
-	FROM igloo_comments() c JOIN duckdb_schemas() s ON s.database_name = c.table_catalog
+	FROM comments c JOIN system.main.duckdb_schemas() s ON s.database_name = c.table_catalog
 		AND s.schema_name = c.table_schema
-	WHERE c.table_name IS NULL`
+	WHERE c.table_name IS NULL AND system.main.igloo_metadata_visible(s.database_name, s.schema_name, '')`
