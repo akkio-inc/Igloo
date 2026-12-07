@@ -627,7 +627,7 @@ func (s *Server) runWriteInBackground(ctx context.Context, sess *session, st *st
 	if err := fin.run(ctx, args, w); err != nil {
 		return true, err
 	}
-	sess.wl.backgroundUsed = bc.meter.Last(fin.prepared)
+	sess.wl.stepUsed, sess.wl.ranInBackground = bc.meter.Last(fin.prepared), true
 	return true, nil
 }
 
@@ -644,8 +644,9 @@ func (f *stagedFill) fillInBackground(ctx context.Context, q string) (n int64, r
 	if err == nil {
 		n, err = countOf(res)
 	}
-	if used := bc.meter.Last(fin.prepared); used != nil && err == nil {
-		f.cpu += used.CPUTime
+	if err == nil {
+		f.sess.wl.addStep(bc.meter.Last(fin.prepared))
+		f.sess.wl.ranInBackground = true
 	}
 	return n, true, err
 }
@@ -720,7 +721,7 @@ func (s *Server) runInBackground(ctx context.Context, sess *session, st *stateme
 	// be called from another goroutine.
 	err = fin.run(ctx, args, tw)
 	if err == nil {
-		sess.wl.backgroundUsed = bc.meter.Last(fin.prepared)
+		sess.wl.stepUsed, sess.wl.ranInBackground = bc.meter.Last(fin.prepared), true
 		parts.placement = "this replica, in the background: it is heavy, and gives way to the other statements here"
 		return true, nil
 	}

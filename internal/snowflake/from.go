@@ -824,11 +824,10 @@ func aliasClause(alias string, cols *node) string {
 // flattenTable translates FLATTEN(input => ..., path => ..., outer => ...,
 // recursive => ..., mode => ...) into a lateral subquery, with FLATTEN's
 // columns SEQ, KEY, PATH, INDEX, VALUE and THIS: over unnested lists of the
-// elements (see flattenUnnest), or with OUTER or RECURSIVE over DuckDB's
-// json_each or json_tree. SEQ is NULL: a lateral subquery cannot number the
-// rows it is joined to. st, when set, says its elements are structs (see
-// flattenStructs); onlyValues, that its select reads only its VALUE and
-// SEQ (see otherColumnsRead).
+// elements (see flattenUnnest), or with RECURSIVE over DuckDB's json_tree.
+// SEQ is NULL because a lateral subquery cannot number the rows it joins.
+// st, when set, says its elements are structs (see flattenStructs).
+// onlyValues means the select reads only VALUE and SEQ (see otherColumnsRead).
 func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, onlyValues bool, st *structFlatten) (*node, error) {
 	pos, named := t.tableArgs(g)
 	input := named["INPUT"]
@@ -891,8 +890,8 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 	if st != nil {
 		return t.flattenStructs(st, in, alias, cols, wantThis)
 	}
-	if !recursive && !outer {
-		out, fold := flattenUnnest(in, prefix, mode, alias, cols, wantThis, onlyValues, listed, t.textValues[g])
+	if !recursive {
+		out, fold := flattenUnnest(in, prefix, mode, alias, cols, wantThis, onlyValues, listed, t.textValues[g], outer)
 		switch {
 		case fold != nil && fold.column:
 			fold.alias = alias
@@ -903,14 +902,8 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 		}
 		return out, nil
 	}
-	parent := "_sf_flatten_input._sf_this"
-	tableFn := "json_each"
-	cond := "json_type(_sf_flatten_input._sf_this) IN ('ARRAY', 'OBJECT')"
-	if recursive {
-		parent = "json_extract(_sf_flatten_input._sf_this, _sf_flatten.path)"
-		tableFn = "json_tree"
-		cond += " AND _sf_flatten.fullkey <> '$'"
-	}
+	parent := "json_extract(_sf_flatten_input._sf_this, _sf_flatten.path)"
+	cond := "json_type(_sf_flatten_input._sf_this) IN ('ARRAY', 'OBJECT') AND _sf_flatten.fullkey <> '$'"
 	if mode != "BOTH" {
 		cond += " AND json_type(" + parent + ") = '" + mode + "'"
 	}
@@ -921,7 +914,7 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 	}
 	// The elements, in their order in the document; with OUTER, a row of
 	// NULLs when there are none.
-	elements := "(SELECT * FROM " + tableFn + "(_sf_flatten_input._sf_this) AS _sf_flatten WHERE " + cond + ") AS _sf_flatten"
+	elements := "(SELECT * FROM json_tree(_sf_flatten_input._sf_this) AS _sf_flatten WHERE " + cond + ") AS _sf_flatten"
 	if outer {
 		elements = " LEFT JOIN LATERAL " + elements + " ON true"
 	} else {
@@ -936,7 +929,7 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 	return seq(nil, raw(sql), in, raw(tail+aliasClause(alias, cols))), nil
 }
 
-// flattenUnnest is FLATTEN without OUTER or RECURSIVE: the elements of an
+// flattenUnnest is nonrecursive FLATTEN: the elements of an
 // array or the members of an object, unnested from lists of their values,
 // keys and indexes, in their order in the document. DuckDB unnests lists a
 // vector at a time, where json_each, a table function, takes one document
@@ -968,18 +961,36 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 // structWhere may filter. A column whose elements alone its select reads
 // is unnested alone too, as text when every read reads text (text, see
 // textValuesOf).
-func flattenUnnest(in *node, prefix, mode, alias string, cols *node, wantThis, onlyValues, listed, text bool) (out *node, fold *structFold) {
+func flattenUnnest(in *node, prefix, mode, alias string, cols *node, wantThis, onlyValues, listed, text, outer bool) (out *node, fold *structFold) {
 	rel := "CASE WHEN _sf_flatten._sf_key IS NULL THEN '[' || _sf_flatten._sf_index || ']' ELSE _sf_flatten._sf_key END"
 	path := rel
 	if prefix != "" {
-		path = quoteString(prefix) + " || CASE WHEN _sf_flatten._sf_key IS NULL THEN '' ELSE '.' END || " + rel
+		arrayStep := "_sf_flatten._sf_key IS NULL"
+		if outer {
+			// json_each's relative path could start with '[' for an object key too.
+			arrayStep += " OR starts_with(_sf_flatten._sf_key, '[')"
+		}
+		path = quoteString(prefix) + " || CASE WHEN " + arrayStep + " THEN '' ELSE '.' END || " + rel
 	}
 	key := "_sf_flatten._sf_key"
 	this := "CAST(NULL AS JSON)"
 	m := quoteString(mode)
 	var lists []*node
+	// Compute the input once. Its scalar _sf_this is broadcast over the
+	// unnests, including a padded row, and DuckDB can prune an unread THIS.
+	inputLists := func(values, padding string) []*node {
+		return []*node{raw(padding + "_sf_this, unnest(" + values + "(_sf_this, " + m + ")) AS _sf_value, unnest(sf_flatten_keys(_sf_this, " + m +
+			")) AS _sf_key, unnest(sf_flatten_indexes(_sf_this, " + m + ")) AS _sf_index FROM (SELECT "), in,
+			raw(" AS _sf_this) AS _sf_flatten_input")}
+	}
 	l, j, field := structField(in)
 	switch {
+	case outer:
+		// Zipped unnests emit as many rows as the longest list. A singleton
+		// keeps one row even when every element list is empty or NULL.
+		// Expose the whole row and let predicates run after padding.
+		this = "sf_json(_sf_flatten._sf_this)"
+		lists = inputLists("sf_flatten_outer_values", "unnest([NULL]) AS _sf_pad, ")
 	case listed:
 		// A column's list, which its FROM item's select list computes (see
 		// listColumns), in a node of its own, fold, that valueWhere may
@@ -1041,9 +1052,7 @@ func flattenUnnest(in *node, prefix, mode, alias string, cols *node, wantThis, o
 		if wantThis {
 			this = "sf_json(_sf_flatten._sf_this)"
 		}
-		lists = append(lists, raw("_sf_this, unnest(sf_flatten_values(_sf_this, "+m+")) AS _sf_value, unnest(sf_flatten_keys(_sf_this, "+m+
-			")) AS _sf_key, unnest(sf_flatten_indexes(_sf_this, "+m+")) AS _sf_index FROM (SELECT "), in,
-			raw(" AS _sf_this) AS _sf_flatten_input"))
+		lists = inputLists("sf_flatten_values", "")
 	}
 	kids := []*node{raw("LATERAL (SELECT CAST(NULL AS BIGINT) AS \"SEQ\", " + key + " AS \"KEY\", " +
 		"coalesce(" + path + ", '') AS \"PATH\", _sf_flatten._sf_index AS \"INDEX\", _sf_flatten._sf_value AS \"VALUE\", " +

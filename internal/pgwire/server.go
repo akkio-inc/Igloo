@@ -2412,6 +2412,7 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		// A query or a change of data waits its turn behind the replica's
 		// limit of statements at once, if there is one.
 		sess.wl.counted = countsOnReplica(sess, st)
+		sess.wl.stepUsed, sess.wl.ranInBackground = nil, false
 		sess.wl.shape, sess.wl.exact = "", ""
 		if sess.wl.counted || st.staged != nil {
 			sess.wl.shape = s.workloadShape(ctx, sess, st.shapeText())
@@ -2541,7 +2542,10 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		}
 		// A run planned to no rows says nothing of others of its shape (see
 		// workload.ReadNothing).
-		measured := used != nil && !workload.ReadNothing(used.BytesRead, used.CPUTime)
+		// A nonempty fill did work even if its inputs were cached or
+		// generated and DuckDB recorded no file reads.
+		filledRows := (st.staged != nil || st.tempFill != nil) && tw.rows() > 0
+		measured := used != nil && (filledRows || !workload.ReadNothing(used.BytesRead, used.CPUTime))
 		peak, sampled := sess.wl.peak, sess.wl.sampled
 		if measured && tr != nil && tr.flattenKey != "" {
 			s.workload.ObserveForm(tr.flattenKey, tr.flattenLists, used.CPUTime,
@@ -2605,9 +2609,10 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 				// What it held here, against what its plan said it would.
 				s.dist.ObservePeak(parts.key, peak)
 			}
-			if ops, ok := sess.wl.meter.LastOperators(); ok && parts.workers == 0 && !sess.wl.ranInBackground {
+			if ops, ok := sess.wl.meter.LastOperators(); ok && parts.workers == 0 && !sess.wl.ranInBackground && sess.wl.stepUsed == nil {
 				// The rows its operators made here, which later statements'
-				// estimates learn from.
+				// estimates learn from. A fill's last step covers only part
+				// of the statement whose measurements were accumulated.
 				s.dist.ObserveOperators(parts.key, operatorRows(ops))
 			}
 		}

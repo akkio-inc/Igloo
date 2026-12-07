@@ -3,6 +3,7 @@ package workload
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -883,7 +884,9 @@ func TestUnseenStopsWaiting(t *testing.T) {
 	}
 	defer r()
 	c.sample(7 * gb)
-	first, waited, err := c.Admit(ctx, Limits{Counted: true, Unseen: true})
+	// A moderate plan held back by pressure has the same patience as an
+	// unknown plan, and occupies the same single late slot once admitted.
+	first, waited, err := c.AdmitPlanned(ctx, Limits{Counted: true, Unseen: true}, func(context.Context) (int64, bool) { return gb / 16, true })
 	if err != nil || waited < c.patience {
 		t.Fatalf("an unseen statement with the memory full: waited %s: %v", waited, err)
 	}
@@ -1237,7 +1240,7 @@ func TestSlight(t *testing.T) {
 		memory int64
 		ok     bool
 		want   bool
-	}{{0, true, true}, {gb / 32, true, true}, {gb / 8, true, false}, {0, false, false}} {
+	}{{0, true, true}, {gb / 32, true, true}, {gb / 8, true, false}, {0, false, false}, {-1, true, false}, {math.MaxInt64, true, false}} {
 		if got := c.Slight(says(tc.memory, tc.ok)); got != tc.want {
 			t.Errorf("%d bytes, ok %v: slight %v", tc.memory, tc.ok, got)
 		}

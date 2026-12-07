@@ -117,7 +117,7 @@ var macros = []string{
 			+ length(array_to_string(list_slice(regexp_extract_all(substring(s, pos), p), 1, occ - 1), ''))
 			+ CASE WHEN opt = 1 THEN length(regexp_extract_all(substring(s, pos), p)[occ]) ELSE 0 END END`,
 	// SEARCH's tokens: runs of letters and digits, in lower case.
-	`CREATE OR REPLACE TEMP MACRO sf_search_tokens(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda t: t <> '')`,
+	`CREATE OR REPLACE TEMP MACRO sf_search_tokens(s) AS list_filter(regexp_split_to_array(lower(s), '` + searchDelimiter + `+'), lambda t: t <> '')`,
 	// VECTOR_COSINE_SIMILARITY, VECTOR_INNER_PRODUCT, VECTOR_L1_DISTANCE
 	// and VECTOR_L2_DISTANCE of lists of DOUBLE, which must be as long as
 	// each other.
@@ -170,6 +170,15 @@ var macros = []string{
 		WHEN typeof(x) = 'VARCHAR[]' THEN sf_strings_json(CAST(x AS VARCHAR[]))
 		WHEN typeof(x) = 'MAP(VARCHAR, VARCHAR)' THEN sf_map_json(CAST(x AS MAP(VARCHAR, VARCHAR)))
 		ELSE CAST(x AS JSON) END`,
+	// A string literal that cannot encode an object or array (see sf_semi_text)
+	// matches a VARCHAR[] element exactly as stored. DuckDB folds the type
+	// check at bind time. Other arrays compare JSON values as in ARRAY_POSITION.
+	`CREATE OR REPLACE TEMP MACRO sf_array_contains_str(s, x) AS CASE WHEN typeof(x) = 'VARCHAR[]'
+		THEN list_contains(CAST(x AS VARCHAR[]), s)
+		ELSE list_contains(CAST(sf_json(x) AS JSON[]), to_json(s)) END`,
+	`CREATE OR REPLACE TEMP MACRO sf_array_contains_any(vals, x) AS CASE WHEN typeof(x) = 'VARCHAR[]'
+		THEN list_has_any(CAST(x AS VARCHAR[]), vals)
+		ELSE list_has_any(CAST(sf_json(x) AS JSON[]), list_transform(vals, lambda s: to_json(s))) END`,
 	// sf_to_json is a column passed to a function that builds JSON (an
 	// OBJECT_CONSTRUCT's value, an ARRAY_CONSTRUCT's element, ARRAY_AGG's
 	// argument, TO_JSON's, ::VARIANT), as JSON the way those functions take
@@ -218,6 +227,13 @@ var macros = []string{
 		ELSE CASE json_type(sf_json(x))
 			WHEN 'ARRAY' THEN CASE WHEN m <> 'OBJECT' THEN json_extract(sf_json(x), '$[*]') END
 			WHEN 'OBJECT' THEN CASE WHEN m <> 'ARRAY' THEN json_extract(sf_json(x), '$.*') END END END`,
+	// json_each returned nested values in compact JSON, including when a
+	// list or map stores their original JSON text. Keep those bytes for
+	// OUTER. The other input types already go through json_extract.
+	`CREATE OR REPLACE TEMP MACRO sf_flatten_outer_values(x, m) AS CASE
+		WHEN typeof(x) IN ('VARCHAR[]', 'MAP(VARCHAR, VARCHAR)') THEN list_transform(sf_flatten_values(x, m),
+			lambda v: CASE WHEN starts_with(v, '{') OR starts_with(v, '[') THEN json(v) ELSE v END)
+		ELSE sf_flatten_values(x, m) END`,
 	`CREATE OR REPLACE TEMP MACRO sf_flatten_keys(x, m) AS CASE
 		WHEN m = 'ARRAY' OR typeof(x) = 'VARCHAR[]' THEN CAST(NULL AS VARCHAR[])
 		WHEN typeof(x) IN ('VARCHAR', 'JSON') THEN CASE WHEN json_type(CAST(x AS VARCHAR)) = 'OBJECT' THEN json_keys(CAST(x AS VARCHAR)) END

@@ -61,7 +61,7 @@ type Controller struct {
 	// active are the statements running under the controller's limits,
 	// whose peaks SampleMemory keeps.
 	active map[*waiter]struct{}
-	// unseen are those of them nothing was known of when they started.
+	// unseen tracks first-seen statements except those whose plans are slight.
 	unseen map[*waiter]struct{}
 	// patience is how long a statement nothing is known of waits while none
 	// such starts or ends, lastTurn when one last did, and lastLate when one
@@ -87,9 +87,11 @@ type waiter struct {
 	memory int64
 	// counted says it counts against the replica's limit.
 	counted bool
-	// unseen says nothing is known of what it holds, so that it waits while
-	// the memory is nearly full (see full).
+	// unseen says no history or slight plan vouches for its working set.
 	unseen bool
+	// planned is a first-seen plan's working set, multiplied by planShort.
+	// Zero means the plan gives no basis for starting beside another unseen.
+	planned int64
 	// overdue says it is unseen and has waited for as long as it does (see
 	// unseenPatience), and late that it is the one of them that may start.
 	overdue, late bool
@@ -217,6 +219,12 @@ func (c *Controller) Memory() Memory {
 // sample fell within its run, sampled (see SampleMemory). waited is how
 // long it was held back.
 func (c *Controller) Admit(ctx context.Context, l Limits) (release func() (peak int64, sampled bool), waited time.Duration, err error) {
+	return c.AdmitPlanned(ctx, l, nil)
+}
+
+// AdmitPlanned is Admit with an optional estimate for a first-seen statement.
+// Only ask for a plan if it would otherwise wait for memory.
+func (c *Controller) AdmitPlanned(ctx context.Context, l Limits, estimate func(context.Context) (int64, bool)) (release func() (int64, bool), waited time.Duration, err error) {
 	unlimited := func() (int64, bool) { return 0, false }
 	if c != nil && l.Alone {
 		return c.admitAlone(ctx, l)
@@ -226,11 +234,27 @@ func (c *Controller) Admit(ctx context.Context, l Limits) (release func() (peak 
 	}
 	w := &waiter{slots: l.Slots, memory: c.reservation(l.Memory), estimated: l.Estimated, counted: l.Counted && c.replicaMax > 0, unseen: l.Unseen, apart: l.Apart,
 		yields: l.yields, ready: make(chan struct{})}
-	if w.slots.Max == 0 && w.memory == 0 && !w.counted && !w.unseen && !l.Sample {
-		return unlimited, 0, nil
-	}
 	w.due = time.Now().Add(l.Expect)
 	c.mu.Lock()
+	if w.unseen && estimate != nil && c.full() {
+		// Planning uses the session's connection and may wait on the catalog.
+		// Recheck admission under the lock after it returns.
+		c.mu.Unlock()
+		memory, ok := estimate(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if c.slight(memory, ok) {
+			w.unseen = false
+		} else if ok && memory >= 0 && memory <= c.budget/4/planShort {
+			w.planned = memory * planShort
+		}
+		c.mu.Lock()
+	}
+	if w.slots.Max == 0 && w.memory == 0 && !w.counted && !w.unseen && !l.Sample {
+		c.mu.Unlock()
+		return unlimited, 0, nil
+	}
 	// After those due at the same time, so that statements with no history
 	// keep their order.
 	at := sort.Search(len(c.queue), func(i int) bool { return c.queue[i].due.After(w.due) })
@@ -365,11 +389,18 @@ func (c *Controller) admit() {
 		}
 	}
 	blocked := map[string]bool{}
-	memoryBlocked, replicaBlocked := false, false
+	memoryBlocked, replicaBlocked, unseenBlocked := false, false, false
 	kept := c.queue[:0]
 	for _, w := range c.queue {
 		slotsFree := w.slots.Max == 0 || !blocked[w.slots.Key] && c.running[w.slots.Key] < w.slots.Max
-		memoryFree := w.memory == 0 && !(w.unseen && !w.late && c.full()) || w.memory > 0 && !memoryBlocked && c.reserved+w.memory <= c.budget && c.heldLeaves(w.memory)
+		memoryFree := w.memory == 0 || w.memory > 0 && !memoryBlocked && w.memory <= c.budget-c.reserved && c.heldLeaves(w.memory)
+		if w.memory == 0 && w.unseen && !w.late && c.full() {
+			// Leave three quarters for an unseen statement that can still grow.
+			// Only one planned companion may use the remaining quarter, and it
+			// cannot pass a reservation or an earlier unseen waiting for memory.
+			memoryFree = !memoryBlocked && !unseenBlocked && c.lateRunning == 0 && len(c.unseen) == 1 &&
+				w.planned > 0 && w.planned <= c.budget/4-max(c.held, c.reserved)
+		}
 		replicaFree := !w.counted || !replicaBlocked && c.replicaRunning < c.replicaMax
 		if slotsFree && memoryFree && replicaFree {
 			if w.slots.Max > 0 {
@@ -413,6 +444,9 @@ func (c *Controller) admit() {
 		if !memoryFree && w.memory > 0 {
 			memoryBlocked = true
 		}
+		if !memoryFree && w.unseen {
+			unseenBlocked = true
+		}
 		if !replicaFree {
 			replicaBlocked = true
 		}
@@ -434,7 +468,7 @@ const fullShare = 0.75
 // start whatever is held, one at a time: the next once the one before has ended, or
 // gone to workers, as the line has not moved for them. While such statements start
 // and end in their turn, as a dashboard's do the first time, the line moves, and none
-// starts beside another: a dashboard's 324 statements at ten times its data, with no
+// needs the late slot: a dashboard's 324 statements at ten times its data, with no
 // history, waited up to ten minutes each. Each waiting at most a minute, 45 started
 // beside another and the dashboard took 1,916 s; with the line moving, 1,787 s.
 const unseenPatience = time.Minute
@@ -442,7 +476,7 @@ const unseenPatience = time.Minute
 // unseenGrows is how long after one that waited its patience the next may start.
 const unseenGrows = 30 * time.Second
 
-// full reports whether a statement nothing is known of must wait: another such
+// full reports whether an unplanned unseen statement must wait: another such
 // runs, whose memory cannot show yet in what DuckDB holds and may grow to all of
 // it, or DuckDB holds, or statements reserved, nearly all the budget. What they
 // hold would make those running spill. One whose plan says it holds next to
@@ -453,10 +487,13 @@ const unseenGrows = 30 * time.Second
 // while they were young, and 29,400 CPU-seconds where they take 14,000 once known;
 // one at a time, 1,787 s and 14,100 CPU-seconds. The caller holds c.mu.
 func (c *Controller) full() bool {
-	if c.budget <= 0 || len(c.active) == 0 {
+	if c.budget <= 0 {
 		return false
 	}
-	return len(c.unseen) > 0 || float64(max(c.held, c.reserved)) >= fullShare*float64(c.budget)
+	// When nothing local runs, the last sample may be stale. Reservations
+	// still count, including memory reserved by the second DuckDB.
+	limit := fullShare * float64(c.budget)
+	return len(c.unseen) > 0 || float64(c.reserved) >= limit || len(c.active) > 0 && float64(c.held) >= limit
 }
 
 // heldLeaves reports whether what DuckDB holds for the statements running leaves
@@ -470,11 +507,20 @@ func (c *Controller) full() bool {
 // budget (see full), so that only a reservation of a quarter of it or less starts
 // beside it. The caller holds c.mu.
 func (c *Controller) heldLeaves(memory int64) bool {
+	if len(c.unseen) > 1 {
+		// The second first-seen query already claimed part of the spare
+		// quarter. A new reservation must leave that room until it ends.
+		for running := range c.unseen {
+			if running.planned > 0 && memory > c.budget/4-c.reserved-running.planned {
+				return false
+			}
+		}
+	}
 	held := c.held
 	if len(c.unseen) > 0 {
 		held = max(held, int64(fullShare*float64(c.budget)))
 	}
-	return len(c.active) == 0 || held+min(memory, c.budget/4*3) <= c.budget
+	return len(c.active) == 0 || min(memory, c.budget/4*3) <= c.budget-held
 }
 
 // Crowded reports whether a statement nothing is known of would wait to start now
@@ -497,8 +543,13 @@ func (c *Controller) Slight(estimate func() (memory int64, ok bool)) bool {
 	if c == nil || c.budget <= 0 {
 		return true
 	}
-	memory, ok := estimate()
-	return ok && memory*planShort < c.budget/minReservationShare
+	return c.slight(estimate())
+}
+
+func (c *Controller) slight(memory int64, ok bool) bool {
+	// Divide the budget before multiplying an estimate that might overflow.
+	limit := c.budget / minReservationShare
+	return ok && memory >= 0 && limit > 0 && memory <= (limit-1)/planShort
 }
 
 // planShort is how many times what a plan says a statement holds Slight takes it

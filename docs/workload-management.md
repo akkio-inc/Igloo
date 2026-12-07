@@ -327,19 +327,22 @@ therefore goes before a long one that came just before it, and a long one before
 a short one that comes after it would have ended, so nothing starves. A shape
 that took under a second of CPU in one of those runs does not wait at all: it
 neither counts against the replica's limit nor reserves memory. A statement of a
-shape not seen yet, of which nothing is known, has what it will hold estimated
-before it starts, as auto mode estimates it for this replica, from DuckDB's plan of
-it and the tables it reads (see [when](distributed-execution.md#when)). One the
-plan says holds under a 256th of the memory, such as a dashboard's tile or a small
-query, starts as a known statement that holds as little does: plans of joins and
-distinct counts ran up to 45 times short of what DuckDB held. Any other
-waits while another such runs, or while DuckDB holds, or statements reserved,
-three quarters of the memory, and beside it only statements that reserve a quarter
-of the memory or less start, so that a dashboard's heavy statements run one after
-another on its first run rather than fill the memory together and spill. It waits
-for at most a minute in which no other such starts or ends, as what holds the
-memory may run for hours, and those that have then start one at a time, the next
-once the one before has ended. A statement that was canceled
+shape not seen yet starts without planning if there is room. If it would wait for
+memory, Igloo estimates its working set from DuckDB's plan and the catalog tables
+it reads (see [when](distributed-execution.md#when)). A plan under a 256th of
+the memory starts like a known small query. One more first-seen statement can
+start beside another if 16 times its estimate plus the greater of held and
+reserved memory fits in a quarter of the replica's budget. While both run, new
+reservations must leave room for that estimate. An earlier reservation or
+first-seen statement waiting for memory keeps its place. The margin accounts
+for plans that underestimate memory before a query's hash tables or sorts grow.
+
+Larger and unknown plans wait while another first-seen statement runs or three
+quarters of the budget is held or reserved. While one runs, other statements can
+start with reservations of up to a quarter of the budget each. After a minute in
+which no such statement starts or ends, one waiting statement may start despite memory pressure.
+Only one overdue statement runs this way at a time, and their starts are at least
+30 seconds apart. Role and replica concurrency limits still apply. A statement that was canceled
 or passed its timeout, or whose client went away, holds nobody up, even while DuckDB
 has yet to stop it.
 
@@ -369,8 +372,10 @@ is all of it) of the replica's memory before it starts, as a role's
 `memory_limit` reserves (see [role limits](#role-limits)). A statement whose
 shape held more than the replica's memory waits until the others'
 reservations are released; one whose reservation would be under a
-sixteenth of the memory, or whose shape Igloo has not seen since the
-replica started, reserves nothing and starts at once. A statement that
+sixteenth of the memory reserves nothing. For `CREATE TABLE ... AS`, the
+shape masks the destination table name and keeps its catalog, schema and source
+query. A new destination can therefore reuse the measured reservation of a
+previous fill. First-seen shapes follow the admission rules above. A statement that
 reserves memory also waits while what DuckDB holds for the statements running
 leaves no room for what it reserves, up to three quarters of the memory, since
 reservations are estimates. A role's own `memory_limit` comes first.

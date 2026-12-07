@@ -267,9 +267,8 @@ type stagedFill struct {
 	sess *session
 	ctx  context.Context
 	// st is the statement it fills a table for, which may run in the second
-	// DuckDB (see background.go), and cpu what its INSERTs used.
-	st  *statement
-	cpu time.Duration
+	// DuckDB (see background.go).
+	st *statement
 	// ends ends the contexts again armed.
 	ends []context.CancelFunc
 }
@@ -289,8 +288,8 @@ func (f *stagedFill) fillAt(ctx context.Context, q string) (n int64, err error) 
 	if err == nil {
 		n, err = countOf(res)
 	}
-	if used := f.sess.wl.meter.Last(q); used != nil && err == nil {
-		f.cpu += used.CPUTime
+	if err == nil {
+		f.sess.wl.addStep(f.sess.wl.meter.Last(q))
 	}
 	return n, err
 }
@@ -403,14 +402,6 @@ func (s *Server) runStagedCreate(ctx context.Context, sess *session, st *stateme
 
 	f := &stagedFill{s: s, sess: sess, ctx: ctx, st: st}
 	defer f.close()
-	if s.heavy != nil {
-		// Whether the next like it runs in the second DuckDB.
-		defer func() {
-			if err == nil && f.cpu > 0 {
-				s.heavy.observe(sess.wl.shape, f.cpu, sess.wl.ranInBackground)
-			}
-		}()
-	}
 	if s.beforeFill != nil {
 		s.beforeFill(ctx)
 	}

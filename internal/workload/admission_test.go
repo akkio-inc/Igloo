@@ -1,0 +1,141 @@
+package workload
+
+import (
+	"context"
+	"errors"
+	"math"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestUnseenPlannedCompanion(t *testing.T) {
+	const gib = int64(1 << 30)
+	const estimate = 500 << 20
+	c := NewController(39 * gib)
+	c.LimitReplica(3)
+	unseen := Limits{Counted: true, Unseen: true}
+	ctx := context.Background()
+	first, _, err := c.AdmitPlanned(ctx, unseen, func(context.Context) (int64, bool) {
+		t.Fatal("planned on an idle replica")
+		return 0, false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	try := func(l Limits, memory int64, ok, wantStart bool) func() (int64, bool) {
+		t.Helper()
+		short, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+		defer cancel()
+		done, _, err := c.AdmitPlanned(short, l, func(context.Context) (int64, bool) { return memory, ok })
+		if wantStart && err != nil || !wantStart && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("plan %d bytes (known %v), want start %v: %v", memory, ok, wantStart, err)
+		}
+		return done
+	}
+	try(unseen, 0, false, false)
+	try(unseen, math.MaxInt64, true, false)
+	try(unseen, c.Budget()/4/planShort+1, true, false)
+	companion := try(unseen, estimate, true, true)
+	try(unseen, estimate, true, false)
+	// Reservations arriving after the companion cannot spend its headroom again.
+	spare := c.Budget()/4 - estimate*planShort
+	try(Limits{Memory: spare + 1}, 0, false, false)
+	small := try(Limits{Memory: spare}, 0, false, true)
+	try(Limits{Memory: 1}, 0, false, false)
+	small()
+	// A slight plan still obeys the replica's slots.
+	slight := try(unseen, 0, true, true)
+	try(unseen, 0, true, false)
+	slight()
+	companion()
+
+	// The estimate taken sixteen times over must fit in the spare quarter,
+	// whether sampled or reserved memory has used it.
+	c.sample(spare + 1)
+	try(unseen, estimate, true, false)
+	c.sample(spare)
+	try(unseen, estimate, true, true)()
+	c.sample(0)
+	reserved, _, err := c.Admit(ctx, Limits{Memory: spare + 1, Slots: Slots{Key: "reader", Max: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	try(unseen, estimate, true, false)
+	role := unseen
+	role.Slots = Slots{Key: "reader", Max: 1}
+	try(role, 0, true, false)
+	reserved()
+	try(role, estimate, true, true)()
+}
+
+func TestUnseenWaitsForBackgroundReservation(t *testing.T) {
+	c := NewController(16 << 30)
+	release, _, err := c.Admit(t.Context(), Limits{Apart: true, Memory: 12 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	short, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+	defer cancel()
+	_, _, err = c.AdmitPlanned(short, Limits{Unseen: true}, func(context.Context) (int64, bool) { return 128 << 20, true })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("started with three quarters reserved in the second DuckDB: %v", err)
+	}
+}
+
+func TestUnseenPressureChangesDuringPlanning(t *testing.T) {
+	const gib = int64(1 << 30)
+	c := NewController(16 * gib)
+	unseen := Limits{Unseen: true}
+	first, _, _ := c.Admit(context.Background(), unseen)
+	defer first()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, _, err := c.AdmitPlanned(ctx, unseen, func(context.Context) (int64, bool) {
+		// A memory sample can arrive while DuckDB prepares the plan.
+		c.sample(12 * gib)
+		return gib / 8, true
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("started with three quarters of memory held: %v", err)
+	}
+}
+
+func TestUnseenCompanionKeepsQueueOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewController(16 << 30)
+		ctx := t.Context()
+		unseen := Limits{Unseen: true}
+		first, _, _ := c.Admit(ctx, unseen)
+		next := make(chan func() (int64, bool), 1)
+		go func() {
+			release, _, _ := c.Admit(ctx, unseen)
+			next <- release
+		}()
+		synctest.Wait()
+		estimate := func(context.Context) (int64, bool) { return 128 << 20, true }
+		short, cancel := context.WithTimeout(ctx, time.Millisecond)
+		defer cancel()
+		if _, _, err := c.AdmitPlanned(short, unseen, estimate); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("planned companion passed an earlier waiting unseen statement: %v", err)
+		}
+		first()
+		second := <-next
+		defer second()
+		var elsewhere func()
+		unseen.Elsewhere = &elsewhere
+		companion, waited, err := c.AdmitPlanned(ctx, unseen, estimate)
+		if err != nil || waited != 0 {
+			t.Fatalf("after the earlier waiter started: waited %s: %v", waited, err)
+		}
+		defer companion()
+		elsewhere()
+		release, waited, err := c.AdmitPlanned(ctx, unseen, estimate)
+		if err != nil || waited != 0 {
+			t.Fatalf("after the companion moved to workers: waited %s: %v", waited, err)
+		}
+		release()
+	})
+}

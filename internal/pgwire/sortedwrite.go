@@ -620,6 +620,7 @@ func (s *Server) runSortedWrite(ctx context.Context, sess *session, w *sortedWri
 			return 0, true, err
 		}
 		s.log.Warn("a write in order is sorted at once, as it could not be sorted a range at a time", "step", step, "err", err)
+		sess.wl.stepUsed = nil // The caller will profile the ordinary write.
 		return 0, false, nil
 	}
 	exec := func(q string) (int64, error) {
@@ -627,6 +628,7 @@ func (s *Server) runSortedWrite(ctx context.Context, sess *session, w *sortedWri
 		if err != nil {
 			return 0, err
 		}
+		sess.wl.addStep(sess.wl.meter.Last(q))
 		return res.RowsAffected()
 	}
 
