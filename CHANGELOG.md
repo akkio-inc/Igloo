@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.20] - 2026-12-07
+
 ### Fixed
 
 - Fixed a slowdown in Snowflake `SEARCH` when `OR` combines several
