@@ -9,8 +9,16 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.18] - 2026-12-07
+
 ### Changed
 
+- Hardened post-quantum TLS and OIDC signing algorithm agility: the
+  scale-to-zero gateway's Kubernetes client requires TLS 1.3 (negotiating
+  hybrid `X25519MLKEM768`), the AWS RDS module upgrades PostgreSQL to 18 with
+  post-quantum `ssl_groups`, and OIDC verification accepts asymmetric `RS*`,
+  `ES*`, `PS*`, and `EdDSA` tokens while continuing to refuse `HS256` and
+  `none`.
 - Built with Go 1.27.4 and current AWS SDK Go v2 patches; bundled RustFS is
   1.0.7 in Docker Compose and the Helm chart, `cosign-installer` is 4.1.4,
   and the site builds with Starlight 0.43.2 and `sharp` 0.35.6.
@@ -18,9 +26,10 @@ The release workflow publishes the section whose heading matches the tag
 ### Fixed
 
 - Multi-tenant catalog metadata isolation: `information_schema`, `pg_catalog`
-  compatibility views, and DuckDB metadata functions now filter schemas,
-  tables, views, columns, and attached connections by the caller's grants and
-  clean-room visibility, blocking raw metadata bypasses for non-admin users.
+  compatibility views, DuckDB metadata functions, and the web console's
+  catalog and Data Browser now filter schemas, tables, views, columns, and
+  attached connections by the caller's grants and clean-room visibility,
+  blocking raw metadata bypasses for non-admin users.
 - Pre-authorization bind and catalog errors no longer leak unauthorized table
   names, column names (`Candidate bindings`), or fuzzy-match suggestions
   (`Did you mean`) to callers without grants on those objects.
