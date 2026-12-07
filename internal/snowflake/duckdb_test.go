@@ -270,26 +270,18 @@ func TestSearchMatchesTokens(t *testing.T) {
 		for _, target := range targets {
 			a, b, d := "SEARCH("+target.arg+", 'one two', SEARCH_MODE => 'PHRASE')", "SEARCH("+target.arg+", 'aꟋb')", "SEARCH("+target.arg+", 'one2')"
 			x, y, z := tokenSearch(target.text, "'one two'", "PHRASE"), tokenSearch(target.text, "'aꟋb'", "OR"), tokenSearch(target.text, "'one2'", "OR")
-			for _, c := range []struct {
-				predicate, reference string
-				matches              int
-			}{
-				{a + " OR " + b + " OR " + d, x + " OR " + y + " OR " + z, 1},
-				{"NOT (" + a + " OR (" + b + " OR " + d + "))", "NOT (" + x + " OR (" + y + " OR " + z + "))", 1},
-				{a + " OR " + b + " AND id % 2 = 0", x + " OR " + y + " AND id % 2 = 0", 2},
+			for _, c := range []struct{ predicate, reference string }{
+				{a + " OR " + b + " OR " + d, x + " OR " + y + " OR " + z},
+				{"NOT (" + a + " OR (" + b + " OR " + d + "))", "NOT (" + x + " OR (" + y + " OR " + z + "))"},
+				{a + " OR " + b + " AND id % 2 = 0", x + " OR " + y + " AND id % 2 = 0"},
 			} {
-				if q := check(t, c.predicate, c.reference); strings.Count(q, "regexp_matches(") != c.matches {
-					t.Errorf("want %d regex calls: %s", c.matches, q)
-				}
+				check(t, c.predicate, c.reference)
 			}
 		}
 		for _, c := range []struct{ term, mode string }{{"---", "PHRASE"}, {"Ɤ", "PHRASE"}, {"🫠", "OR"}, {"東京", "OR"}} {
 			term := quoteString(c.term)
-			q := check(t, "SEARCH(s, "+term+", SEARCH_MODE => '"+c.mode+"') OR SEARCH(s, 'one')",
+			check(t, "SEARCH(s, "+term+", SEARCH_MODE => '"+c.mode+"') OR SEARCH(s, 'one')",
 				tokenSearch("s", term, c.mode)+" OR "+tokenSearch("s", "'one'", "OR"))
-			if strings.Count(q, "regexp_matches(") != 1 {
-				t.Errorf("expected one scan including %q: %s", c.term, q)
-			}
 		}
 		var calls, reference []string
 		for _, term := range []string{"東京", "Ⅸ ½²", "٣", "Σςσ", "é", "𑼂", "𞓰", "Ɤ", "Ᲊ", "🫠"} {
@@ -297,10 +289,7 @@ func TestSearchMatchesTokens(t *testing.T) {
 			calls = append(calls, "SEARCH(s, "+lit+", SEARCH_MODE => 'PHRASE')")
 			reference = append(reference, tokenSearch("s", lit, "PHRASE"))
 		}
-		q := check(t, strings.Join(calls, " OR "), strings.Join(reference, " OR "))
-		if strings.Count(q, "regexp_matches(") != 1 {
-			t.Errorf("expected a single match for ten phrases: %s", q)
-		}
+		check(t, strings.Join(calls, " OR "), strings.Join(reference, " OR "))
 	})
 	t.Run("constant Unicode patterns", func(t *testing.T) {
 		for _, mode := range []string{"OR", "AND", "PHRASE"} {
@@ -311,13 +300,49 @@ func TestSearchMatchesTokens(t *testing.T) {
 			}
 		}
 	})
-	t.Run("volatile target", func(t *testing.T) {
-		if _, err := conn.ExecContext(ctx, "CREATE SEQUENCE search_seq"); err != nil {
+}
+
+// Each sequence counts evaluations of one target expression. Both target
+// parts contribute to the PHRASE match across their column boundary.
+func TestSearchEvaluatesTargetOnce(t *testing.T) {
+	conn := session(t)
+	const tail = "amber clay fern moss oak pine reed sage elm ash birch cedar maple willow"
+	for _, mode := range []string{"OR", "AND", "PHRASE"} {
+		for _, c := range []struct{ name, head, needle string }{
+			{"ASCII", "iris kite", "iris kite"},
+			{"Unicode target", "—İris/Kite", "iris kite"},
+			{"Unicode literal", "iris kite", "İris Kite"},
+			{"Unicode token tables", "aꟋb", "aꟋb"},
+		} {
+			t.Run(mode+"/"+c.name, func(t *testing.T) {
+				if _, err := conn.ExecContext(t.Context(), `CREATE OR REPLACE SEQUENCE scalar_reads;
+					CREATE OR REPLACE SEQUENCE left_reads; CREATE OR REPLACE SEQUENCE right_reads`); err != nil {
+					t.Fatal(err)
+				}
+				once := func(seq, value string) string {
+					return "CASE WHEN nextval('" + seq + "') = 1 THEN " + quoteString(value) + " END"
+				}
+				scalar := once("scalar_reads", c.head+" "+tail)
+				tuple := "(" + once("left_reads", c.head) + ", " + once("right_reads", tail) + ")"
+				args := ", " + quoteString(c.needle+" "+tail) + ", SEARCH_MODE => '" + mode + "')"
+				run(t, conn, runCase{sql: "SELECT SEARCH(" + scalar + args + ", SEARCH(" + tuple + args, want: []string{"true|true"}})
+				run(t, conn, runCase{sql: "SELECT currval('scalar_reads'), currval('left_reads'), currval('right_reads')", want: []string{"1|1|1"}})
+			})
+		}
+	}
+	t.Run("distinct calls on a volatile target", func(t *testing.T) {
+		if _, err := conn.ExecContext(t.Context(), "CREATE SEQUENCE call_reads"); err != nil {
 			t.Fatal(err)
 		}
-		run(t, conn, runCase{sql: `SELECT SEARCH(CASE WHEN nextval('search_seq') = 1 THEN 'one two' END,
-			'one two', SEARCH_MODE => 'AND')`, want: []string{"true"}})
-		run(t, conn, runCase{sql: "SELECT currval('search_seq')", want: []string{"1"}})
+		// All three phrases match the third value. Merging calls would lose
+		// that value, even if the optimizer changed their evaluation order.
+		const target = "CASE WHEN nextval('call_reads') = 3 THEN 'iris kite amber clay fern moss' END"
+		var calls []string
+		for _, term := range []string{"iris kite amber clay", "kite amber clay fern", "amber clay fern moss"} {
+			calls = append(calls, "SEARCH("+target+", "+quoteString(term)+", SEARCH_MODE => 'PHRASE')")
+		}
+		run(t, conn, runCase{sql: "SELECT " + strings.Join(calls, " OR "), want: []string{"true"}})
+		run(t, conn, runCase{sql: "SELECT currval('call_reads')", want: []string{"3"}})
 	})
 }
 
@@ -335,25 +360,166 @@ func TestSearchLargePattern(t *testing.T) {
 	long := strings.TrimSpace(strings.Repeat("a b ", 256))
 	part := strings.TrimSpace(strings.Repeat("a b ", 16))
 	if _, err := conn.ExecContext(t.Context(), `CREATE TABLE search_long AS
-		SELECT * FROM (VALUES (1, ?), (2, ?), (3, 'no'), (4, NULL)) t(id, s)`, long, "p18 "+part); err != nil {
+		SELECT * FROM (VALUES (1, ?), (2, ?), (3, 'no'), (4, NULL),
+			(5, '東京—' || ?), (6, '東京' || ?), (7, ''), (8, '?!')) t(id, s)`, long, "p18 "+part, long, long); err != nil {
 		t.Fatal(err)
 	}
 	var medium []string
 	for i := range 20 {
 		medium = append(medium, fmt.Sprintf("p%d %s", i, part))
 	}
-	for _, terms := range [][]string{{long}, medium} {
-		var predicates, references []string
-		for _, term := range terms {
-			predicates = append(predicates, "SEARCH(s, "+quoteString(term)+", SEARCH_MODE => 'PHRASE')")
-			references = append(references, tokenSearch("s", quoteString(term), "PHRASE"))
-		}
+	for _, terms := range [][]string{{long}, medium, {long, "東京 " + long, "---"}} {
+		predicate, reference := searchPhraseDisjunction(terms)
 		const from = " AS hit FROM search_long ORDER BY id"
-		got := nativeRows(t, conn, "SELECT "+strings.Join(predicates, " OR ")+from)
-		want := rowsOf(t, conn, "SELECT "+strings.Join(references, " OR ")+from)
+		got := nativeRows(t, conn, "SELECT "+predicate+from)
+		want := rowsOf(t, conn, "SELECT "+reference+from)
 		if got != want {
 			t.Errorf("%d phrases: got %s, want %s", len(terms), got, want)
 		}
+	}
+	t.Run("exceeds ASCII regex program limit", func(t *testing.T) {
+		phrase := strings.Repeat("a ", 1<<16) + "z"
+		inputs := []string{phrase, "界" + phrase, "界—" + phrase, "other"}
+		q := translate(t, "SELECT s, SEARCH(s, "+quoteString(phrase)+", SEARCH_MODE => 'PHRASE') AS hit FROM unnest(?) t(s)").SQL
+		var differences int
+		err := conn.QueryRowContext(t.Context(), "SELECT count(*) FROM ("+q+") WHERE hit IS DISTINCT FROM "+
+			tokenSearch("s", "?", "PHRASE"), inputs, phrase).Scan(&differences)
+		if err != nil || differences != 0 {
+			t.Fatalf("oversized phrase differed on %d rows: %v", differences, err)
+		}
+	})
+}
+
+func searchPhraseDisjunction(terms []string) (predicate, reference string) {
+	var calls, original []string
+	for _, term := range terms {
+		lit := quoteString(term)
+		calls = append(calls, "SEARCH(s, "+lit+", SEARCH_MODE => 'PHRASE')")
+		original = append(original, tokenSearch("s", lit, "PHRASE"))
+	}
+	return strings.Join(calls, " OR "), strings.Join(original, " OR ")
+}
+
+func TestSearchLongPhraseDisjunction(t *testing.T) {
+	conn := session(t)
+	const (
+		first  = "iris kite amber clay fern moss oak pine reed sage elm ash birch cedar maple willow"
+		second = "a quiet stream winds past the old stone arch where two narrow paths meet by clear water"
+		third  = "paper boats drift under the low bridge as a small flock turns above the pale lake"
+		mixed  = "café 東京 Ⅸ ½² ٣ cafe\u0301 noir ferns grow along the paths near the old stone bridge"
+	)
+	if _, err := conn.ExecContext(t.Context(), "CREATE TABLE search_phrases(id INTEGER, s VARCHAR)"); err != nil {
+		t.Fatal(err)
+	}
+	// Include a match for each arm, along with near misses where
+	// treating a Unicode letter or number as punctuation would match.
+	inputs := []any{first, strings.ToUpper(second), third, mixed,
+		"—İris/Kite" + strings.TrimPrefix(first, "iris kite") + "!",
+		"İris Kite" + strings.TrimPrefix(first, "iris kite"),
+		strings.Replace(mixed, "cafe\u0301 noir", "CAFE\u0301NOIR", 1),
+		strings.ReplaceAll(first, " ", "._?!"), "世" + first, first + "²",
+		strings.Replace(first, "kite amber", "kite東京amber", 1),
+		strings.Replace(first, "iris kite", "iris\u0301kite", 1),
+		first + "tail", "tail" + first, strings.Replace(first, "elm ash", "ash elm", 1),
+		"", "!—?", nil}
+	for id, input := range inputs {
+		if _, err := conn.ExecContext(t.Context(), "INSERT INTO search_phrases VALUES (?, ?)", id, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Exercise every ASCII byte as a separator on both ASCII and Unicode rows.
+	if _, err := conn.ExecContext(t.Context(), `INSERT INTO search_phrases
+		SELECT ? + i + off, prefix || sep || replace(?, ' ', sep) || sep
+		FROM (SELECT i, chr(i::INTEGER) AS sep FROM range(128) r(i)) chars,
+			(VALUES (0, ''), (128, '東京—')) v(off, prefix)`, len(inputs), first); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		terms []string
+	}{
+		{"ASCII literals", []string{first, second, third}},
+		{"mixed literals", []string{"İris Kite" + strings.TrimPrefix(first, "iris kite"), second, mixed}},
+		{"tokenless literals", []string{first, "", "---?!"}},
+		{"Unicode punctuation", []string{second, mixed, "—🫠"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			predicate, reference := searchPhraseDisjunction(c.terms)
+			const from = " FROM search_phrases ORDER BY id"
+			got := nativeRows(t, conn, "SELECT id, "+predicate+" AS hit"+from)
+			want := rowsOf(t, conn, "SELECT id, "+reference+" AS hit"+from)
+			if got != want {
+				t.Fatalf("row and hit:\ngot\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
+}
+
+func TestSearchScanFilter(t *testing.T) {
+	conn := session(t)
+	if _, err := conn.ExecContext(t.Context(), `CREATE TABLE phrases AS SELECT * FROM (VALUES
+		(1, ['iris kite', 'amber clay fern moss']), (2, ['iris Kite amber clay fern moss']),
+		(3, ['reed sage elm ash willow']), (4, ['東京 sage elm ash willow']),
+		(5, ['blue boats near the stone bridge']), (6, ['iris kite amber clay葉']), (7, NULL)) v(id, s)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name      string
+		terms     []string
+		normalize bool
+		joined    []string
+		wantIDs   string
+	}{
+		// In addition to the two outer word boundaries, each inter-word
+		// separator contributes one delimiter class to the combined regex.
+		{"four classes", []string{"iris kite amber"}, false, nil, "1\n2\n6"},
+		{"five classes", []string{"iris kite amber clay"}, true, nil, "1\n2"},
+		{"four folded classes", []string{"İris Kite amber"}, false, nil, "1\n2\n6"},
+		{"five folded classes", []string{"İris Kite amber clay"}, true, nil, "1\n2"},
+		{"three alternatives", []string{"iris kite amber clay fern moss", "reed sage elm ash willow", "blue boats near the stone bridge"}, true, []string{"moss|reed", "willow|blue"}, "1\n2\n3\n5"},
+		{"mixed alternatives", []string{"iris kite amber clay fern moss", "東京 sage elm ash willow", "blue boats near the stone bridge"}, true, []string{"moss|東京", "willow|blue"}, "1\n2\n4\n5"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			predicate, _ := searchPhraseDisjunction(c.terms)
+			q := translate(t, "SELECT id FROM phrases WHERE "+predicate+" ORDER BY id").SQL
+			if got := rowsOf(t, conn, q); got != c.wantIDs {
+				t.Errorf("matched IDs %q, want %q", got, c.wantIDs)
+			}
+			var plan string
+			if err := conn.QueryRowContext(t.Context(), "EXPLAIN (FORMAT JSON) "+q).Scan(new(string), &plan); err != nil {
+				t.Fatal(err)
+			}
+			type operator struct {
+				Extra struct {
+					Table   string
+					Filters json.RawMessage
+				} `json:"extra_info"`
+				Children []operator
+			}
+			var nodes []operator
+			if err := json.Unmarshal([]byte(plan), &nodes); err != nil {
+				t.Fatal(err)
+			}
+			var filters string
+			for len(nodes) > 0 {
+				op := nodes[0]
+				nodes = append(nodes[1:], op.Children...)
+				if strings.HasSuffix(op.Extra.Table, ".phrases") && len(op.Children) == 0 {
+					filters = string(op.Extra.Filters)
+				}
+			}
+			if !strings.Contains(filters, "[^a-z0-9]") || !strings.Contains(filters, "CASE") {
+				t.Fatalf("missing guarded ASCII match on the table scan:\n%s", plan)
+			}
+			if normalized := strings.Contains(filters, "regexp_replace"); normalized != c.normalize {
+				t.Errorf("scan normalizes Unicode delimiters = %t, want %t:\n%s", normalized, c.normalize, filters)
+			}
+			for _, joined := range c.joined {
+				if !strings.Contains(filters, joined) {
+					t.Errorf("missing coalesced alternatives %q in scan filter:\n%s", joined, filters)
+				}
+			}
+		})
 	}
 }
 

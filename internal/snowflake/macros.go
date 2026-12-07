@@ -118,6 +118,23 @@ var macros = []string{
 			+ CASE WHEN opt = 1 THEN length(regexp_extract_all(substring(s, pos), p)[occ]) ELSE 0 END END`,
 	// SEARCH's tokens: runs of letters and digits, in lower case.
 	`CREATE OR REPLACE TEMP MACRO sf_search_tokens(s) AS list_filter(regexp_split_to_array(lower(s), '` + searchDelimiter + `+'), lambda t: t <> '')`,
+	// Patterns for non-ASCII needles are folded after DuckDB tokenizes the literal.
+	`CREATE OR REPLACE TEMP MACRO sf_search_pattern(phrases, d) AS '(^|' || d || ')(' ||
+		array_to_string(list_transform(string_split(phrases, '|'), lambda p: CASE WHEN p = '' THEN '^' || d || '*$'
+			ELSE replace(p, ' ', d || '+') END), '|') || ')($|' || d || ')'`,
+	`CREATE OR REPLACE TEMP MACRO sf_search_bounded(p, class_limit) AS
+		CASE WHEN len(string_split(p, '` + searchDelimiter + `')) - 1 <= class_limit THEN p END`,
+	// TRY on a lambda parameter can catch a compilation failure. With a
+	// constant regexp argument, DuckDB would report the error during binding.
+	`CREATE OR REPLACE TEMP MACRO sf_search_checked(pattern) AS
+		list_transform([pattern], lambda p: CASE WHEN TRY(regexp_full_match('', p)) IS NOT NULL THEN p END)[1]`,
+	// Collapse delimiters once, padding both ends for whole-token matching.
+	// Only tokenless input has two adjacent spaces.
+	`CREATE OR REPLACE TEMP MACRO sf_search_normalize(hay) AS
+		' ' || trim(regexp_replace(hay, '` + searchDelimiter + `+', ' ', 'g'), ' ') || ' '`,
+	`CREATE OR REPLACE TEMP MACRO sf_search_contains(hay, phrases) AS list_transform([hay],
+		lambda h: CASE WHEN h IS NOT NULL THEN len(list_filter(string_split(phrases, '|'),
+			lambda p: contains(h, ' ' || p || ' '))) > 0 END)[1]`,
 	// VECTOR_COSINE_SIMILARITY, VECTOR_INNER_PRODUCT, VECTOR_L1_DISTANCE
 	// and VECTOR_L2_DISTANCE of lists of DOUBLE, which must be as long as
 	// each other.

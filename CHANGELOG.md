@@ -9,6 +9,11 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a slowdown in Snowflake `SEARCH` when `OR` combines several
+  multi-word phrases, including searches over string arrays.
+
 ## [1.0.0-rc.19] - 2026-12-07
 
 ### Changed
