@@ -1855,26 +1855,28 @@ func search(c *call) (*node, error) {
 }
 
 const (
-	searchCategories = `\p{L}\p{N}`
-	searchDelimiter  = "[^" + searchCategories + "]"
-	searchWords      = "[" + searchCategories + "]+"
-	tokenlessPattern = "^" + searchDelimiter + "*$"
+	searchCategories     = `\p{L}\p{N}`
+	searchDelimiter      = "[^" + searchCategories + "]"
+	searchWords          = "[" + searchCategories + "]+"
+	searchASCIIDelimiter = "[^a-z0-9]"
+	// After non-ASCII separators become spaces, all remaining boundaries
+	// are ASCII punctuation, whitespace or controls. Unicode words stay intact.
+	searchNormalizedDelimiter = "[[:punct:][:space:][:cntrl:]]"
+	// Each copy expands to a large RE2 character class. A longer phrase
+	// can exhaust the DFA cache even when its regex compiles successfully.
+	maxSearchUnicodeClasses = 4
+	// Short literal patterns fit RE2's separate compiled-program limit.
+	// For longer inputs DuckDB checks the actual pattern during binding.
+	shortSearchBytes = 256
 	// No token can contain a caret, and this regex cannot match any text.
 	noTokenAlternative = "a^"
 )
-
-func searchEmpty(c *call, text *node, mode string) *node {
-	if mode == "PHRASE" {
-		return c.out("regexp_full_match(lower(", text, "), ", quoteString(searchDelimiter+"*"), ")")
-	}
-	return c.out("constant_or_null(", strconv.FormatBool(mode == "AND"), ", ", text, ")")
-}
 
 // searchLiteral matches whole tokens in the original text. Its patterns
 // depend only on literals, so DuckDB can compile each regex once.
 func searchLiteral(c *call, text *node, literal, mode string) *node {
 	hay := c.out("lower(", text, ")")
-	build := func(alts []string) *node { return searchMatch(c, hay, alts) }
+	build := func(alts []string) *node { return searchMatches(c, hay, alts, false) }
 	nonASCII := strings.ContainsFunc(literal, func(r rune) bool { return r > unicode.MaxASCII })
 	if nonASCII && mode != "AND" {
 		// RE2's letter/number tables and DuckDB's lower() can both differ
@@ -1909,13 +1911,13 @@ func searchLiteral(c *call, text *node, literal, mode string) *node {
 	var predicate *node
 	switch {
 	case len(alts) == 0:
-		predicate = searchEmpty(c, text, mode)
-		if !nonASCII && mode != "AND" {
-			alt := ""
-			if mode == "OR" {
-				alt = noTokenAlternative
-			}
-			return markDisjunction(predicate, c.args[0], "search", []string{quoteString(alt)}, build)
+		if mode == "PHRASE" {
+			alts := []string{quoteString("")}
+			return markDisjunction(build(alts), c.args[0], "search", alts, build)
+		}
+		predicate = c.out("constant_or_null(", strconv.FormatBool(mode == "AND"), ", ", text, ")")
+		if mode == "OR" {
+			return markDisjunction(predicate, c.args[0], "search", []string{quoteString(noTokenAlternative)}, build)
 		}
 	case mode != "AND" || len(alts) == 1:
 		predicate = build(alts)
@@ -1923,23 +1925,7 @@ func searchLiteral(c *call, text *node, literal, mode string) *node {
 			return markDisjunction(predicate, c.args[0], "search", alts, build)
 		}
 	default:
-		// A target expression can be volatile. Evaluate it once even when
-		// several different tokens must occur.
-		operand := hay
-		if !isColumnRef(c.args[0]) {
-			operand = raw("_sf_hay")
-		}
-		var parts []any
-		for i := range alts {
-			if i > 0 {
-				parts = append(parts, " AND ")
-			}
-			parts = append(parts, searchMatch(c, operand, alts[i:i+1]))
-		}
-		predicate = c.out("(", c.out(parts...), ")")
-		if operand != hay {
-			predicate = c.out("list_transform([", hay, "], lambda _sf_hay: ", predicate, ")[1]")
-		}
+		predicate = searchMatches(c, hay, alts, true)
 	}
 	if nonASCII {
 		// AND needs one predicate per distinct token. Check Go's proposed
@@ -1953,51 +1939,120 @@ func searchLiteral(c *call, text *node, literal, mode string) *node {
 	return predicate
 }
 
-// Each constant SQL string holds normalized phrases. Spaces separate words
-// and pipes separate alternatives; neither can occur in a word.
-func searchMatch(c *call, hay *node, alts []string) *node {
+// Test the alphabet after lower(): some Unicode letters fold to ASCII. Only
+// a computed target needs a binding to keep volatile expressions single-use.
+// Leaving a column in the predicate lets DuckDB push it into the table scan.
+func searchMatches(c *call, hay *node, alts []string, all bool) *node {
+	h := hay
+	// A scan filter can inline lower(CAST(...)) separately for each length.
+	// Bind just the matching rows' text while comparing byte and character counts.
+	isASCII := c.out("list_transform([", hay, "], lambda s: strlen(s) = length(s))[1]")
+	if !isColumnRef(c.args[0]) {
+		h = raw("_sf_hay")
+		isASCII = c.out("strlen(", h, ") = length(", h, ")")
+	}
+	var ascii, other *node
+	if all {
+		var a, u []any
+		for i := range alts {
+			if i > 0 {
+				a, u = append(a, " AND "), append(u, " AND ")
+			}
+			x, y := searchAlternatives(c, h, alts[i:i+1])
+			a, u = append(a, x), append(u, y)
+		}
+		ascii, other = c.out(a...), c.out(u...)
+	} else {
+		ascii, other = searchAlternatives(c, h, alts)
+	}
+	// Every Unicode delimiter is also an ASCII-pattern delimiter on lowered
+	// text. A miss is definitive on any row. A hit needs a Unicode boundary
+	// check only if the lowered text contains a multibyte character.
+	out := c.out("CASE WHEN NOT (", ascii, ") THEN false WHEN ", isASCII, " THEN true ELSE ", other, " END")
+	if h != hay {
+		out = c.out("list_transform([", hay, "], lambda _sf_hay: ", out, ")[1]")
+	}
+	return out
+}
+
+// Spaces separate words and pipes separate alternatives. Neither occurs in
+// a token. Non-ASCII needles are constant SQL expressions so DuckDB can
+// tokenize them with its own Unicode tables at bind time.
+func searchAlternatives(c *call, h *node, alts []string) (ascii, other *node) {
 	phrases := alts[0]
 	if len(alts) > 1 {
 		phrases = "concat_ws('|', " + strings.Join(alts, ", ") + ")"
 	}
-	pattern := searchPattern(alts, phrases)
-	// Each phrase separator expands to a Unicode character class. Short
-	// inputs (at most 128 one-letter words in 256 bytes) fit RE2's program
-	// limit. For longer inputs DuckDB checks the actual constant pattern
-	// during planning. If it is too large, search the normalized text.
-	if len(phrases) <= 256 {
-		return c.out("regexp_matches(", hay, ", ", pattern, ")")
+	var words []string
+	for _, alt := range alts {
+		if alt[0] != '\'' {
+			words = nil
+			break
+		}
+		words = append(words, alt[1:len(alt)-1])
 	}
-	// Binding regexp_matches with an oversized constant fails even inside
-	// TRY. Compile through a lambda parameter first and fold it to NULL
-	// on failure, so even the unused match branch has a valid argument.
-	checked := "list_transform([" + pattern + "], lambda p: CASE WHEN TRY(regexp_full_match('', p)) IS NOT NULL THEN p END)[1]"
-	return c.out("CASE WHEN ", checked, " IS NOT NULL THEN regexp_matches(", hay, ", ", checked, ")",
-		" ELSE list_transform([' ' || array_to_string(regexp_extract_all(", hay, ", ", quoteString(searchWords), "), ' ') || ' '], ",
-		"lambda h: CASE WHEN h IS NOT NULL THEN len(list_filter(string_split(", phrases,
-		", '|'), lambda p: contains(h, ' ' || p || ' '))) > 0 END)[1] END")
+	if words != nil {
+		phrases = quoteString(strings.Join(words, "|"))
+	}
+	large := len(phrases) > shortSearchBytes
+	var fallback *node
+	if large {
+		fallback = c.out("sf_search_contains(sf_search_normalize(", h, "), ", phrases, ")")
+	} else {
+		// Leave ordinary ASCII separators alone. Most are already present
+		// in list casts, and replacing each one costs a match and a copy.
+		const nonASCIISeparators = `[^\x00-\x7f` + searchCategories + `]+`
+		normalized := c.out("regexp_replace(", h, ", ", quoteString(nonASCIISeparators), ", ' ', 'g')")
+		fallback = c.out("regexp_matches(", normalized, ", ", searchPattern(words, phrases, searchNormalizedDelimiter), ")")
+	}
+	match := func(pattern string, nullable bool) *node {
+		if large {
+			pattern = "sf_search_checked(" + pattern + ")"
+			nullable = true
+		}
+		re := c.out("regexp_matches(", h, ", ", pattern, ")")
+		if nullable {
+			return c.out("CASE WHEN ", pattern, " IS NULL THEN ", fallback, " ELSE ", re, " END")
+		}
+		return re
+	}
+	ascii = match(searchPattern(words, phrases, searchASCIIDelimiter), false)
+	classes := 2 // the outer token boundaries
+	for _, phrase := range words {
+		if phrase == "" {
+			classes++ // tokenless text
+		}
+		classes += strings.Count(phrase, " ")
+	}
+	switch {
+	case words == nil:
+		// Guard the pattern itself: DuckDB binds constant regex arguments
+		// even inside an unused CASE branch.
+		u := "sf_search_bounded(" + searchPattern(nil, phrases, searchDelimiter) + ", " + strconv.Itoa(maxSearchUnicodeClasses) + ")"
+		other = match(u, true)
+	case classes > maxSearchUnicodeClasses:
+		other = fallback
+	default:
+		other = match(searchPattern(words, phrases, searchDelimiter), false)
+	}
+	return ascii, other
 }
 
-// Emit a plain regex literal when all alternatives are quoted normalized
-// words and spaces (which cannot contain quotes). Unicode token expressions
-// instead need DuckDB to finish the same pattern during planning.
-func searchPattern(alts []string, phrases string) string {
-	const prefix, suffix = "(^|" + searchDelimiter + ")(", ")($|" + searchDelimiter + ")"
-	words := make([]string, len(alts))
-	for i, alt := range alts {
-		if alt[0] != '\'' {
-			// A phrase with no tokens matches only when the entire target
-			// has no tokens. This holds inside an OR of other phrases too.
-			patterns := "list_transform(string_split(" + phrases + ", '|'), lambda p: CASE WHEN p = '' THEN " +
-				quoteString(tokenlessPattern) + " ELSE replace(p, ' ', " + quoteString(searchDelimiter+"+") + ") END)"
-			return quoteString(prefix) + " || array_to_string(" + patterns + ", '|') || " + quoteString(suffix)
-		}
-		words[i] = alt[1 : len(alt)-1]
-		if words[i] == "" {
-			words[i] = tokenlessPattern
+func searchPattern(words []string, phrases, delim string) string {
+	prefix, suffix := "(^|"+delim+")(", ")($|"+delim+")"
+	empty := "^" + delim + "*$"
+	if words == nil {
+		return "sf_search_pattern(" + phrases + ", " + quoteString(delim) + ")"
+	}
+	alternatives := make([]string, len(words))
+	for i, phrase := range words {
+		if phrase == "" {
+			alternatives[i] = empty
+		} else {
+			alternatives[i] = strings.ReplaceAll(phrase, " ", delim+"+")
 		}
 	}
-	return quoteString(prefix + strings.ReplaceAll(strings.Join(words, "|"), " ", searchDelimiter+"+") + suffix)
+	return quoteString(prefix + strings.Join(alternatives, "|") + suffix)
 }
 
 // randomFn translates RANDOM(), a random signed 64-bit integer.

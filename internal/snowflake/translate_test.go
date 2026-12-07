@@ -75,10 +75,6 @@ func TestTranslate(t *testing.T) {
 			`SELECT split_part(s, ',', 1) AS "P", strpos(s, 'b') AS "I", length(s) AS "N" FROM t`},
 		{`SELECT REGEXP_SUBSTR(s, '[0-9]+', 1, 2) AS r, REGEXP_LIKE(s, 'a.*', 'i') AS l FROM t`,
 			`SELECT regexp_extract_all(s, '[0-9]+', 0)[CAST(2 AS BIGINT)] AS "R", regexp_full_match(s, '(?i)a.*') AS "L" FROM t`},
-		{`SELECT * FROM t WHERE SEARCH(s, 'One two', SEARCH_MODE => 'PHRASE') OR SEARCH(s, 'Blue BLUE')`,
-			`SELECT * FROM t WHERE regexp_matches(lower(CAST(s AS VARCHAR)), '(^|[^\p{L}\p{N}])(one[^\p{L}\p{N}]+two|blue)($|[^\p{L}\p{N}])')`},
-		{`SELECT * FROM t WHERE SEARCH(s, 'One_One.two', SEARCH_MODE => 'AND')`,
-			`SELECT * FROM t WHERE (regexp_matches(lower(CAST(s AS VARCHAR)), '(^|[^\p{L}\p{N}])(one)($|[^\p{L}\p{N}])') AND regexp_matches(lower(CAST(s AS VARCHAR)), '(^|[^\p{L}\p{N}])(two)($|[^\p{L}\p{N}])'))`},
 		{`SELECT * FROM t WHERE SEARCH((s, u), terms)`,
 			`SELECT * FROM t WHERE list_has_any(sf_search_tokens(coalesce(CAST(s AS VARCHAR), '') || ' ' || coalesce(CAST(u AS VARCHAR), '')), sf_search_tokens(terms))`},
 		{`SELECT * FROM t WHERE s RLIKE 'b+' AND s NOT RLIKE 'c'`, `SELECT * FROM t WHERE s SIMILAR TO 'b+' AND s NOT SIMILAR TO 'c'`},
@@ -149,6 +145,37 @@ func TestTranslate(t *testing.T) {
 	} {
 		if got := translate(t, c.in).SQL; got != c.want {
 			t.Errorf("%s\n got: %s\nwant: %s", c.in, got, c.want)
+		}
+	}
+}
+
+// Grouping a chain differently must still collect the same literal phrases.
+// Comparing the translations also covers the tuple target, whose treatment
+// of NULL differs from that of a single column.
+func TestTranslateSearchAlternatives(t *testing.T) {
+	const prefix = "SELECT * FROM t WHERE "
+	for _, c := range []struct{ input, normalized string }{
+		{`SEARCH(s, 'One two', SEARCH_MODE => 'PHRASE') OR SEARCH(s, 'Blue BLUE')`,
+			`SEARCH(s, 'one two', SEARCH_MODE => 'PHRASE') OR SEARCH(s, 'blue')`},
+		{`SEARCH(s, 'One_One.two', SEARCH_MODE => 'AND')`, `SEARCH(s, 'one two', SEARCH_MODE => 'AND')`},
+	} {
+		if got, want := translate(t, prefix+c.input).SQL, translate(t, prefix+c.normalized).SQL; got != want {
+			t.Errorf("literal terms translated differently after normalization:\n%s\n%s", got, want)
+		}
+	}
+	for _, target := range []string{"s", "(s, u)"} {
+		var calls []string
+		for _, term := range []string{"iris kite amber clay fern moss", "café 東京 Ⅸ ٣", "reed sage elm ash willow"} {
+			calls = append(calls, "SEARCH("+target+", "+quoteString(term)+", SEARCH_MODE => 'PHRASE')")
+		}
+		flat := translate(t, prefix+strings.Join(calls, " OR ")).SQL
+		for _, nested := range []string{
+			"(" + calls[0] + " OR " + calls[1] + ") OR " + calls[2],
+			calls[0] + " OR (" + calls[1] + " OR " + calls[2] + ")",
+		} {
+			if got := translate(t, prefix+nested).SQL; got != flat {
+				t.Errorf("grouping changes the combined search for %s:\nflat: %s\ngrouped: %s", target, flat, got)
+			}
 		}
 	}
 }
