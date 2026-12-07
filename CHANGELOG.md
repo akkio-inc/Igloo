@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.19] - 2026-12-07
+
 ### Changed
 
 - Queries that create tables from the same source query reuse memory history
