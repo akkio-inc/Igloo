@@ -91,10 +91,10 @@ type workloadState struct {
 	reserved int64
 	// meter reads what each statement used; nil without one.
 	meter *engine.Meter
-	// backgroundUsed is what the latest statement used, if it ran in the
-	// second DuckDB, whose connection has a meter of its own.
-	backgroundUsed *audit.Resources
-	// ranInBackground says the statement measure last measured ran there.
+	// stepUsed holds profiles read during the statement, before a catalog
+	// operation replaces a fill's profile or a background connection closes.
+	stepUsed *audit.Resources
+	// ranInBackground says the statement used the second DuckDB.
 	ranInBackground bool
 	// controller holds statements back for their limits.
 	controller *workload.Controller
@@ -149,9 +149,9 @@ func countsOnReplica(sess *session, st *statement) bool {
 		// It runs nothing, and waits for nothing (see limitZero).
 		return false
 	}
-	if st.stmtType == duckdb.STATEMENT_TYPE_CREATE && st.staged != nil {
+	if st.stmtType == duckdb.STATEMENT_TYPE_CREATE && (st.staged != nil || st.tempFill != nil) {
 		// CREATE TABLE ... AS, carried out in steps that hold the catalog
-		// only to create and rename (see runStagedCreate).
+		// only to create and rename (see runStagedCreate and runTempCreate).
 		return !sess.inTx
 	}
 	if st.listsCatalog || st.changesIceberg {
@@ -180,14 +180,14 @@ func (sess *session) onWorkers() {
 
 // planned estimates what st, about to run, holds on this replica, as auto mode
 // does: from DuckDB's plan of it and the tables it reads (distributed.WorkingSet).
-// One that nothing like has run of and that holds too little of the memory to
-// count (workload.Controller.Slight) starts at once, as known ones that hold as
-// little do, rather than wait while another nothing is known of runs: a
-// dashboard's tiles, or a small query, the first time. ok is false where the plan
-// cannot say, as for a statement that reads no catalog table: it may hold anything.
+// AdmitPlanned uses this estimate to decide whether two first-seen statements
+// can run together. An unbound parameter or a missing catalog scan gives no
+// basis for admitting another statement, so planning can return ok false.
 func (s *Server) planned(ctx context.Context, sess *session, st *statement) (memory int64, ok bool) {
 	text := scanText(st.stmtType, st.query)
-	if s.scanner == nil || text == "" {
+	// Explain binds parameters to NULL. Its empty plan need not describe the
+	// working set with the client's actual values.
+	if s.scanner == nil || text == "" || len(st.params) != 0 {
 		return 0, false
 	}
 	resolver, err := s.scanResolver(ctx, sess)
@@ -200,6 +200,10 @@ func (s *Server) planned(ctx context.Context, sess *session, st *statement) (mem
 	if err != nil {
 		return 0, false
 	}
+	tables := scans.Tables(ctx)
+	if len(tables) == 0 {
+		return 0, false
+	}
 	plan, err := env.Explain(ctx, text)
 	if err != nil {
 		return 0, false
@@ -209,7 +213,7 @@ func (s *Server) planned(ctx context.Context, sess *session, st *statement) (mem
 		return 0, false
 	}
 	n, _ := strconv.Atoi(threads)
-	return distributed.WorkingSet(plan, scans.Tables(ctx), n)
+	return distributed.WorkingSet(plan, tables, n)
 }
 
 // admit waits until the session's limits let a statement start, and
@@ -231,17 +235,10 @@ func (sess *session) admit(ctx context.Context) (release, leave func(), err erro
 			// What statements like it held, when its role reserves nothing.
 			var seen bool
 			l.Memory, seen = controller.Reserve(sess.wl.exact, sess.wl.shape)
-			// One nothing like has run of is estimated by its plan only when it would
-			// wait: planning a dashboard's statements took up to 11 s on a busy replica.
-			l.Estimated, l.Unseen = true, !seen && !(controller.Crowded() && controller.Slight(func() (int64, bool) {
-				if sess.wl.planned == nil {
-					return 0, false
-				}
-				return sess.wl.planned(ctx)
-			}))
+			l.Estimated, l.Unseen = true, !seen
 		}
 	}
-	done, waited, err := sess.wl.controller.Admit(ctx, l)
+	done, waited, err := sess.wl.controller.AdmitPlanned(ctx, l, sess.wl.planned)
 	sess.wl.queued = waited
 	sess.wl.peak, sess.wl.sampled, sess.wl.reserved = 0, false, l.Memory
 	if err == nil {
@@ -382,10 +379,16 @@ func statementExact(text string) string {
 	return strings.Join(strings.Fields(b.String()), " ")
 }
 
-// statementShape is text with its string and number literals masked, its
-// comments left out and its white space collapsed: a dashboard's statement
-// sent again with another audience, date or limit has the same shape.
+// statementShape hashes the text with literal values and the final destination
+// name of CREATE TABLE AS masked, comments removed and whitespace collapsed.
 func statementShape(text string) string {
+	// A new output name changes neither the input nor the work of filling
+	// the table. Keep its catalog and schema, and every name in the query.
+	if c, ok := parseCreateSpans(text); ok && !c.query.empty() {
+		parts := nameTokens(text[c.name.start:c.name.end])
+		last := parts[len(parts)-1]
+		text = text[:c.name.start+last.start] + "?" + text[c.name.end:]
+	}
 	var b strings.Builder
 	for _, seg := range sqllex.Segments(text) {
 		switch seg.Kind {
@@ -419,13 +422,25 @@ func operatorRows(o engine.Operator) distributed.OperatorRows {
 
 // measure returns what DuckDB measured of st, which just ran.
 func (sess *session) measure(st *statement) *audit.Resources {
-	sess.wl.ranInBackground = sess.wl.backgroundUsed != nil
-	if u := sess.wl.backgroundUsed; u != nil {
-		// It ran in the second DuckDB (see background.go).
-		sess.wl.backgroundUsed = nil
-		return u
+	if sess.wl.stepUsed != nil || sess.wl.ranInBackground {
+		return sess.wl.stepUsed
 	}
 	return sess.wl.meter.Last(st.prepared)
+}
+
+// addStep includes one completed step in a statement's profile. An Iceberg
+// table can take several INSERTs to fill before its final rename.
+func (w *workloadState) addStep(used *audit.Resources) {
+	if used == nil {
+		return
+	}
+	if w.stepUsed == nil {
+		w.stepUsed = used
+		return
+	}
+	w.stepUsed.CPUTime += used.CPUTime
+	w.stepUsed.BytesRead += used.BytesRead
+	w.stepUsed.MemoryAllocated += used.MemoryAllocated
 }
 
 // profiled runs st with run. An EXPLAIN ANALYZE runs with DuckDB's own

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,7 +34,7 @@ type runCase struct {
 }
 
 // session opens a DuckDB connection with the macros defined.
-func session(t *testing.T) *sql.Conn {
+func session(t testing.TB) *sql.Conn {
 	t.Helper()
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -194,6 +195,168 @@ func TestAgainstSnowflake(t *testing.T) {
 	}
 }
 
+// tokenSearch is the original SEARCH translation, including its NULL and
+// empty-list behavior. text and terms are DuckDB expressions.
+func tokenSearch(text, terms, mode string) string {
+	hay, needle := "sf_search_tokens("+text+")", "sf_search_tokens("+terms+")"
+	switch mode {
+	case "OR":
+		return "list_has_any(" + hay + ", " + needle + ")"
+	case "AND":
+		return "list_has_all(" + hay + ", " + needle + ")"
+	case "PHRASE":
+		return "contains(' ' || array_to_string(" + hay + ", ' ') || ' ', ' ' || array_to_string(" + needle + ", ' ') || ' ')"
+	}
+	panic(mode)
+}
+
+func TestSearchMatchesTokens(t *testing.T) {
+	conn := session(t)
+	ctx := context.Background()
+	_, err := conn.ExecContext(ctx, `CREATE TABLE search_inputs AS
+		SELECT id, s, tail,
+			CASE WHEN id = 1 THEN NULL WHEN id = 2 THEN [] ELSE [s, tail] END AS words,
+			CASE WHEN id = 1 THEN NULL WHEN id = 2 THEN 'null'::JSON WHEN id % 2 = 0 THEN json_array(s, tail)
+				ELSE json_object('word', s, 'tail', tail) END AS doc
+		FROM (VALUES (1, NULL, NULL), (2, '', ''), (3, ' -- ', '?!'), (4, 'one', 'TWO'),
+			(5, 'one__TWO', NULL), (6, 'stone twos', 'one'), (7, 'two one', 'two'), (8, 'one.ONE', 'one'),
+			(9, 'CAFÉ', '東京'), (10, '東京—CAFÉ Ⅸ ½² ٣', 'Σςσ'), (11, 'café', 'é'), (12, 'İ ẞ 𑼂', '𞓰'),
+			(13, 'aꟋb Ᲊ', 'Ɤ'), (14, 'aɤb', 'ᲊ'), (15, 'Ɤ', NULL), (16, 'l''été', 'a+b'),
+			(17, 'one' || chr(10) || 'two', 'one2'), (18, 'one2', 'one'), (19, NULL, 'one two'),
+			(20, '東京', 'Ⅸ'), (21, 'one' || chr(0) || 'two', 'two')) AS v(id, s, tail)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T, predicate, reference string) string {
+		t.Helper()
+		q := translate(t, "SELECT *, "+predicate+" AS hit FROM search_inputs").SQL
+		diff := rowsOf(t, conn, "SELECT id, hit, "+reference+" AS expected FROM ("+q+") WHERE hit IS DISTINCT FROM expected")
+		if diff != "" {
+			t.Errorf("%s differs from token lists (row, result, expected):\n%s", predicate, diff)
+		}
+		return q
+	}
+	targets := []struct{ arg, text string }{
+		{"s", "CAST(s AS VARCHAR)"}, {"words", "CAST(words AS VARCHAR)"}, {"doc", "CAST(doc AS VARCHAR)"},
+		{"(s, tail)", "coalesce(CAST(s AS VARCHAR), '') || ' ' || coalesce(CAST(tail AS VARCHAR), '')"},
+	}
+	for _, target := range targets {
+		for _, mode := range []string{"OR", "AND", "PHRASE"} {
+			t.Run(target.arg+"/"+mode, func(t *testing.T) {
+				var calls, references []string
+				for _, term := range []string{"", "  ", "---?!", "one", "one ONE", "oNe.+two", "two one", "one2",
+					"CAFÉ 東京", "東京", "café", "Ⅸ ½² ٣", "Σςσ", "İ ẞ", "𑼂 𞓰", "aꟋb", "Ɤ", "Ᲊ", "🫠", "l'été", "null"} {
+					lit := quoteString(term)
+					calls = append(calls, "SEARCH("+target.arg+", "+lit+", SEARCH_MODE => '"+mode+"')")
+					references = append(references, tokenSearch(target.text, lit, mode))
+				}
+				const from = " FROM search_inputs ORDER BY id"
+				got := nativeRows(t, conn, "SELECT "+strings.Join(calls, ", ")+from)
+				want := rowsOf(t, conn, "SELECT "+strings.Join(references, ", ")+from)
+				if got != want {
+					t.Error("literal results differ from token lists")
+					for i, call := range calls {
+						check(t, call, references[i])
+					}
+				}
+				q := check(t, "SEARCH("+target.arg+", tail, SEARCH_MODE => '"+mode+"')", tokenSearch(target.text, "tail", mode))
+				if strings.Count(q, "sf_search_tokens(") != 2 {
+					t.Errorf("computed terms should still tokenize both arguments: %s", q)
+				}
+			})
+		}
+	}
+	t.Run("disjunctions", func(t *testing.T) {
+		for _, target := range targets {
+			a, b, d := "SEARCH("+target.arg+", 'one two', SEARCH_MODE => 'PHRASE')", "SEARCH("+target.arg+", 'aꟋb')", "SEARCH("+target.arg+", 'one2')"
+			x, y, z := tokenSearch(target.text, "'one two'", "PHRASE"), tokenSearch(target.text, "'aꟋb'", "OR"), tokenSearch(target.text, "'one2'", "OR")
+			for _, c := range []struct {
+				predicate, reference string
+				matches              int
+			}{
+				{a + " OR " + b + " OR " + d, x + " OR " + y + " OR " + z, 1},
+				{"NOT (" + a + " OR (" + b + " OR " + d + "))", "NOT (" + x + " OR (" + y + " OR " + z + "))", 1},
+				{a + " OR " + b + " AND id % 2 = 0", x + " OR " + y + " AND id % 2 = 0", 2},
+			} {
+				if q := check(t, c.predicate, c.reference); strings.Count(q, "regexp_matches(") != c.matches {
+					t.Errorf("want %d regex calls: %s", c.matches, q)
+				}
+			}
+		}
+		for _, c := range []struct{ term, mode string }{{"---", "PHRASE"}, {"Ɤ", "PHRASE"}, {"🫠", "OR"}, {"東京", "OR"}} {
+			term := quoteString(c.term)
+			q := check(t, "SEARCH(s, "+term+", SEARCH_MODE => '"+c.mode+"') OR SEARCH(s, 'one')",
+				tokenSearch("s", term, c.mode)+" OR "+tokenSearch("s", "'one'", "OR"))
+			if strings.Count(q, "regexp_matches(") != 1 {
+				t.Errorf("expected one scan including %q: %s", c.term, q)
+			}
+		}
+		var calls, reference []string
+		for _, term := range []string{"東京", "Ⅸ ½²", "٣", "Σςσ", "é", "𑼂", "𞓰", "Ɤ", "Ᲊ", "🫠"} {
+			lit := quoteString(term)
+			calls = append(calls, "SEARCH(s, "+lit+", SEARCH_MODE => 'PHRASE')")
+			reference = append(reference, tokenSearch("s", lit, "PHRASE"))
+		}
+		q := check(t, strings.Join(calls, " OR "), strings.Join(reference, " OR "))
+		if strings.Count(q, "regexp_matches(") != 1 {
+			t.Errorf("expected a single match for ten phrases: %s", q)
+		}
+	})
+	t.Run("constant Unicode patterns", func(t *testing.T) {
+		for _, mode := range []string{"OR", "AND", "PHRASE"} {
+			q := translate(t, "SELECT id FROM search_inputs WHERE SEARCH(s, 'CAFÉ 東京', SEARCH_MODE => '"+mode+"')").SQL
+			plan := explain(t, conn, q)
+			if !strings.Contains(plan, "regexp_matches") || strings.Contains(plan, "regexp_split") || strings.Contains(plan, "regexp_extract_all") {
+				t.Errorf("%s should fold the literal tokens to regexes:\n%s", mode, plan)
+			}
+		}
+	})
+	t.Run("volatile target", func(t *testing.T) {
+		if _, err := conn.ExecContext(ctx, "CREATE SEQUENCE search_seq"); err != nil {
+			t.Fatal(err)
+		}
+		run(t, conn, runCase{sql: `SELECT SEARCH(CASE WHEN nextval('search_seq') = 1 THEN 'one two' END,
+			'one two', SEARCH_MODE => 'AND')`, want: []string{"true"}})
+		run(t, conn, runCase{sql: "SELECT currval('search_seq')", want: []string{"1"}})
+	})
+}
+
+func TestSearchEmptyTokens(t *testing.T) {
+	run(t, session(t), runCase{sql: `SELECT SEARCH(s, '---'), SEARCH(s, '---', SEARCH_MODE => 'AND'),
+		SEARCH(s, '---', SEARCH_MODE => 'PHRASE'), SEARCH(s, 'one', SEARCH_MODE => 'PHRASE')
+		FROM (VALUES (1, NULL), (2, ''), (3, '---'), (4, 'one')) v(id, s) ORDER BY id`,
+		want: []string{"NULL|NULL|NULL|NULL", "false|true|true|false", "false|true|true|false", "false|true|false|true"}})
+}
+
+// A long phrase, or a disjunction of individually small phrases, can
+// exceed RE2's compiled-program limit after expanding the token boundaries.
+func TestSearchLargePattern(t *testing.T) {
+	conn := session(t)
+	long := strings.TrimSpace(strings.Repeat("a b ", 256))
+	part := strings.TrimSpace(strings.Repeat("a b ", 16))
+	if _, err := conn.ExecContext(t.Context(), `CREATE TABLE search_long AS
+		SELECT * FROM (VALUES (1, ?), (2, ?), (3, 'no'), (4, NULL)) t(id, s)`, long, "p18 "+part); err != nil {
+		t.Fatal(err)
+	}
+	var medium []string
+	for i := range 20 {
+		medium = append(medium, fmt.Sprintf("p%d %s", i, part))
+	}
+	for _, terms := range [][]string{{long}, medium} {
+		var predicates, references []string
+		for _, term := range terms {
+			predicates = append(predicates, "SEARCH(s, "+quoteString(term)+", SEARCH_MODE => 'PHRASE')")
+			references = append(references, tokenSearch("s", quoteString(term), "PHRASE"))
+		}
+		const from = " AS hit FROM search_long ORDER BY id"
+		got := nativeRows(t, conn, "SELECT "+strings.Join(predicates, " OR ")+from)
+		want := rowsOf(t, conn, "SELECT "+strings.Join(references, " OR ")+from)
+		if got != want {
+			t.Errorf("%d phrases: got %s, want %s", len(terms), got, want)
+		}
+	}
+}
+
 // TestUniformOfFloats checks UNIFORM's type, which Snowflake takes from its
 // bounds: a FLOAT when either is a FLOAT (its documentation's example is
 // UNIFORM(0::FLOAT, 1::FLOAT, RANDOM())), else an integer. A float drawn
@@ -325,73 +488,136 @@ func TestWideDecimalCasts(t *testing.T) {
 	}
 }
 
-// TestFlattenMatchesJSONEach checks that FLATTEN, which unnests lists of a
-// document's elements (see flattenUnnest), gives the rows DuckDB's json_each
-// gives, as the translation did before: keys, paths, indexes, values (JSON
-// nulls staying JSON) and THIS, each document's in its order, for arrays,
-// objects, nested and empty ones, scalars, NULL and JSON in text, with each
-// MODE and with a PATH.
+// TestFlattenMatchesJSONEach compares all six columns with the original
+// json_each translation. Cast JSON directly to VARCHAR so the comparison
+// includes whitespace, key order and the difference between JSON and SQL NULL.
 func TestFlattenMatchesJSONEach(t *testing.T) {
-	conn := session(t)
 	ctx := context.Background()
-	if _, err := conn.ExecContext(ctx, `CREATE TABLE docs AS SELECT * FROM (VALUES
-		(1, '[1, null, "x", {"k": [2, 3]}, [4, null]]'), (2, '{"b": 1, "a": null, "c d": {"e": [5]}, "": "empty key"}'),
-		(3, '[]'), (4, '{}'), (5, '5'), (6, '"s"'), (7, 'null'), (8, NULL), (9, '[[], {}, [[1]]]'),
-		(10, '{"a": {"b": [7, 8, {"c": 9}]}}')) t(id, doc)`); err != nil {
+	db, err := sql.Open("duckdb", "?allow_unsigned_extensions=true")
+	if err != nil {
 		t.Fatal(err)
 	}
-	rows := func(q string) string {
-		r, err := conn.QueryContext(ctx, q)
-		if err != nil {
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	exec := func(t *testing.T, q string) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%v\n%s", err, q)
 		}
-		defer r.Close()
-		var out []string
-		for r.Next() {
-			var id, key, path, index, value, this any
-			if err := r.Scan(&id, &key, &path, &index, &value, &this); err != nil {
-				t.Fatal(err)
-			}
-			out = append(out, fmt.Sprintf("%v|%v|%v|%v|%v|%v", id, key, path, index, value, this))
-		}
-		if err := r.Err(); err != nil {
-			t.Fatal(err)
-		}
-		return strings.Join(out, "\n")
 	}
-	for _, c := range []struct{ args, mode, path string }{
-		{"input => parse_json(d.doc)", "", ""},
-		{"input => d.doc", "", ""},
-		{"parse_json(d.doc), mode => 'ARRAY'", "ARRAY", ""},
-		{"input => parse_json(d.doc), mode => 'OBJECT'", "OBJECT", ""},
-		{"input => parse_json(d.doc), path => 'a.b'", "", "a.b"},
-	} {
-		res, err := Translate("select d.id as i, f.key as k, f.path as p, f.index as x, f.value as v, f.this as th "+
-			"from docs d, lateral flatten("+c.args+") f", Options{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(res.SQL, "json_each") {
-			t.Errorf("FLATTEN(%s) still reads json_each: %s", c.args, res.SQL)
-		}
-		this := "CAST(doc AS JSON)"
-		prefix := "''"
-		if c.path != "" {
-			this = "json_extract(CAST(doc AS JSON), '$." + c.path + "')"
-			prefix = "'" + c.path + "' || CASE WHEN starts_with(rel, '[') THEN '' ELSE '.' END"
-		}
-		cond := "json_type(j) IN ('ARRAY', 'OBJECT')"
-		if c.mode != "" {
-			cond += " AND json_type(j) = '" + c.mode + "'"
-		}
-		want := rows(`SELECT d.id, CASE WHEN json_type(j) = 'OBJECT' THEN e.key END, ` + prefix + ` || rel,
-			CASE WHEN json_type(j) = 'ARRAY' THEN CAST(e.key AS BIGINT) END, CAST(json(e.value) AS VARCHAR), CAST(json(j) AS VARCHAR)
-			FROM (SELECT id, ` + this + ` AS j FROM docs) d, LATERAL (SELECT *, regexp_replace(substring(fullkey, 2), '^\.', '') AS rel
-			FROM json_each(d.j)) e WHERE ` + cond + ` ORDER BY d.id, e.id`)
-		got := rows("SELECT i, k, p, x, CAST(json(v) AS VARCHAR), CAST(json(th) AS VARCHAR) FROM (" + res.SQL + ")")
-		if perDoc(got) != want {
-			t.Errorf("FLATTEN(%s):\n got\n%s\nwant\n%s\nDuckDB: %s", c.args, perDoc(got), want, res.SQL)
-		}
+	exec(t, `CREATE TABLE docs AS SELECT *, CAST(doc AS JSON) AS j,
+		CASE WHEN json_type(doc) = 'ARRAY' THEN CAST(doc::JSON AS VARCHAR[]) END AS items,
+		CASE WHEN json_type(doc) = 'OBJECT' THEN CAST(doc::JSON AS MAP(VARCHAR, VARCHAR)) END AS attrs FROM (VALUES
+		(1, '[1, null, "x", {"k": [2, 3]}, [4, null]]'), (2, '{"b": 1, "a": null, "c d": {"e": [5]}, "": "empty key"}'),
+		(3, '[]'), (4, '{}'), (5, '123'), (6, '"hi"'), (7, 'null'), (8, NULL), (9, '[[], {}, [[1]]]'),
+		(10, '{"a": {"b": [7, 8, {"c": 9}]}}'), (11, 'true'), (12, '[null]'),
+		(13, '{"a":{"b":{}}}'), (14, '{"a":{"b":null}}'), (15, '{"a":{"b":{"key":1,"":2}}}'),
+		(16, '[1, 2]'), (17, '{"a":1,"b":2}')) t(id, doc)`)
+	// Native lists and maps can hold nested JSON with its original spacing.
+	exec(t, `UPDATE docs SET items = ['{ "x" : [ 2 ] }', NULL], attrs = MAP {'x': '[ 1, 2 ]', 'n': NULL} WHERE id = 1`)
+	exec(t, `UPDATE docs SET attrs = MAP {'a': '{"b":{"[key]":1,"":2}}'} WHERE id = 15`)
+
+	for _, backend := range []string{"macros", "native"} {
+		t.Run(backend, func(t *testing.T) {
+			native := backend == "native"
+			if native {
+				rb := os.Getenv("IGLOO_TEST_RB_EXTENSION")
+				if rb == "" {
+					t.Skip("IGLOO_TEST_RB_EXTENSION is not set")
+				}
+				exec(t, "LOAD "+quoteString(rb))
+			}
+			for _, m := range MacrosFor(native) {
+				exec(t, m)
+			}
+			check := func(input, ref, path, mode, join, on string, outer bool) {
+				t.Helper()
+				args, rel := "input => "+input, "e.rel"
+				if path != "" {
+					args += ", path => " + quoteString(path)
+					ref = "json_extract(" + ref + ", " + quoteString("$."+path) + ")"
+					rel = quoteString(path) + " || CASE WHEN starts_with(e.rel, '[') THEN '' ELSE '.' END || e.rel"
+				}
+				cond := "json_type(d.j) IN ('ARRAY', 'OBJECT')"
+				if mode != "" {
+					args += ", mode => " + quoteString(mode)
+					if mode != "BOTH" {
+						cond = "json_type(d.j) = " + quoteString(mode)
+					}
+				}
+				refJoin, refOn := ", LATERAL", ""
+				if outer {
+					args += ", outer => true"
+					refJoin, refOn = " LEFT JOIN LATERAL", " ON true"
+				}
+				q := "select d.id as i, f.seq as s, f.key as k, f.path as p, f.index as x, f.value as v, f.this as th " +
+					"from docs d" + join + " flatten(" + args + ") f" + on
+				res, err := Translate(q, Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(res.SQL, "json_each") || !strings.Contains(res.SQL, "unnest(") {
+					t.Fatalf("expected a vectorized FLATTEN: %s", res.SQL)
+				}
+				reference := `SELECT d.id, NULL::BIGINT, CASE WHEN json_type(d.j) = 'OBJECT' THEN e.key END,
+					coalesce(` + rel + `, ''), CASE WHEN json_type(d.j) = 'ARRAY' THEN CAST(e.key AS BIGINT) END,
+					CAST(e.value AS VARCHAR), CAST(d.j AS VARCHAR)
+					FROM (SELECT id, ` + ref + ` AS j FROM docs d) d` + refJoin + ` (SELECT *,
+					regexp_replace(substring(fullkey, 2), '^\.', '') AS rel FROM json_each(d.j) WHERE ` + cond + ") e" + refOn
+				actual := "SELECT i, s, k, p, x, CAST(v AS VARCHAR), CAST(th AS VARCHAR) FROM (" + res.SQL + ")"
+				// A LEFT JOIN can reorder its matching rows. Give both sides the same
+				// explicit order there; the comma join also checks document order.
+				if on != "" {
+					actual += " ORDER BY ALL"
+					reference += " ORDER BY ALL"
+				} else {
+					reference += " ORDER BY d.id, e.id"
+				}
+				if got, want := perDoc(rowsOf(t, conn, actual)), rowsOf(t, conn, reference); got != want {
+					t.Fatalf("%s\n got\n%s\nwant\n%s\nDuckDB: %s", q, got, want, res.SQL)
+				}
+			}
+			check("d.doc", "sf_json(d.doc)", "", "", ", lateral", "", false)
+			for _, mode := range []string{"", "ARRAY", "OBJECT"} {
+				check("parse_json(d.doc)", "json(d.doc)", "", mode, ", lateral", "", false)
+			}
+			check("parse_json(d.doc)", "json(d.doc)", "a.b", "", ", lateral", "", false)
+			for _, c := range []struct{ input, reference string }{
+				{"d.doc", "sf_json(d.doc)"}, {"d.j", "d.j"}, {"parse_json(d.doc)", "json(d.doc)"},
+				{"d.items", "sf_json(d.items)"}, {"d.attrs", "sf_json(d.attrs)"},
+			} {
+				for _, path := range []string{"", "a.b"} {
+					for _, mode := range []string{"ARRAY", "OBJECT", "BOTH"} {
+						check(c.input, c.reference, path, mode, ", lateral", "", true)
+						check(c.input, c.reference, path, mode, " left join lateral", " on true", true)
+					}
+				}
+			}
+			// A value-only predicate must see the padded row. Filtering first
+			// would also manufacture a row for each nonempty list with no match.
+			run(t, conn, runCase{name: "filter after padding",
+				sql: `select d.id from docs d, lateral flatten(input => d.doc, outer => true) f
+					where f.value is null order by d.id`, want: []string{"3", "4", "5", "6", "7", "8", "11"}})
+			run(t, conn, runCase{name: "filter on a flattened object field",
+				sql: `select d.id from docs d, lateral flatten([object_construct_keep_null('items', d.items)]) g,
+					lateral flatten(input => g.value:items, outer => true) f
+					where d.id <= 4 and f.value is null order by d.id`, want: []string{"2", "3", "4"}})
+			run(t, conn, runCase{name: "left join filters the padded row",
+				sql: `select d.id, f.path from docs d left join lateral flatten(input => d.doc, outer => true) f
+					on f.value::string = 'x' where d.id in (1, 3, 16) order by d.id`, want: []string{"1|[2]", "3|NULL", "16|NULL"}})
+			run(t, conn, runCase{name: "invalid mode",
+				sql: `select f.* from table(flatten(input => [], mode => 'OTHER', outer => true)) f`, wantErr: "FLATTEN's MODE"})
+			run(t, conn, runCase{name: "partial column aliases",
+				sql:  `select f.this from (select '[]' as a) t, lateral flatten(input => t.a, outer => true) f(s)`,
+				want: []string{"[]"}})
+			run(t, conn, runCase{name: "whole row",
+				sql:  `select f from (select '[1]' as a) t, lateral flatten(input => t.a, outer => true) f`,
+				want: []string{`{"INDEX":0,"KEY":null,"PATH":"[0]","SEQ":null,"THIS":[1],"VALUE":1}`}})
+		})
 	}
 }
 
@@ -476,6 +702,100 @@ func TestLikeAnyContains(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%s: %s, want %s", v, got, want)
+		}
+	}
+}
+
+func TestArrayContainsMatchesJSON(t *testing.T) {
+	conn := session(t)
+	if _, err := conn.ExecContext(t.Context(),
+		`CREATE TABLE arrays AS SELECT id, txt, CAST(txt AS JSON) AS doc, CAST(CAST(txt AS JSON) AS VARCHAR[]) AS items
+			FROM (VALUES (1, '["red","O''Brien","",null,{"k":1},[1,2],"[broken","{broken"]'),
+			(2, '["blue","RED","null","3","true"]'), (3, NULL), (4, '[]'), (5, '[null]'),
+			(6, '[true,3]'), (7, '["{\"k\":1}","[1,2]"]')) t(id, txt)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []string{"items", "doc", "txt"} {
+		arr := "t." + col
+		call := func(needle string) string { return "array_contains(" + needle + ", " + arr + ")" }
+		old := func(needle string) string {
+			return "list_contains(CAST(sf_json(" + arr + ") AS JSON[]), to_json(" + needle + "))"
+		}
+		const from = " FROM arrays t ORDER BY t.id"
+		check := func(expr, reference string, singles, combined int) {
+			t.Helper()
+			res, err := Translate("SELECT ("+expr+") AS found"+from, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(res.SQL, "sf_array_contains_str(") != singles || strings.Count(res.SQL, "sf_array_contains_any(") != combined {
+				t.Errorf("unexpected list lookups for %s: %s", expr, res.SQL)
+			}
+			if got, want := rowsOf(t, conn, res.SQL), rowsOf(t, conn, "SELECT "+reference+from); got != want {
+				t.Errorf("%s\ngot  %s\nwant %s", expr, got, want)
+			}
+		}
+		for _, tc := range []struct {
+			needle, duck string
+			singles      int
+		}{
+			{"'red'", "'red'", 1}, {"'O''Brien'::VARIANT", "to_json('O''Brien')", 1}, {"''", "''", 1},
+			{"'true'", "'true'", 1}, {"'3'", "'3'", 1}, {"'null'", "'null'", 1},
+			{"'[broken'", "'[broken'", 0}, {"'{broken'", "'{broken'", 0}, {"'[1,2]'", "'[1,2]'", 0},
+			{`'{"k":1}'::VARIANT`, `to_json('{"k":1}')`, 0},
+			{"3", "3", 0}, {"true", "true", 0}, {"NULL::VARIANT", "to_json(NULL)", 0},
+			{"parse_json('null')", "'null'::JSON", 0}, {`parse_json('{"k":1}')`, `'{"k":1}'::JSON`, 0},
+			{"array_construct(1,2)", "json_array(1, 2)", 0},
+		} {
+			check(call(tc.needle), old(tc.duck), tc.singles, 0)
+		}
+		// Each alternative in the reference is an independent lookup. These
+		// include NULL results, tighter-binding operators and nested ORs.
+		snow := strings.NewReplacer("@r", call("'red'::variant"), "@b", call("'blue'"), "@c", call("'O''Brien'"))
+		duck := strings.NewReplacer("@r", old("'red'"), "@b", old("'blue'"), "@c", old("'O''Brien'"))
+		for _, tc := range []struct {
+			expr              string
+			singles, combined int
+		}{
+			{"@r OR @b OR @c", 0, 1}, {"(@r OR @b) OR (@c)", 0, 1},
+			{"NOT (@r OR @b)", 0, 1}, {"NOT @r OR @b", 2, 0}, {"@r OR @b IS NULL", 2, 0},
+			{"t.id > 2 AND @r OR @b", 2, 0}, {"@r OR @b AND t.id > 2", 2, 0},
+			{"t.id > 2 AND @r OR @b OR @c", 1, 1}, {"@r OR @b OR @c AND t.id > 2", 1, 1},
+			{"true IS DISTINCT FROM @r OR @b", 2, 0}, {"CASE WHEN @r OR @b THEN true ELSE false END", 0, 1},
+		} {
+			check(snow.Replace(tc.expr), duck.Replace(tc.expr), tc.singles, tc.combined)
+		}
+		check(call("'red'")+" OR array_contains('blue', T /* qualifier */ . "+strings.ToUpper(col)+")",
+			old("'red'")+" OR "+old("'blue'"), 0, 1)
+	}
+
+	// EXPLAIN shows the macro after DuckDB resolves the type of the array.
+	for _, tc := range []struct{ predicate, op string }{
+		{"array_contains('red'::variant, items)", "list_contains"},
+		{"array_contains('red', items) OR array_contains('blue'::variant, items)", "list_has_any"},
+	} {
+		res, err := Translate("SELECT id FROM arrays WHERE "+tc.predicate, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := rowsOf(t, conn, "EXPLAIN (FORMAT JSON) "+res.SQL)
+		if !strings.Contains(plan, tc.op) || strings.Contains(plan, "to_json") || strings.Contains(plan, "AS JSON") || strings.Contains(plan, "list_transform") {
+			t.Errorf("expected a native %s on items: %s", tc.op, plan)
+		}
+	}
+	run(t, conn, runCase{
+		sql: `SELECT array_contains('red'::variant, array_construct(1, true, 'red', null)),
+			array_contains('3', array_construct(3)), array_contains('true', array_construct(true)),
+			array_contains('missing', NULL), array_contains(NULL::variant, array_construct('x', NULL))`,
+		want: []string{"true|false|false|NULL|NULL"},
+	})
+	for _, expr := range []string{
+		"array_contains('red', items) OR array_contains('blue', doc)",
+		"array_contains('red', iff(random() > 0.5, items, NULL)) OR array_contains('blue', iff(random() > 0.5, items, NULL))",
+	} {
+		res, err := Translate("SELECT "+expr+" AS found FROM arrays", Options{})
+		if err != nil || strings.Contains(res.SQL, "sf_array_contains_any(") {
+			t.Fatalf("combined different or volatile targets: %s (%v)", res.SQL, err)
 		}
 	}
 }

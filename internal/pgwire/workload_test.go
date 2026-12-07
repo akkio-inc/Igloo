@@ -336,7 +336,10 @@ func TestMemoryReservations(t *testing.T) {
 	if q := lastQuery(t, cs, "ana", "SELECT 1 AS reserved"); q.Queued < 50*time.Millisecond {
 		t.Errorf("queued %s", q.Queued)
 	}
-	// Users without a reservation never wait for memory.
+	// A user without a role reservation can repeat a known small query even
+	// when all memory is reserved. A first-seen query would wait its patience.
+	mustExec(t, cs.admin, "SELECT 2")
+	mustExec(t, cs.admin, "SET statement_queued_timeout = '300ms'")
 	release, _, _ = ctl.Admit(ctx, workload.Limits{Memory: 1 << 40})
 	defer release()
 	mustExec(t, cs.admin, "SELECT 2")
@@ -368,17 +371,41 @@ func TestUnseenSlightStartsAtOnce(t *testing.T) {
 	for _, q := range []string{
 		"CREATE SCHEMA IF NOT EXISTS lake.public",
 		"CREATE TABLE lake.public.tiles AS SELECT i AS day, i * 2 AS clicks FROM range(30) r(i)",
+		"CREATE TABLE lake.public.labels AS SELECT md5(i::VARCHAR) AS label FROM range(5000) r(i)",
 		"CREATE TABLE lake.public.people AS SELECT md5(CAST(i AS VARCHAR)) AS person FROM range(300000) r(i)",
 	} {
 		mustExec(t, admin, q)
 	}
-	// Another statement nothing is known of runs.
+	const moderate = "SELECT count(DISTINCT label) FROM lake.public.labels"
+	full, _, err := ctl.Admit(ctx, workload.Limits{Memory: ctl.Budget()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, admin, "SET statement_queued_timeout = '300ms'")
+	if _, err := admin.Exec(ctx, moderate); pgCode(err) != "57014" {
+		t.Fatalf("moderate plan with all memory reserved: %v", err)
+	}
+	// EXPLAIN with a NULL parameter can fold the scan away. That gives no
+	// estimate for the actual parameter, even though a catalog table is known.
+	bound := r.admin(t, pgx.QueryExecModeExec)
+	mustExec(t, bound, "SET statement_queued_timeout = '300ms'")
+	const parameterized = "SELECT count(DISTINCT label) FROM lake.public.labels WHERE label <> $1"
+	if _, err := bound.Exec(ctx, parameterized, "x"); pgCode(err) != "57014" {
+		t.Fatalf("plan with a placeholder under pressure: %v", err)
+	}
+	const noCatalog = "SELECT count(DISTINCT i) FROM range(5000) r(i)"
+	if _, err := admin.Exec(ctx, noCatalog); pgCode(err) != "57014" {
+		t.Fatalf("first-seen plan without catalog statistics under pressure: %v", err)
+	}
+	full()
+	// The same first-seen plan can now run beside one unknown statement.
 	release, _, err := ctl.Admit(ctx, workload.Limits{Counted: true, Unseen: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
 	mustExec(t, admin, "SET statement_queued_timeout = '2s'")
+	expectRows(t, admin, moderate, "5000")
 	start := time.Now()
 	expectRows(t, admin, "SELECT CAST(sum(clicks) AS BIGINT) FROM lake.public.tiles WHERE day < 7", "42")
 	if took := time.Since(start); took > time.Second {
@@ -390,6 +417,10 @@ func TestUnseenSlightStartsAtOnce(t *testing.T) {
 	// Once the other has ended, it starts.
 	release()
 	expectRows(t, admin, "SELECT count(DISTINCT person) FROM lake.public.people", "300000")
+	expectRows(t, admin, noCatalog, "5000")
+	if got := count(t, bound, parameterized, "x"); got != 5000 {
+		t.Errorf("parameterized query once admitted: %d rows", got)
+	}
 }
 
 // TestWorkloadKeysAcrossFlattenForms runs a statement in Snowflake's dialect whose
@@ -470,6 +501,83 @@ func TestStatementShape(t *testing.T) {
 	if statementShape(`SELECT * FROM demo_x10.t`) == statementShape(`SELECT * FROM demo_x11.t`) ||
 		statementShape(`SELECT "c1" FROM t`) == statementShape(`SELECT "c2" FROM t`) {
 		t.Error("names with other digits have the same shape")
+	}
+}
+
+func TestWorkloadCreateTableAsShape(t *testing.T) {
+	for _, prefix := range []string{"CREATE TABLE ", "create temporary table if not exists ",
+		"/* header */ CREATE OR REPLACE TEMP TABLE ", "CREATE TABLE data.", `CREATE TABLE "catalog"."s.ch".`} {
+		const source = " AS SELECT value FROM source_1 LIMIT 8"
+		base := statementShape(prefix + "scratch_123" + source)
+		for _, target := range []string{"scratch_456", `"scratch.45""6"`, "result"} {
+			if statementShape(prefix+target+source) != base {
+				t.Errorf("different shape for %s%s", prefix, target)
+			}
+		}
+	}
+	for _, pair := range [][2]string{
+		{"CREATE TABLE a.t AS SELECT 1", "CREATE TABLE b.t AS SELECT 1"},
+		{"CREATE TABLE c.s.t AS SELECT 1", "CREATE TABLE d.s.t AS SELECT 1"},
+		{"CREATE TABLE t AS SELECT * FROM source_1", "CREATE TABLE u AS SELECT * FROM source_2"},
+		{"CREATE TABLE t AS SELECT * FROM t LIMIT 0", "CREATE TABLE u AS SELECT * FROM t LIMIT 5"},
+		{"CREATE TABLE t (i INTEGER)", "CREATE TABLE u (i INTEGER)"},
+		{"CREATE VIEW t AS SELECT 1", "CREATE VIEW u AS SELECT 1"},
+	} {
+		if statementShape(pair[0]) == statementShape(pair[1]) {
+			t.Errorf("same shape for %q and %q", pair[0], pair[1])
+		}
+	}
+}
+
+func TestWorkloadCreateTableAsLearnsReservation(t *testing.T) {
+	t.Parallel()
+	ctl := workload.NewController(8 << 20)
+	ctl.EstimateFromHistory(1)
+	store := audit.NewMemoryStore(100, 100)
+	r := newViewCatalog(t).replica(t, func(o *Options) {
+		o.Workload = ctl
+		o.Audit = audit.New(store, audit.Options{}, slog.New(slog.DiscardHandler))
+	})
+	conn := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, conn, "CREATE TABLE lake.public.source_data AS SELECT i, md5(i::VARCHAR) AS label FROM range(30000) r(i)")
+	reserved := make(chan int64, 2)
+	r.srv.beforeFill = func(context.Context) { reserved <- ctl.Memory().Reserved }
+	for _, tc := range []struct{ prefix, source string }{
+		{"CREATE TABLE lake.public.", " AS SELECT label FROM lake.public.source_data ORDER BY label"},
+		{"CREATE OR REPLACE TEMP TABLE ", " AS SELECT md5(i::VARCHAR) AS label FROM range(30000) r(i) ORDER BY label"},
+	} {
+		first := tc.prefix + "scratch_101" + tc.source
+		second := tc.prefix + "scratch_202" + tc.source
+		mustExec(t, conn, first)
+		mustExec(t, conn, second)
+		qs, err := store.Queries(t.Context(), audit.Viewer{All: true}, audit.Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fills []audit.Query
+		for _, q := range qs {
+			if q.Text == first || q.Text == second {
+				fills = append(fills, q)
+			}
+		}
+		if len(fills) != 2 || fills[0].Shape == "" || fills[0].Shape != fills[1].Shape || fills[0].Exact == fills[1].Exact {
+			t.Fatalf("expected one shape and two exact keys for the fills: %+v", fills)
+		}
+		for _, q := range fills {
+			if q.Resources == nil || q.Resources.MemoryAllocated <= 0 {
+				t.Errorf("missing fill profile for %q: %+v", q.Text, q.Resources)
+			}
+		}
+		if bytes, seen := ctl.Reserve("", fills[0].Shape); !seen || bytes <= 0 {
+			t.Errorf("reservation for another %s target: %d bytes, seen %t", tc.prefix, bytes, seen)
+		}
+	}
+	// The catalog fill hook observes the reservations actually in use.
+	if len(reserved) != 2 {
+		t.Fatalf("observed %d catalog fills, want 2", len(reserved))
+	}
+	if a, b := <-reserved, <-reserved; a != 0 || b <= 0 {
+		t.Errorf("bytes reserved during the two catalog fills: %d, %d", a, b)
 	}
 }
 

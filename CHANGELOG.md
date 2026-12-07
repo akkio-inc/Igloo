@@ -9,6 +9,17 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Changed
+
+- Queries that create tables from the same source query reuse memory history
+  across target names. First-time queries with modest memory estimates can
+  start together when the replica has room.
+- Snowflake `SEARCH` with literal terms avoids splitting every row into
+  tokens. String lookups with `ARRAY_CONTAINS` scan native arrays directly.
+  Compatible `OR` filters on the same column share one scan.
+- Nonrecursive `FLATTEN` with `OUTER => TRUE` expands rows in batches and
+  lets eligible queries over catalog tables reuse cached results.
+
 ## [1.0.0-rc.18] - 2026-12-07
 
 ### Changed

@@ -506,7 +506,7 @@ func TestFlattenShapes(t *testing.T) {
 		{`select g.* from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
 		{`select value:k from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
 		{`select g.val:k from tab m, lateral flatten(input => [object_construct('k', 'a')]) as g(seq, key, path, index, val, this)`, `unnest([coalesce(`, `_sf_fields`},
-		{`select g.value:k from tab m, lateral flatten(input => [object_construct('k', 'a')], outer => true) g`, `json_each`, `_sf_fields`},
+		{`select g.value:k from tab m, lateral flatten(input => [object_construct('k', 'a')], outer => true) g`, `unnest([NULL])`, `_sf_fields`},
 		{`select g.value:k from tab m, lateral flatten(input => [object_construct('k', 'a')], mode => 'OBJECT') g`, `_sf_flatten_input`, `_sf_fields`},
 		{`select g.value:k from tab m, lateral flatten(input => [object_construct(m.k, 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
 		{`select g.value:k from tab m, lateral flatten(input => [object_construct('k', 'a', 'k', 'b')]) g`, `unnest([coalesce(`, `_sf_fields`},

@@ -485,6 +485,9 @@ func castValue(x []*node, typ sqlType, try bool) *node {
 		}
 		n.json = true
 		n.semi = typ.semi()
+		if n.semi == 0 && len(x) == 1 && x[0].kind == kString {
+			n.jsonString = x[0]
+		}
 		return n
 	case classString:
 		return varcharCast(x)
@@ -710,6 +713,8 @@ func (t *translator) operators(nodes []*node) ([]*node, error) {
 	for i := 0; i < len(nodes); i++ {
 		n := nodes[i]
 		switch n.word() {
+		case "OR":
+			nodes, i = combineDisjunction(nodes, i)
 		case "MINUS":
 			nodes[i] = &node{kind: kRaw, text: "EXCEPT", pos: n.pos, end: n.end}
 		case "RLIKE", "REGEXP":

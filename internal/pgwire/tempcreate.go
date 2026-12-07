@@ -77,7 +77,8 @@ func (s *Server) runTempCreate(ctx context.Context, sess *session, c *tempCreate
 		return 0, err
 	}
 	var rows int64
-	res, err := sess.conn.QueryContext(ctx, "INSERT INTO "+into+"\n"+c.query, nil)
+	fill := "INSERT INTO " + into + "\n" + c.query
+	res, err := sess.conn.QueryContext(ctx, fill, nil)
 	if err == nil {
 		rows, err = countOf(res)
 	}
@@ -85,6 +86,7 @@ func (s *Server) runTempCreate(ctx context.Context, sess *session, c *tempCreate
 		_ = held(context.WithoutCancel(ctx), "DROP TABLE IF EXISTS "+into)
 		return 0, err
 	}
+	sess.wl.addStep(sess.wl.meter.Last(fill))
 	if c.replace {
 		if err := held(ctx, "DROP TABLE IF EXISTS temp.main."+quoteIdent(c.name), "ALTER TABLE "+into+" RENAME TO "+quoteIdent(c.name)); err != nil {
 			_ = held(context.WithoutCancel(ctx), "DROP TABLE IF EXISTS "+into)

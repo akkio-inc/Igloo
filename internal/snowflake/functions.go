@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // call is a function call being translated.
@@ -1803,7 +1804,7 @@ func regexpInstr(c *call) (*node, error) {
 }
 
 // search translates SEARCH(columns, terms [, SEARCH_MODE => mode]), with
-// the default analyzer's tokens: runs of letters and digits, in lower
+// the default analyzer's tokens: runs of Unicode letters and numbers, in lower
 // case.
 func search(c *call) (*node, error) {
 	if err := c.argc(2, 2); err != nil {
@@ -1837,6 +1838,9 @@ func search(c *call) (*node, error) {
 	} else {
 		text = c.out("CAST(", c.arg(0), " AS VARCHAR)")
 	}
+	if literal, ok := c.literal(1); ok && (mode == "OR" || mode == "PHRASE" || mode == "AND") {
+		return searchLiteral(c, text, literal, mode), nil
+	}
 	terms := c.arg(1)
 	switch mode {
 	case "OR":
@@ -1848,6 +1852,152 @@ func search(c *call) (*node, error) {
 			terms, "), ' ') || ' ')"), nil
 	}
 	return nil, unsupported("SEARCH_MODE "+quoteString(mode), "use 'OR', 'AND' or 'PHRASE'")
+}
+
+const (
+	searchCategories = `\p{L}\p{N}`
+	searchDelimiter  = "[^" + searchCategories + "]"
+	searchWords      = "[" + searchCategories + "]+"
+	tokenlessPattern = "^" + searchDelimiter + "*$"
+	// No token can contain a caret, and this regex cannot match any text.
+	noTokenAlternative = "a^"
+)
+
+func searchEmpty(c *call, text *node, mode string) *node {
+	if mode == "PHRASE" {
+		return c.out("regexp_full_match(lower(", text, "), ", quoteString(searchDelimiter+"*"), ")")
+	}
+	return c.out("constant_or_null(", strconv.FormatBool(mode == "AND"), ", ", text, ")")
+}
+
+// searchLiteral matches whole tokens in the original text. Its patterns
+// depend only on literals, so DuckDB can compile each regex once.
+func searchLiteral(c *call, text *node, literal, mode string) *node {
+	hay := c.out("lower(", text, ")")
+	build := func(alts []string) *node { return searchMatch(c, hay, alts) }
+	nonASCII := strings.ContainsFunc(literal, func(r rune) bool { return r > unicode.MaxASCII })
+	if nonASCII && mode != "AND" {
+		// RE2's letter/number tables and DuckDB's lower() can both differ
+		// from Go's Unicode version. Fold the pattern with the same tokenizer
+		// as computed terms. A tokenless phrase matches only tokenless text.
+		tokens := "sf_search_tokens(" + quoteString(literal) + ")"
+		sep := " "
+		if mode == "OR" {
+			tokens = "list_distinct(" + tokens + ")"
+			sep = "|"
+		}
+		alternative := "array_to_string(" + tokens + ", " + quoteString(sep) + ")"
+		if mode == "OR" {
+			alternative = "coalesce(nullif(" + alternative + ", ''), " + quoteString(noTokenAlternative) + ")"
+		}
+		alts := []string{alternative}
+		return markDisjunction(build(alts), c.args[0], "search", alts, build)
+	}
+
+	tokens := strings.FieldsFunc(strings.ToLower(literal), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	if mode == "PHRASE" && len(tokens) > 0 {
+		tokens = []string{strings.Join(tokens, " ")}
+	}
+	seen := make(map[string]bool, len(tokens))
+	var alts []string
+	for _, token := range tokens {
+		if !seen[token] {
+			seen[token] = true
+			alts = append(alts, quoteString(token))
+		}
+	}
+	var predicate *node
+	switch {
+	case len(alts) == 0:
+		predicate = searchEmpty(c, text, mode)
+		if !nonASCII && mode != "AND" {
+			alt := ""
+			if mode == "OR" {
+				alt = noTokenAlternative
+			}
+			return markDisjunction(predicate, c.args[0], "search", []string{quoteString(alt)}, build)
+		}
+	case mode != "AND" || len(alts) == 1:
+		predicate = build(alts)
+		if !nonASCII {
+			return markDisjunction(predicate, c.args[0], "search", alts, build)
+		}
+	default:
+		// A target expression can be volatile. Evaluate it once even when
+		// several different tokens must occur.
+		operand := hay
+		if !isColumnRef(c.args[0]) {
+			operand = raw("_sf_hay")
+		}
+		var parts []any
+		for i := range alts {
+			if i > 0 {
+				parts = append(parts, " AND ")
+			}
+			parts = append(parts, searchMatch(c, operand, alts[i:i+1]))
+		}
+		predicate = c.out("(", c.out(parts...), ")")
+		if operand != hay {
+			predicate = c.out("list_transform([", hay, "], lambda _sf_hay: ", predicate, ")[1]")
+		}
+	}
+	if nonASCII {
+		// AND needs one predicate per distinct token. Check Go's proposed
+		// tokens at bind time; when the tables disagree, extract the actual
+		// token runs and test set inclusion. Both branches evaluate text once
+		// when it is an expression.
+		exact := "sf_search_tokens(" + quoteString(literal) + ")"
+		return c.out("CASE WHEN list_sort(list_distinct(", exact, ")) = list_sort([", strings.Join(alts, ", "), "]::VARCHAR[]) THEN ",
+			predicate, " ELSE list_has_all(regexp_extract_all(", hay, ", ", quoteString(searchWords), "), ", exact, ") END")
+	}
+	return predicate
+}
+
+// Each constant SQL string holds normalized phrases. Spaces separate words
+// and pipes separate alternatives; neither can occur in a word.
+func searchMatch(c *call, hay *node, alts []string) *node {
+	phrases := alts[0]
+	if len(alts) > 1 {
+		phrases = "concat_ws('|', " + strings.Join(alts, ", ") + ")"
+	}
+	pattern := searchPattern(alts, phrases)
+	// Each phrase separator expands to a Unicode character class. Short
+	// inputs (at most 128 one-letter words in 256 bytes) fit RE2's program
+	// limit. For longer inputs DuckDB checks the actual constant pattern
+	// during planning. If it is too large, search the normalized text.
+	if len(phrases) <= 256 {
+		return c.out("regexp_matches(", hay, ", ", pattern, ")")
+	}
+	// Binding regexp_matches with an oversized constant fails even inside
+	// TRY. Compile through a lambda parameter first and fold it to NULL
+	// on failure, so even the unused match branch has a valid argument.
+	checked := "list_transform([" + pattern + "], lambda p: CASE WHEN TRY(regexp_full_match('', p)) IS NOT NULL THEN p END)[1]"
+	return c.out("CASE WHEN ", checked, " IS NOT NULL THEN regexp_matches(", hay, ", ", checked, ")",
+		" ELSE list_transform([' ' || array_to_string(regexp_extract_all(", hay, ", ", quoteString(searchWords), "), ' ') || ' '], ",
+		"lambda h: CASE WHEN h IS NOT NULL THEN len(list_filter(string_split(", phrases,
+		", '|'), lambda p: contains(h, ' ' || p || ' '))) > 0 END)[1] END")
+}
+
+// Emit a plain regex literal when all alternatives are quoted normalized
+// words and spaces (which cannot contain quotes). Unicode token expressions
+// instead need DuckDB to finish the same pattern during planning.
+func searchPattern(alts []string, phrases string) string {
+	const prefix, suffix = "(^|" + searchDelimiter + ")(", ")($|" + searchDelimiter + ")"
+	words := make([]string, len(alts))
+	for i, alt := range alts {
+		if alt[0] != '\'' {
+			// A phrase with no tokens matches only when the entire target
+			// has no tokens. This holds inside an OR of other phrases too.
+			patterns := "list_transform(string_split(" + phrases + ", '|'), lambda p: CASE WHEN p = '' THEN " +
+				quoteString(tokenlessPattern) + " ELSE replace(p, ' ', " + quoteString(searchDelimiter+"+") + ") END)"
+			return quoteString(prefix) + " || array_to_string(" + patterns + ", '|') || " + quoteString(suffix)
+		}
+		words[i] = alt[1 : len(alt)-1]
+		if words[i] == "" {
+			words[i] = tokenlessPattern
+		}
+	}
+	return quoteString(prefix + strings.ReplaceAll(strings.Join(words, "|"), " ", searchDelimiter+"+") + suffix)
 }
 
 // randomFn translates RANDOM(), a random signed 64-bit integer.
@@ -2434,6 +2584,23 @@ func arraySize(c *call) (*node, error) {
 func arrayContains(c *call) (*node, error) {
 	if err := c.argc(2, 2); err != nil {
 		return nil, err
+	}
+	if len(c.args[0]) == 1 {
+		literal := c.args[0][0]
+		if literal.jsonString != nil {
+			literal = literal.jsonString
+		}
+		if s, ok := literal.stringValue(); ok && !strings.HasPrefix(s, "{") && !strings.HasPrefix(s, "[") {
+			arr := c.arg(1)
+			single := c.out("sf_array_contains_str(", literal, ", ", arr, ")")
+			return markDisjunction(single, c.args[1], "ARRAY_CONTAINS", []string{s}, func(values []string) *node {
+				quoted := make([]string, len(values))
+				for i, value := range values {
+					quoted[i] = quoteString(value)
+				}
+				return c.out("sf_array_contains_any(CAST(["+strings.Join(quoted, ", ")+"] AS VARCHAR[]), ", arr, ")")
+			}), nil
+		}
 	}
 	return c.out("list_contains(", c.jsonList(1), ", to_json(", jsonArg(c.args[0]), "))"), nil
 }

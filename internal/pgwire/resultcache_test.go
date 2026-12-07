@@ -261,6 +261,26 @@ func TestResultCacheBeforePreparing(t *testing.T) {
 	if got := texts(t, sf, sq); !slices.Equal(got, first) || unprepared() != before+1 {
 		t.Errorf("Snowflake's dialect: %v then %v, %v answered before preparing", first, got, unprepared()-before)
 	}
+
+	t.Run("outer flatten", func(t *testing.T) {
+		mustExec(t, admin, `CREATE TABLE lake.public.documents AS SELECT * FROM (VALUES
+			(1, '[1,2]'), (2, '[]'), (3, NULL)) t(id, doc)`)
+		for _, join := range []string{
+			", lateral flatten(input => d.doc, outer => true) f",
+			" left join lateral flatten(input => d.doc, outer => true) f on true",
+		} {
+			q := "select d.id, f.path, f.value::int from lake.public.documents d" + join + " order by d.id, f.index"
+			want := []string{"1|[0]|1", "1|[1]|2", "2||NULL", "3||NULL"}
+			if first := texts(t, sf, q); !slices.Equal(first, want) {
+				t.Fatalf("%s: got %v, want %v", q, first, want)
+			}
+			hits := testutil.ToFloat64(metrics.resultCache.WithLabelValues("hit"))
+			got := texts(t, sf, q)
+			if delta := testutil.ToFloat64(metrics.resultCache.WithLabelValues("hit")) - hits; delta != 1 || !slices.Equal(got, want) {
+				t.Errorf("%s on repeat: %v with %v cache hits, want %v with one hit", q, got, delta, want)
+			}
+		}
+	})
 }
 
 // TestResultCacheDashboard measures how often a dashboard's queries are
