@@ -56,6 +56,17 @@ def settings(**kw):
 
 
 class PlanTest(unittest.TestCase):
+    def test_result_scan_is_skipped_before_sampling(self):
+        cached = shape("SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))", executions=20, tables_read=[])
+        ordinary = shape("SELECT * FROM orders")
+        results, chosen, _ = replay.plan([cached, ordinary], MAPPER, settings(), sample=1,
+                                         sample_by="executions", seed=0)
+        self.assertEqual(chosen, [ordinary])
+        self.assertEqual(cached.cls, "SELECT")
+        self.assertEqual(results[cached.id].outcome, "not replayed")
+        self.assertEqual(results[cached.id].reason, "reads an earlier statement's result (RESULT_SCAN)")
+        self.assertEqual(results[cached.id].attempts, [])
+
     def test_outcomes_before_replay(self):
         shapes = [
             shape("SELECT * FROM orders", executions=5),

@@ -43,6 +43,43 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(statements.classify("SELECT", sql, "snowflake"), "SELECT")
 
 
+class PreviousResultTest(unittest.TestCase):
+    def test_result_scan_calls(self):
+        for sql in (
+            "SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))",
+            "SELECT col FROM TABLE(RESULT_SCAN('01b23456-0000-1234-0000-000000000001'))",
+            "-- previous run\nWITH r AS (SELECT * FROM table(ReSuLt_ScAn /* offset */ (-1))) SELECT * FROM r",
+            "SELECT 1 WHERE EXISTS (SELECT * FROM TABLE(result_scan()))",
+            'SELECT * FROM TABLE("RESULT_SCAN"(-1))',
+        ):
+            with self.subTest(sql=sql):
+                self.assertTrue(statements.reads_previous_result(sql, "snowflake"))
+
+    def test_only_the_builtin_call_reads_previous_rows(self):
+        for sql in (
+            "SELECT 'result_scan(1)'",
+            "SELECT $$TABLE(RESULT_SCAN(1))$$",
+            "-- result_scan(1)\nSELECT 1 /* TABLE(RESULT_SCAN(-1)) */",
+            'SELECT "result_scan(1)" FROM events',
+            "WITH result_scan(n) AS (SELECT 1) SELECT n FROM result_scan",
+            'SELECT * FROM TABLE("result_scan"(-1))',
+            "SELECT * FROM TABLE(other_result_scan(-1))",
+            "SELECT * FROM TABLE(helpers.result_scan(-1))",
+            "SELECT * FROM helpers.result_scan(-1)",
+            "SELECT LAST_QUERY_ID()",
+        ):
+            with self.subTest(sql=sql):
+                self.assertFalse(statements.reads_previous_result(sql, "snowflake"))
+        self.assertFalse(statements.reads_previous_result("SELECT * FROM result_scan(1)", "databricks"))
+
+    def test_result_scan_in_syntax_the_parser_cannot_read(self):
+        resample = " RESAMPLE (USING ts INCREMENT BY INTERVAL '5 minutes')"
+        self.assertTrue(statements.reads_previous_result("SELECT * FROM TABLE(result_scan(-1))" + resample,
+                                                         "snowflake"))
+        self.assertFalse(statements.reads_previous_result("SELECT 'TABLE(result_scan(-1))' FROM events" + resample,
+                                                          "snowflake"))
+
+
 class TablesTest(unittest.TestCase):
     def refs(self, sql, dialect="snowflake", db="SHOP", schema="SALES"):
         return statements.tables(statements.parse(sql, dialect), dialect, db, schema)

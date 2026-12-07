@@ -32,6 +32,8 @@ def build(show_literals=False):
                        elapsed_ms_total=100000.0, execution_ms_total=90000.0, elapsed_ms_median=2000.0, rows_last=1),
         workload.Group(key="e", text="ALTER SESSION SET QUERY_TAG = 'x'", query_id="5", source_type="ALTER_SESSION",
                        database=None, schema=None, executions=20, succeeded=20, failed=0),
+        workload.Group(key="f", text="SELECT * FROM TABLE(RESULT_SCAN(-1))", query_id="6", source_type="SELECT",
+                       database=None, schema=None, executions=7, succeeded=7, failed=0),
     ]
     shapes = workload.build_shapes(groups, "snowflake")
     tables = [IglooTable("lake", "sales", "orders", "mirrored", rows=10, bytes=1000,
@@ -68,7 +70,7 @@ def build(show_literals=False):
     rep = report.build(shapes=shapes, results=results, uses=uses,
                        meta={"source": "snowflake", "history": "SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY",
                              "start": "2026-09-20T00:00:00+00:00", "end": "2026-10-20T00:00:00+00:00",
-                             "notes": ["a note"], "totals": {"executions": 183}},
+                             "notes": ["a note"], "totals": {"executions": 190}},
                        igloo_info={"version": "test", "address": "localhost:5433", "native_dialect": None,
                                    "native_dialect_error": "no such setting"},
                        settings={"generated": "2026-10-20T00:00:00+00:00", "max_groups": 20000, "digits": 10},
@@ -84,9 +86,11 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(out["translated"]["executions"], 10)
         self.assertEqual(out["failed"]["executions"], 3)
         self.assertEqual(out["no data"]["executions"], 50)
-        self.assertEqual(out["not replayed"]["executions"], 20)
-        self.assertEqual(rep["summary"]["not_replayed"], [{"reason": "other: ALTER_SESSION", "shapes": 1,
-                                                           "executions": 20}])
+        self.assertEqual(out["not replayed"]["executions"], 27)
+        self.assertEqual(rep["summary"]["not_replayed"], [
+            {"reason": "other: ALTER_SESSION", "shapes": 1, "executions": 20},
+            {"reason": "reads an earlier statement's result (RESULT_SCAN)", "shapes": 1, "executions": 7},
+        ])
         self.assertEqual(rep["summary"]["replayed_executions"], 113)
         self.assertEqual(rep["failures"][0]["class"], "conversion")
         self.assertEqual(sorted(rep["translation"]["rows"], key=lambda r: r["sqlglot"]),
@@ -120,10 +124,12 @@ class ReportTest(unittest.TestCase):
                         "## Timing", "## Most-used tables", "## Cost"):
             self.assertIn(heading, md)
         self.assertIn("| Run unchanged | 1 |", md)
+        self.assertIn("| reads an earlier statement's result (RESULT_SCAN) | 1 | 7 |", md)
         self.assertIn("(measured)", md)
         self.assertIn("(estimated)", md)
         page = report.render_html(rep)
         self.assertTrue(page.startswith("<!doctype html>"))
+        self.assertIn("reads an earlier statement&#x27;s result (RESULT_SCAN)</td>", page)
         self.assertIn("prefers-color-scheme: dark", page)
         self.assertNotIn("<script src", page)
         self.assertNotIn("http://", page.replace("http://www.w3.org", ""))

@@ -89,6 +89,8 @@ def plan(shapes, mapper: inventory.Mapper, settings: Settings, sample: int, samp
             r.outcome, r.reason = "failed on source", sqltext.first_line(sqltext.redact_message(s.source_error))
         elif s.cls in ("DDL", "other"):
             r.outcome, r.reason = "not replayed", f"{s.cls} statements are not replayed"
+        elif statements.reads_previous_result(s.text, settings.source_dialect):
+            r.outcome, r.reason = "not replayed", "reads an earlier statement's result (RESULT_SCAN)"
         elif s.cls in statements.WRITE_CLASSES and not settings.replay_writes:
             r.outcome, r.reason = "not replayed", "writes are replayed only with --replay-writes"
         elif cov.status == "source metadata":

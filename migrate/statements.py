@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ErrorLevel, UnsupportedError
+from sqlglot.tokens import TokenType
 
 from . import sqltext
 
@@ -282,6 +283,40 @@ def unsafe_functions(tree: exp.Expression) -> list[str]:
         if col.name.upper() == "NEXTVAL":
             names.append("NEXTVAL")
     return names
+
+
+def reads_previous_result(sql: str, dialect: str) -> bool:
+    """Whether replay would need rows cached by an earlier statement."""
+    if dialect != "snowflake" or "RESULT_SCAN" not in sql.upper():
+        return False
+    tree = try_parse(sql, dialect)
+    if tree is not None and not isinstance(tree, exp.Command):
+        for call in tree.find_all(exp.Anonymous):
+            name = call.this.upper() if isinstance(call.this, str) else call.name
+            if name != "RESULT_SCAN":
+                continue
+            # A schema-qualified call names a user-defined function.
+            parent = call.parent
+            if isinstance(parent, exp.Dot) and parent.expression is call:
+                continue
+            if isinstance(parent, exp.Table) and (parent.db or parent.catalog):
+                continue
+            return True
+        return False
+
+    # Replay also accepts queries the parser cannot read. Look for the
+    # table function's TABLE(RESULT_SCAN(...)) syntax in their tokens.
+    try:
+        tokens = sqltext.tokenize(sql, dialect)
+    except Exception:  # noqa: BLE001 - the tokenizer cannot read it either
+        return False
+    for table, opening, func, args in zip(tokens, tokens[1:], tokens[2:], tokens[3:]):
+        if (table.token_type == TokenType.TABLE and opening.token_type == args.token_type == TokenType.L_PAREN
+                and func.token_type in sqltext.NAMES):
+            name = func.text if func.token_type == TokenType.IDENTIFIER else func.text.upper()
+            if name == "RESULT_SCAN":
+                return True
+    return False
 
 
 def read_only_problem(sql: str, dialect: str, functions: bool = True) -> str | None:
