@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,28 @@ import (
 	"github.com/akkio-inc/igloo/internal/engine"
 	"github.com/akkio-inc/igloo/internal/icebergtest"
 )
+
+func TestViewDDLRejectsInvalidNames(t *testing.T) {
+	// An uninitialized manager makes a premature catalog or DuckDB call fail the test.
+	var mgr Manager
+	for _, invalid := range []string{"a+b", "a\x00b", "a\nb", "a\x1fb", "a\x7fb"} {
+		t.Run(strconv.Quote(invalid), func(t *testing.T) {
+			check := func(op string, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), strconv.Quote(invalid)) || !strings.Contains(err.Error(), "'+' or ASCII control characters") {
+					t.Errorf("%s: expected a name error for %q, got %v", op, invalid, err)
+				}
+			}
+			check("create view", mgr.CreateView(t.Context(), nil, "public", invalid, nil, "SELECT 1", false))
+			check("rename view", mgr.RenameView(t.Context(), "public", "old", invalid))
+			check("create in schema", mgr.CreateView(t.Context(), nil, invalid, "v", nil, "SELECT 1", false))
+			check("rename in schema", mgr.RenameView(t.Context(), invalid, "old", "v"))
+		})
+	}
+	if err := validateViewName("sales data", "résumé~"); err != nil {
+		t.Fatalf("valid quoted identifiers: %v", err)
+	}
+}
 
 func openTestManager(t *testing.T) (*icebergtest.Catalog, *catalog.Client, *engine.Engine, *Manager) {
 	t.Helper()

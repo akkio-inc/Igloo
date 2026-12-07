@@ -2,6 +2,7 @@ package catalogproxy
 
 import (
 	"encoding/json"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -83,74 +84,90 @@ func firstRowGroups(schema, spec json.RawMessage) int64 {
 	return rows
 }
 
-// withDefaults returns body, a change DuckDB asked of the catalog at rest,
-// with Igloo's default properties added to each table it creates: in the
-// create request, and in the commit that asserts the table does not exist
-// yet (DuckDB stages a create, then commits it). Properties the statement
-// set stay as they are. Any other change, or a body it cannot read, comes
-// back unchanged, as does one that already has the defaults, so a change
-// DuckDB sends again still joins the first.
-func withDefaults(rest string, body []byte) []byte {
+// preparePost refuses commits that remove schemas and adds missing defaults
+// to creates, including commits of staged creates. It preserves the original
+// bytes when no defaults are needed so retries join the original request.
+func preparePost(rest string, body []byte) ([]byte, *result) {
+	path, _, _ := strings.Cut(rest, "?")
 	switch {
 	case createTablePath.MatchString(rest):
 		var req map[string]json.RawMessage
 		if json.Unmarshal(body, &req) != nil {
-			return body
+			return body, nil
 		}
 		props := map[string]string{}
 		if raw, ok := req["properties"]; ok && json.Unmarshal(raw, &props) != nil {
-			return body
+			return body, nil
 		}
 		if !addDefaults(props, firstRowGroups(req["schema"], req["partition-spec"])) {
-			return body
+			return body, nil
 		}
-		return remarshal(body, req, "properties", props)
+		return remarshal(body, req, "properties", props), nil
 	case commitPath.MatchString(rest):
-		if strings.Contains(rest, "transactions/commit") {
+		if strings.HasSuffix(path, "/transactions/commit") {
 			var tx map[string]json.RawMessage
 			var changes []json.RawMessage
 			if json.Unmarshal(body, &tx) != nil || json.Unmarshal(tx["table-changes"], &changes) != nil {
-				return body
+				return body, nil
 			}
 			changed := false
 			for i, ch := range changes {
-				if out, ok := createDefaults(ch); ok {
+				out, refusal := prepareTableChange(ch)
+				if refusal != nil {
+					return nil, refusal
+				}
+				if out != nil {
 					changes[i], changed = out, true
 				}
 			}
 			if !changed {
-				return body
+				return body, nil
 			}
-			return remarshal(body, tx, "table-changes", changes)
+			return remarshal(body, tx, "table-changes", changes), nil
 		}
-		if out, ok := createDefaults(body); ok {
-			return out
+		if out, refusal := prepareTableChange(body); out != nil || refusal != nil {
+			return out, refusal
 		}
 	}
-	return body
+	return body, nil
 }
 
-// createDefaults adds Igloo's default properties to one table's change if
-// it creates the table, to its set-properties update or a new one. It
-// reports whether it changed anything.
-func createDefaults(change json.RawMessage) (json.RawMessage, bool) {
+// prepareTableChange returns a replacement for change, a refusal, or neither.
+func prepareTableChange(change json.RawMessage) (json.RawMessage, *result) {
 	var ch map[string]json.RawMessage
 	if json.Unmarshal(change, &ch) != nil {
-		return nil, false
+		return nil, nil
 	}
+	var updates []map[string]json.RawMessage
+	err := json.Unmarshal(ch["updates"], &updates)
+	// Old snapshots can still depend on any of the table's schemas.
+	for _, u := range updates {
+		var action string
+		if json.Unmarshal(u["action"], &action) == nil && action == "remove-schemas" {
+			return nil, errorResult(http.StatusForbidden, "ForbiddenException", RefusalMark+"schemas are not removed from live tables")
+		}
+	}
+	if err != nil {
+		return nil, nil
+	}
+	return createDefaults(change, ch, updates), nil
+}
+
+// createDefaults returns the change with missing default properties added
+// if it creates the table, or nil if the original body should be used.
+func createDefaults(change json.RawMessage, ch map[string]json.RawMessage, updates []map[string]json.RawMessage) json.RawMessage {
 	var reqs []struct {
 		Type string `json:"type"`
 	}
-	var updates []map[string]json.RawMessage
-	if json.Unmarshal(ch["requirements"], &reqs) != nil || json.Unmarshal(ch["updates"], &updates) != nil {
-		return nil, false
+	if json.Unmarshal(ch["requirements"], &reqs) != nil {
+		return nil
 	}
 	creates := false
 	for _, r := range reqs {
 		creates = creates || r.Type == "assert-create"
 	}
 	if !creates {
-		return nil, false
+		return nil
 	}
 	// The defaults go in the last set-properties update, unless one sets
 	// them already.
@@ -160,7 +177,7 @@ func createDefaults(change json.RawMessage) (json.RawMessage, bool) {
 	for i, u := range updates {
 		var action string
 		if json.Unmarshal(u["action"], &action) != nil {
-			return nil, false
+			return nil
 		}
 		switch action {
 		case "add-schema":
@@ -173,10 +190,10 @@ func createDefaults(change json.RawMessage) (json.RawMessage, bool) {
 		}
 		set := map[string]string{}
 		if raw, ok := u["updates"]; ok && json.Unmarshal(raw, &set) != nil {
-			return nil, false
+			return nil
 		}
 		if hasDefaults(set) {
-			return nil, false
+			return nil
 		}
 		last, at = set, i
 	}
@@ -187,10 +204,10 @@ func createDefaults(change json.RawMessage) (json.RawMessage, bool) {
 	addDefaults(last, firstRowGroups(schema, spec))
 	raw, err := json.Marshal(last)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	updates[at]["updates"] = raw
-	return remarshal(change, ch, "updates", updates), true
+	return remarshal(change, ch, "updates", updates)
 }
 
 // hasDefaults reports whether props sets all of Igloo's default properties.

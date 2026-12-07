@@ -7,6 +7,15 @@ import (
 	"testing"
 )
 
+func withDefaults(t *testing.T, rest string, body []byte) []byte {
+	t.Helper()
+	out, refusal := preparePost(rest, body)
+	if refusal != nil {
+		t.Fatalf("preparing %s: %s", rest, refusal.body)
+	}
+	return out
+}
+
 func TestWithDefaults(t *testing.T) {
 	const (
 		create = "v1/wh/namespaces/public/tables"
@@ -46,7 +55,7 @@ func TestWithDefaults(t *testing.T) {
 		{"a body that is not JSON", create, `{"name":`, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			out := withDefaults(c.rest, []byte(c.body))
+			out := withDefaults(t, c.rest, []byte(c.body))
 			if c.want == nil {
 				if string(out) != c.body {
 					t.Fatalf("changed:\n%s\nto\n%s", c.body, out)
@@ -58,10 +67,10 @@ func TestWithDefaults(t *testing.T) {
 			}
 			// Sent again, as DuckDB does when it gives up waiting, the
 			// change must be the same change.
-			if again := withDefaults(c.rest, []byte(c.body)); string(again) != string(out) {
+			if again := withDefaults(t, c.rest, []byte(c.body)); string(again) != string(out) {
 				t.Fatalf("not the same twice:\n%s\n%s", out, again)
 			}
-			if string(withDefaults(c.rest, out)) != string(out) {
+			if string(withDefaults(t, c.rest, out)) != string(out) {
 				t.Fatalf("defaults added twice to %s", out)
 			}
 		})
@@ -127,11 +136,11 @@ func TestFirstRowGroups(t *testing.T) {
 			map[string]string{targetFileSizeProperty: targetFileSize, rowGroupsProperty: rowGroupsAuto}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			out := withDefaults(c.rest, []byte(c.body))
+			out := withDefaults(t, c.rest, []byte(c.body))
 			if got := propertiesOf(t, c.rest, out); !equalProps(got, []map[string]string{c.props}) {
 				t.Fatalf("properties %v, want %v, in %s", got, c.props, out)
 			}
-			if string(withDefaults(c.rest, out)) != string(out) {
+			if string(withDefaults(t, c.rest, out)) != string(out) {
 				t.Fatalf("defaults added twice to %s", out)
 			}
 		})

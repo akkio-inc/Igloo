@@ -62,6 +62,9 @@ func (c *Client) SetColumnComment(ctx context.Context, schema, name, column stri
 	if text != nil {
 		doc = *text
 	}
+	if field.Doc == doc {
+		return nil
+	}
 	tx := tbl.NewTransaction()
 	err = tx.UpdateSchema(false, false).
 		UpdateColumn([]string{field.Name}, table.ColumnUpdate{Doc: iceberg.Optional[string]{Valid: true, Val: doc}}).

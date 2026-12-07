@@ -454,6 +454,9 @@ func (m *Manager) publish(extra map[key]catalog.View) {
 // creating session's connection, so names in it resolve as they do for that
 // session.
 func (m *Manager) CreateView(ctx context.Context, conn *duckdb.Conn, schema, name string, columns []string, query string, replace bool) error {
+	if err := validateViewName(schema, name); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.gen.Add(1)
@@ -522,6 +525,16 @@ func (m *Manager) CreateView(ctx context.Context, conn *duckdb.Conn, schema, nam
 	return nil
 }
 
+// validateViewName checks the identifiers the catalog must be able to round-trip.
+func validateViewName(schema, name string) error {
+	for _, part := range []string{schema, name} {
+		if strings.ContainsFunc(part, func(r rune) bool { return r == '+' || r < 0x20 || r == 0x7f }) {
+			return fmt.Errorf("schema and view names cannot contain '+' or ASCII control characters: %q", part)
+		}
+	}
+	return nil
+}
+
 // restore puts back the local copy of a view after a failed change: the
 // previous definition if there was one, otherwise nothing.
 func (m *Manager) restore(ctx context.Context, k key, schema, name string) {
@@ -579,6 +592,9 @@ func (m *Manager) TableExists(ctx context.Context, schema, name string) (bool, e
 // RenameView renames the view schema.from to to, in the same schema. Views
 // that read it by its old name fail until they are replaced, as in DuckDB.
 func (m *Manager) RenameView(ctx context.Context, schema, from, to string) error {
+	if err := validateViewName(schema, to); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.gen.Add(1)

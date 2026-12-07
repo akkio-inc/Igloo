@@ -227,7 +227,11 @@ func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want strin
 	if len(groups) == 0 {
 		return nil, nil
 	}
-	fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{BatchSize: 64 << 10}, mem)
+	props := pqarrow.ArrowReadProperties{BatchSize: 64 << 10}
+	// A delete repeats the full data file path at every position. Keep one
+	// copy per distinct path instead of expanding it for every row in a batch.
+	props.SetReadDict(pathCol, true)
+	fr, err := pqarrow.NewFileReader(rdr, props, mem)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +329,9 @@ func hasNonCanonicalChars(s, prefix string) bool {
 }
 
 func stringAt(a arrow.Array, i int) string {
+	if a.IsNull(i) {
+		return ""
+	}
 	switch c := a.(type) {
 	case *array.String:
 		return c.Value(i)
@@ -333,9 +340,7 @@ func stringAt(a arrow.Array, i int) string {
 	case *array.Binary:
 		return string(c.Value(i))
 	case *array.Dictionary:
-		if s, ok := c.Dictionary().(*array.String); ok {
-			return s.Value(c.GetValueIndex(i))
-		}
+		return stringAt(c.Dictionary(), c.GetValueIndex(i))
 	}
 	return ""
 }

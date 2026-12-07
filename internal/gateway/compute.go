@@ -325,10 +325,21 @@ func (k *Kubernetes) ShrinkTo(ctx context.Context, n, from int) (bool, error) {
 // errConflict means the Deployment's scale changed since it was read.
 var errConflict = errors.New("conflict")
 
+type scaleMetadata struct {
+	ResourceVersion string `json:"resourceVersion"`
+}
+
+type deploymentScale struct {
+	Metadata *scaleMetadata `json:"metadata,omitempty"`
+	Spec     struct {
+		Replicas int `json:"replicas"`
+	} `json:"spec"`
+}
+
 // replicas reads the Deployment's replica count and the version of its
 // scale.
 func (k *Kubernetes) replicas(ctx context.Context) (int, string, error) {
-	req, err := k.request(ctx, http.MethodGet, "")
+	req, err := k.request(ctx, http.MethodGet, nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -341,29 +352,30 @@ func (k *Kubernetes) replicas(ctx context.Context) (int, string, error) {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
 		return 0, "", fmt.Errorf("read deployment %s/%s: %s: %s", k.Namespace, k.Deployment, resp.Status, strings.TrimSpace(string(msg)))
 	}
-	var scale struct {
-		Metadata struct {
-			ResourceVersion string `json:"resourceVersion"`
-		} `json:"metadata"`
-		Spec struct {
-			Replicas int `json:"replicas"`
-		} `json:"spec"`
-	}
+	var scale deploymentScale
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&scale); err != nil {
 		return 0, "", fmt.Errorf("read deployment %s/%s: %w", k.Namespace, k.Deployment, err)
 	}
-	return scale.Spec.Replicas, scale.Metadata.ResourceVersion, nil
+	var version string
+	if scale.Metadata != nil {
+		version = scale.Metadata.ResourceVersion
+	}
+	return scale.Spec.Replicas, version, nil
 }
 
 // scale sets the Deployment's replicas; with version, only if its scale is
 // still at that version.
 func (k *Kubernetes) scale(ctx context.Context, replicas int, version string) error {
-	body := fmt.Sprintf(`{"spec":{"replicas":%d}}`, replicas)
+	var patch deploymentScale
+	patch.Spec.Replicas = replicas
 	if version != "" {
-		v, _ := json.Marshal(version)
-		body = fmt.Sprintf(`{"metadata":{"resourceVersion":%s},"spec":{"replicas":%d}}`, v, replicas)
+		patch.Metadata = &scaleMetadata{ResourceVersion: version}
 	}
-	req, err := k.request(ctx, http.MethodPatch, body)
+	body, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	req, err := k.request(ctx, http.MethodPatch, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -384,14 +396,14 @@ func (k *Kubernetes) scale(ctx context.Context, replicas int, version string) er
 }
 
 // request builds a request for the Deployment's scale subresource.
-func (k *Kubernetes) request(ctx context.Context, method, body string) (*http.Request, error) {
+func (k *Kubernetes) request(ctx context.Context, method string, body io.Reader) (*http.Request, error) {
 	// Projected service account tokens rotate; read it each time.
 	token, err := os.ReadFile(k.tokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 	u := fmt.Sprintf("%s/apis/apps/v1/namespaces/%s/deployments/%s/scale", k.base, k.Namespace, k.Deployment)
-	req, err := http.NewRequestWithContext(ctx, method, u, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
 	if err != nil {
 		return nil, err
 	}
