@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/akkio-inc/igloo/internal/audit"
@@ -69,6 +70,7 @@ const ownersTTL = 30 * time.Second
 // ownerCache keeps the owners of the catalog's objects.
 type ownerCache struct {
 	mu     lockorder.Mutex
+	gen    atomic.Uint64
 	at     time.Time
 	owners []auth.Ownership
 }
@@ -88,6 +90,7 @@ func (s *Server) objectOwners(ctx context.Context) []auth.Ownership {
 		return c.owners
 	}
 	c.owners, c.at = owners, time.Now()
+	c.gen.Add(1)
 	return owners
 }
 
@@ -95,6 +98,7 @@ func (s *Server) objectOwners(ctx context.Context) []auth.Ownership {
 func (s *Server) ownersChanged() {
 	s.ownerCache.mu.Lock()
 	s.ownerCache.at = time.Time{}
+	s.ownerCache.gen.Add(1)
 	s.ownerCache.mu.Unlock()
 }
 
@@ -452,6 +456,38 @@ func (v *catalogView) SeesTable(schema, name string) bool { return v.access.Sees
 
 func (v *catalogView) SeesConnectionTable(catalog, schema, name string) bool {
 	return v.access.seesConnectionTable(catalog, schema, name)
+}
+
+// SeesMetadata resolves the database of a native DuckDB catalog row before
+// applying its grants. Mirrored views live in the local database, while the
+// built-in reader and writer roles never cover an attached connection.
+func (v *catalogView) SeesMetadata(database, schema, table string) bool {
+	switch {
+	case strings.EqualFold(database, "system"), strings.EqualFold(database, "temp"):
+		return true
+	case strings.EqualFold(database, v.Catalog()), strings.EqualFold(database, v.s.engine.LocalDatabase()):
+		switch {
+		case schema == "", strings.EqualFold(database, v.s.engine.LocalDatabase()) && strings.EqualFold(schema, engine.HistorySchema):
+			return true
+		case table == "":
+			return strings.EqualFold(schema, "main") || v.access.seesSchema(schema, nil)
+		default:
+			return v.SeesTable(schema, table)
+		}
+	case table != "":
+		return v.SeesConnectionTable(database, schema, table)
+	case v.access.admin:
+		return true
+	case v.access.privs != nil:
+		// A table grant makes its parent schema and database discoverable.
+		for _, g := range v.access.privs.Grants {
+			if g.Privilege == auth.PrivilegeSelect && strings.EqualFold(g.Object.Catalog, database) &&
+				(schema == "" || g.Object.IsConnection() || strings.EqualFold(g.Object.Schema, schema)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Metadata returns the schemas, tables and views the user may see: the

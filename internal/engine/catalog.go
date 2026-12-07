@@ -40,6 +40,9 @@ type CatalogSource interface {
 	// see the table schema.name of the connection catalog.
 	SeesTable(schema, name string) bool
 	SeesConnectionTable(catalog, schema, name string) bool
+	// SeesMetadata checks a DuckDB catalog row. An empty table names the
+	// schema itself, and an empty schema names the database itself.
+	SeesMetadata(database, schema, table string) bool
 }
 
 // CatalogViewer works out the CatalogSource of a statement prepared with
@@ -79,6 +82,10 @@ var catalogViews = map[string]string{
 // HistorySchema.
 func InformationSchemaView(name string) string { return "information_schema_" + name }
 
+// NativeInformationSchemaView has DuckDB's original column layout while
+// enforcing the same visibility as the enriched information_schema views.
+func NativeInformationSchemaView(name string) string { return "native_information_schema_" + name }
+
 // CatalogViews names the views registerCatalog defines in HistorySchema.
 func CatalogViews() []string {
 	names := make([]string, 0, len(catalogViews))
@@ -113,6 +120,19 @@ func (e *Engine) registerCatalog(ctx context.Context) error {
 
 	t, err := newHistoryTypes()
 	if err != nil {
+		return err
+	}
+	boolean, err := duckdb.NewTypeInfo(duckdb.TYPE_BOOLEAN)
+	if err != nil {
+		return err
+	}
+	if err := duckdb.RegisterScalarUDF(conn, "igloo_metadata_visible", &metadataVisible{
+		engine: e,
+		config: duckdb.ScalarFuncConfig{
+			InputTypeInfos: []duckdb.TypeInfo{t.varchar, t.varchar, t.varchar},
+			ResultTypeInfo: boolean, Volatile: true,
+		},
+	}); err != nil {
 		return err
 	}
 	integer, err := duckdb.NewTypeInfo(duckdb.TYPE_INTEGER)
@@ -189,6 +209,18 @@ func (e *Engine) registerCatalog(ctx context.Context) error {
 	for view, fn := range catalogViews {
 		stmts = append(stmts, "CREATE OR REPLACE VIEW "+schema+"."+ident(view)+" AS SELECT * FROM system.main."+fn+"()")
 	}
+	for _, v := range []struct{ name, key string }{
+		{"schemata", "catalog_name, schema_name, ''"},
+		{"tables", "table_catalog, table_schema, table_name"},
+		{"columns", "table_catalog, table_schema, table_name"},
+	} {
+		stmt := "CREATE OR REPLACE VIEW " + schema + "." + ident(NativeInformationSchemaView(v.name)) +
+			" AS SELECT * FROM system.information_schema." + v.name + " WHERE system.main.igloo_metadata_visible(" + v.key + ")"
+		if v.name == "columns" {
+			stmt += ` AND NOT column_name ILIKE '\_igloo\_id\_%' ESCAPE '\'`
+		}
+		stmts = append(stmts, stmt)
+	}
 	// information_schema.schemata and information_schema.tables with the
 	// owners, comments and sizes DuckDB does not know of, and the columns
 	// Snowflake has for them; queries of those views read these instead.
@@ -197,15 +229,16 @@ func (e *Engine) registerCatalog(ctx context.Context) error {
 	stmts = append(stmts,
 		"CREATE OR REPLACE VIEW "+schema+"."+ident(InformationSchemaView("schemata"))+` AS
 			SELECT s.* REPLACE (coalesce(o.schema_owner, s.schema_owner) AS schema_owner), o.comment
-			FROM system.information_schema.schemata s
+			FROM `+schema+"."+ident(NativeInformationSchemaView("schemata"))+` s
 			LEFT JOIN system.main.igloo_schemata() o ON o.catalog_name = s.catalog_name AND o.schema_name = s.schema_name`,
 		"CREATE OR REPLACE VIEW "+schema+"."+ident(InformationSchemaView("tables"))+` AS
 			SELECT t.* REPLACE (coalesce(o.comment, t.TABLE_COMMENT) AS TABLE_COMMENT),
 				o.table_owner, o.comment, o.row_count, o.bytes, o.last_altered, o.clustering_key,
 				'NO' AS is_transient, CASE WHEN t.table_type = 'LOCAL TEMPORARY' THEN 'YES' ELSE 'NO' END AS is_temporary
-			FROM system.information_schema.tables t
+			FROM `+schema+"."+ident(NativeInformationSchemaView("tables"))+` t
 			LEFT JOIN system.main.igloo_tables() o ON o.table_schema = t.table_schema AND o.table_name = t.table_name
-				AND (o.table_catalog = t.table_catalog OR t.table_type = 'VIEW' AND t.table_catalog = `+literal(e.local)+`)`,
+				AND (o.table_catalog = t.table_catalog OR t.table_type = 'VIEW' AND t.table_catalog = `+literal(e.local)+`
+					AND o.table_type IN ('VIEW', 'EXTERNAL TABLE'))`,
 		// Snowflake's information_schema.functions, of the macros admins
 		// create (not the session's own, such as the Snowflake dialect's),
 		// and information_schema.procedures, which Igloo has none of.
@@ -217,7 +250,8 @@ func (e *Engine) registerCatalog(ctx context.Context) error {
 				'NO' AS is_secure, 'NO' AS is_external, NULL::TIMESTAMPTZ AS created, NULL::TIMESTAMPTZ AS last_altered,
 				coalesce(comment, description) AS comment
 			FROM system.main.duckdb_functions()
-			WHERE function_type IN ('macro', 'table_macro') AND NOT internal AND database_name <> 'temp'`,
+			WHERE function_type IN ('macro', 'table_macro') AND NOT internal AND database_name <> 'temp'
+				AND system.main.igloo_metadata_visible(database_name, schema_name, function_name)`,
 		"CREATE OR REPLACE VIEW "+schema+"."+ident(InformationSchemaView("procedures"))+` AS
 			SELECT NULL::VARCHAR AS procedure_catalog, NULL::VARCHAR AS procedure_schema, NULL::VARCHAR AS procedure_name,
 				NULL::VARCHAR AS procedure_owner, NULL::VARCHAR AS argument_signature, NULL::VARCHAR AS data_type,
@@ -230,6 +264,39 @@ func (e *Engine) registerCatalog(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// metadataVisible filters DuckDB's own catalog rows, including ones missing
+// from the Iceberg metadata snapshot. A prepared statement retains its session
+// and obtains current visibility when it executes. Each vector shares one
+// grant snapshot across its rows.
+type metadataVisible struct {
+	engine *Engine
+	config duckdb.ScalarFuncConfig
+}
+
+func (f *metadataVisible) Config() duckdb.ScalarFuncConfig { return f.config }
+
+func (f *metadataVisible) Executor() duckdb.ScalarFuncExecutor {
+	return duckdb.ScalarFuncExecutor{
+		ScalarBinder: func(ctx context.Context, _ []duckdb.ScalarUDFArg) (context.Context, error) {
+			return context.WithoutCancel(ctx), nil
+		},
+		ChunkContextExecutor: func(ctx context.Context, chunk *duckdb.ChunkIteratorState) error {
+			src, ok := f.engine.catalogSource(ctx)()
+			for row, err := range chunk.Rows() {
+				if err != nil {
+					return err
+				}
+				visible := ok && src.SeesMetadata((*row.GetValuePtr(0)).(string),
+					(*row.GetValuePtr(1)).(string), (*row.GetValuePtr(2)).(string))
+				if err := row.SetResult(visible); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
 }
 
 // ownerOf returns o's owner and its type, NULL for none.
