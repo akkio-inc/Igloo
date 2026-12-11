@@ -20,14 +20,24 @@ const groups = [
 				href: '/docs/sql/#clones',
 			},
 			{
+				title: 'Snowflake SQL',
+				text: 'Set the session dialect to Snowflake to run existing queries, views and dbt models that use FLATTEN or QUALIFY.',
+				href: '/docs/snowflake-sql/',
+			},
+			{
 				title: 'Media analytics',
 				text: 'HLL and theta sketches for deduplicated reach and audience overlap; geometry and H3 functions for DMA, zip code and store-radius reporting.',
 				href: '/docs/media-analytics/',
 			},
 			{
-				title: 'Connections to other databases',
-				text: 'Query PostgreSQL, MySQL and Snowflake databases in place, read-only, and join them with Iceberg tables.',
-				href: '/docs/federation/',
+				title: 'ML & forecasting in SQL',
+				text: 'Train XGBoost models or gradient-boosted trees, group rows with e-means clustering, and forecast time series with the Chronos and TimesFM foundation models.',
+				href: '/docs/ml-functions/',
+			},
+			{
+				title: 'AI functions',
+				text: 'Use AI_COMPLETE to generate text, AI_FILTER to filter rows and decision models to score choices. Igloo checks cost caps before calling your provider and caches the answers.',
+				href: '/docs/ai-functions/',
 			},
 		],
 	},
@@ -55,6 +65,11 @@ const groups = [
 				text: "For GDPR and CCPA requests: one statement deletes a person's rows from every table whose columns are tagged with their identifiers.",
 				href: '/docs/privacy/',
 			},
+			{
+				title: 'Clean rooms',
+				text: 'Measure audience overlap with SQL templates each contributor approves. Results include only aggregates that meet the minimum group size.',
+				href: '/docs/clean-rooms/',
+			},
 		],
 	},
 	{
@@ -63,7 +78,7 @@ const groups = [
 		items: [
 			{
 				title: 'Loading and scheduling',
-				text: 'COPY INTO, pipes that load new files as they land, tasks on a cron or interval schedule, and materialized views.',
+				text: 'Use COPY INTO to load batches or let pipes pick up new files. Schedule tasks with cron or at fixed intervals. Materialized views and dynamic tables use incremental refresh when the query allows it.',
 				href: '/docs/loading/',
 			},
 			{
@@ -75,6 +90,11 @@ const groups = [
 				title: 'Delta Sharing',
 				text: "Share tables with clients and partners through the open protocol, and query partners' shares as external tables.",
 				href: '/docs/sharing/',
+			},
+			{
+				title: 'Connections to other databases',
+				text: 'Join Igloo’s Iceberg tables with data from PostgreSQL, MySQL, Snowflake and external Iceberg REST catalogs through read-only connections.',
+				href: '/docs/federation/',
 			},
 			{
 				title: 'Other engines',

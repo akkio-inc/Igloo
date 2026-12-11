@@ -8,21 +8,21 @@ const results = [
 		scale: 'Scale factor 10 (10 GB)',
 		machine: 'One 16-core machine',
 		faster: '4.3–6.8×',
-		cheaper: '26–35×',
+		cheaper: '24–32×',
 		against: 'than a Snowflake X-Small (Gen1 or Gen2) or Databricks SQL Serverless 2X-Small warehouse',
 	},
 	{
 		scale: 'Scale factor 100',
 		machine: 'The same machine',
 		faster: '2.2–3.2×',
-		cheaper: '10–16×',
+		cheaper: '10–15×',
 		against: 'than those warehouses',
 	},
 	{
 		scale: 'Scale factor 100',
 		machine: 'A 64-core machine',
-		faster: '2.4–3.2×',
-		cheaper: '59–69×',
+		faster: '2.8–3.6×',
+		cheaper: '65–77×',
 		against: 'than their X-Large sizes',
 	},
 ];
@@ -34,8 +34,8 @@ const results = [
 			<span class="eyebrow">Benchmark</span>
 			<h2 id="bench-title">Price-performance on TPC-H</h2>
 			<p>
-				The 22 TPC-H queries with tables in Amazon S3, against Snowflake and Databricks on the same data and queries:
-				speed, and cost per query at list prices. The margins vary with scale and size.
+				Igloo, Snowflake and Databricks ran the same 22 TPC-H queries on data stored in Amazon S3.
+				These figures compare warm run times and costs at list prices. Igloo’s cost includes the machine and its disk.
 			</p>
 		</div>
 		<div class="results">
