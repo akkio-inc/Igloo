@@ -144,12 +144,15 @@ pass for each cloud.
 
 ## Operating
 
-- **Secrets the chart generates** (admin password, catalog encryption key,
-  erasure key, bundled PostgreSQL password, bundled object store keys) are stored in the
-  Secret named after the release (`igloo`), are reused on every upgrade, and are
-  kept by `helm uninstall` (`helm.sh/resource-policy: keep`), as are the
-  PersistentVolumeClaims, so reinstalling finds the data again. To remove
-  everything:
+- **Secrets the chart generates** go in the Secret named after the release
+  (`igloo`). It holds the admin password, catalog encryption key, erasure
+  key and credentials for bundled PostgreSQL and object storage when used.
+  With `workers.enabled: true`, the chart generates `worker-secret`. Each
+  compute pool with workers gets its own `worker-secret-<pool>`. Supplying
+  an existing Secret for the release's workers or a pool's workers skips
+  generation of that key. Upgrades reuse the keys. `helm uninstall` keeps
+  the Secret (`helm.sh/resource-policy: keep`) and PersistentVolumeClaims
+  so a reinstall finds the data. To remove everything, run
   `kubectl -n igloo delete secret igloo && kubectl -n igloo delete pvc -l app.kubernetes.io/instance=igloo`.
   Never change the catalog encryption key once the catalog holds data.
 - **Values from `existingSecret`** always win over inline values. Pods do not
@@ -211,16 +214,20 @@ pass for each cloud.
 - **Scaling**: `replicaCount`, or `autoscaling.enabled` for a CPU-based HPA,
   and `scaleToZero.enabled` to stop igloo pods when idle (see
   [below](#scale-to-zero)). Replicas prefer different nodes.
-  `podDisruptionBudget` keeps `minAvailable` pods during node drains; disable
-  it with a single replica.
+  The chart creates a PodDisruptionBudget only when enabled and the effective
+  replica count exceeds one. It uses the scale-to-zero wake count, the
+  autoscaler's minimum, or `replicaCount`, whichever applies.
+  `podDisruptionBudget.minAvailable` sets how many pods a drain must leave.
 - **Metrics**: Prometheus metrics at `:8080/metrics` through the
   `<release>-metrics` ClusterIP Service (never through the SQL Service), and
   the scale-to-zero gateway's through `<release>-gateway-metrics`;
   `metrics.serviceMonitor.enabled=true` creates a ServiceMonitor for both.
-- **NetworkPolicy** (on by default) restricts ingress only: Lakekeeper accepts
-  igloo pods; the bundled PostgreSQL and object store accept igloo and
-  Lakekeeper pods; igloo pods accept the SQL, console, Flight SQL, Iceberg REST
-  and metrics ports (narrow them with `networkPolicy.sqlFrom` / `metricsFrom`).
+- **NetworkPolicy** (on by default) restricts ingress. Lakekeeper accepts
+  igloo pods. Bundled PostgreSQL accepts igloo and Lakekeeper pods. The
+  bundled object store also admits regular and large workers, including
+  each compute pool's workers. Igloo pods accept the SQL, console, Flight
+  SQL, Iceberg REST and metrics ports (narrow them with
+  `networkPolicy.sqlFrom` / `metricsFrom`).
   Engines in the cluster that use the bundled object store with the
   credentials the Iceberg REST catalog hands them need
   `networkPolicy.objectStorageFrom`. With scale to zero, those ports apply to
@@ -241,9 +248,10 @@ pass for each cloud.
   engines' pods.
 - **Security**: every pod runs as non-root with a read-only root filesystem,
   all capabilities dropped and the `RuntimeDefault` seccomp profile, which
-  satisfies the `restricted` Pod Security Standard. Service account tokens are
-  not mounted, except in the scale-to-zero gateway, which may only change the
-  igloo Deployment's replica count.
+  satisfies the `restricted` Pod Security Standard. The scale-to-zero gateway
+  mounts a service account token to scale its igloo Deployment and stop its
+  workers. With `workers.enabled: true` (the default), igloo pods also mount
+  a token for the Role that reads and changes worker replica counts.
 - **One database for both**: Igloo keeps its users in schema `igloo_auth`,
   Lakekeeper its catalog in schema `public`. Lakekeeper's tables are
   unqualified, so the chart also pins its `search_path` to `public`
@@ -251,9 +259,11 @@ pass for each cloud.
   another schema could redirect them. If a connection pooler rejects startup
   options, override `PGOPTIONS` in `catalog.extraEnv`; just avoid naming the
   role `igloo_auth`.
-- **GitOps tools that render with `helm template`** (Argo CD) cannot read the
-  live Secret, so generated values would change on every sync: set
-  `admin.existingSecret` and `catalog.encryptionKey.existingSecret` there.
+- **GitOps tools that render with `helm template`** (such as Argo CD)
+  cannot read the live Secret, so generated keys change on each sync.
+  Supply `admin.existingSecret`, `catalog.encryptionKey.existingSecret`,
+  `erasure.existingSecret` and, when using workers, `workers.existingSecret`.
+  Set `workers.existingSecret` separately in each compute pool with workers.
 - `helm test igloo` logs in through the SQL Service with psql.
 
 ## Scale to zero
@@ -336,8 +346,8 @@ other clients   ──> Service igloo ──────────────
   `admin`, storage, databases, TLS, `console`, `networkPolicy`, `service`,
   `duckdb`, `resources`, scheduling and the rest. `extraEnv` adds to the
   release's. Pools can set `replicaCount`, `pricePerHour`, `resources`,
-  `duckdb`, `statementTimeout`, `maxConnections`, `extraEnv`, `podLabels`,
-  `podAnnotations`, `nodeSelector`, `tolerations`, `affinity`,
+  `duckdb`, `cacheVolume`, `workers`, `statementTimeout`, `maxConnections`,
+  `extraEnv`, `podLabels`, `podAnnotations`, `nodeSelector`, `tolerations`, `affinity`,
   `topologySpreadConstraints`, `priorityClassName`, `service` and
   `scaleToZero`.
 - Pods know their pool from `IGLOO_POOL`, and record it with every
@@ -369,13 +379,15 @@ igloo pods ──TLS, port 7433──> Service igloo-workers (headless) ──> 
 - Give workers their own node pool with a minimum size of zero
   (`workers.nodeSelector`, `workers.tolerations`), so idle workers cost
   nothing; by default they prefer one per node.
-- Workers use the igloo pods' service account (and so their cloud identity
-  for object storage) without a Kubernetes API token. The igloo pods get a
-  token, for a Role that may only get and patch the workers' `scale`
-  subresource.
+- Workers default to the igloo pods' service account and cloud identity
+  for object storage. Set `workers.serviceAccount.create` or
+  `workers.serviceAccount.name` for a dedicated account, as the AWS, GCP
+  and Azure OpenTofu modules do. Worker pods run without a Kubernetes API
+  token. Igloo pods get one to read and patch the workers' `scale` subresource.
 - Igloo pods and workers authenticate each other with the worker secret
-  (generated and kept, or `workers.existingSecret`); the NetworkPolicy also
-  admits only igloo pods to the task port. Port 8080 serves health checks
+  (generated and kept, or `workers.existingSecret`). The NetworkPolicy
+  admits the pool's igloo pods to the task port, and its regular and large
+  workers when local exchanges are enabled. Port 8080 serves health checks
   and metrics through `<fullname>-workers-metrics`, which the ServiceMonitor
   scrapes too; the NetworkPolicy admits pods of the namespace to it, or
   `networkPolicy.metricsFrom` if set.
@@ -425,10 +437,11 @@ workers:
 ```
 
 - It runs `igloo worker` from the same image, with the workers' secret,
-  storage settings and exchanges, and its own resources, volumes,
-  scheduling, labels and grace period (nothing of `workers.*` but those is
-  taken). It starts at zero pods; igloo starts it when it picks it and
-  stops it when idle, as it does the other workers.
+  storage settings and exchanges. It has its own resources, volumes,
+  scheduling and grace period. `workers.large.podLabels` and
+  `workers.large.podAnnotations` merge over `workers.podLabels` and
+  `workers.podAnnotations`, overriding matching keys. It starts at zero
+  pods. Igloo starts it when it picks it and stops it when idle.
 - The chart adds its headless Service, metrics Service, a Role that lets
   igloo pods scale only it, and a NetworkPolicy like the workers'. The
   igloo pods get `IGLOO_LARGE_WORKER` (`<fullname>-workers-large:7433`),
@@ -548,28 +561,34 @@ workers:
 | `workers.startTimeout` | `3m` | `IGLOO_WORKER_START_TIMEOUT`: how long a statement waits for workers to start |
 | `workers.exchanges` | `auto` | `IGLOO_EXCHANGES`: where workers exchange rows: `object` storage, `local` disks, or `auto`, their disks where each has 1 GiB of room and `object` otherwise, or with a spill volume of medium `Memory`; unless `object`, workers may reach each other's task port and the spill volume is split 60% spill, 30% exchanges ([docs](../../../docs/distributed-execution.md#exchanges-on-workers-disks)) |
 | `workers.writes` | `auto` | `IGLOO_WORKER_WRITES`: whether workers write a table's files for statements that fill it from a query, under a directory of the statement's, which igloo pods commit after checking each file ([docs](../../../docs/distributed-execution.md#workers-writing-tables)); `auto` is on where workers hold nothing of the igloo pods' right to write the warehouse: an account or keys of their own (the next two rows), and no key they share, as the bundled store's; `true` or `false` otherwise |
-| `workers.serviceAccount.create` / `name` / `annotations` | `false` / `<fullname>-worker` / `{}` | The workers' own service account, whose cloud identity should read the warehouse and write only `_igloo_shuffle/`, and `igloo-write-*` directories under tables' locations unless `storage.s3.stsRoleArn` is set; the OpenTofu modules make it. Without `create` or `name`, workers use the igloo pods' account, with its right to write the whole warehouse |
+| `workers.serviceAccount.create` / `name` / `annotations` | `false` / `<fullname>-worker` / `{}` | Give the worker account read access to the warehouse and write access to <code>_igloo_shuffle/</code>. Allow writes to `igloo-write-*` directories under tables unless `storage.s3.stsRoleArn` is set. The OpenTofu modules configure a dedicated account. Without `create` or `name`, workers share the igloo pods' account and its warehouse write access. |
 | `workers.storage.s3.existingSecret`, `gcs`, `azure` | `""` | Static keys for workers in place of `storage.*.existingSecret`, for the same reason |
 | `workers.existingSecret` | `""` | Secret with key `secret` (32+ characters) for `IGLOO_WORKER_SECRET`; generated and kept when empty |
 | `workers.duckdb.memoryLimit`, `threads` | `""`, `null` | As `duckdb.*`, from `workers.resources`; null threads: four per core |
-| `workers.duckdb.spillVolume.sizeLimit` / `medium` | `100Gi` / `""` | Workers' spill `emptyDir`; `IGLOO_DUCKDB_MAX_TEMP_SIZE` is 90% of it |
+| `workers.duckdb.spillVolume.sizeLimit` / `medium` | `100Gi` / `""` | On disk, `workers.exchanges: auto` (the default) and `local` set `IGLOO_DUCKDB_MAX_TEMP_SIZE` to 60% of the limit and `IGLOO_EXCHANGE_MAX_SIZE` to 30%. Object exchanges use 90% for spill, including when `auto` selects object storage for `medium: Memory`. |
 | `workers.cacheVolume.sizeLimit` | `50Gi` | Workers' read cache `emptyDir`; the cache may use 90% of it, and at most half of the disk's free space |
 | `workers.resources` | requests `4` CPU / `16Gi`, limit `16Gi` | Worker container |
 | `workers.podLabels`, `podAnnotations`, `nodeSelector`, `tolerations` | | Worker pods |
 | `workers.affinity` | `{}` | Empty: prefer one worker per node |
 | `workers.terminationGracePeriodSeconds` | `125` | A stopping worker takes no more tasks, finishes those running and serves the exchange files on its disk until the statements reading them end, for up to 110s, as when a Spot node is drained before it is reclaimed |
-| `workers.pricePerHour` | `0` | `IGLOO_WORKER_PRICE_PER_HOUR`: what one worker's machine costs an hour, for auto mode's estimates; `0` is unknown |
+| `workers.pricePerHour` | 0 | Hourly price for one worker (`IGLOO_WORKER_PRICE_PER_HOUR`). At 0, Igloo uses its built-in list price for a known machine. |
+| `workers.instanceType` | `""` | Worker machine type for the price lookup (`IGLOO_WORKER_INSTANCE_TYPE`) |
+| `workers.spot` | `false` | Use Spot pricing for the worker machine (`IGLOO_WORKER_SPOT`) |
+| `workers.region` | `""` | Cloud region for regular and large worker prices (`IGLOO_CLOUD_REGION`) |
 | `workers.large.enabled` | `false` | [A large worker](#a-large-worker): `<fullname>-workers-large`, one pod; needs `workers.enabled` |
-| `workers.large.pricePerHour` | `0` | `IGLOO_LARGE_WORKER_PRICE_PER_HOUR`: what the large worker's machine costs an hour |
+| `workers.large.pricePerHour` | 0 | Hourly price for the large worker (`IGLOO_LARGE_WORKER_PRICE_PER_HOUR`). At 0, Igloo looks up its machine in the same table. |
+| `workers.large.instanceType` | `""` | Large worker machine type for the price lookup (`IGLOO_LARGE_WORKER_INSTANCE_TYPE`) |
+| `workers.large.spot` | `false` | Use Spot pricing for the large worker (`IGLOO_LARGE_WORKER_SPOT`) |
 | `workers.large.resources` | requests `60` CPU / `448Gi`, limit `448Gi` | Large worker container; `requests.cpu` gives `IGLOO_LARGE_WORKER_CORES` |
 | `workers.large.duckdb.memoryLimit`, `threads`, `spillVolume` | `""`, `null`, `1000Gi` | As `workers.duckdb.*`; the memory limit is also `IGLOO_LARGE_WORKER_MEMORY` |
 | `workers.large.cacheVolume.sizeLimit` | `500Gi` | Large worker's read cache `emptyDir` |
-| `workers.large.podLabels`, `podAnnotations`, `nodeSelector`, `tolerations`, `affinity`, `terminationGracePeriodSeconds` | | Large worker pod; its own, not the workers' |
+| `workers.large.podLabels`, `workers.large.podAnnotations` | `{}` | Merge over `workers.podLabels` and `workers.podAnnotations`. Large worker values win on matching keys. |
+| `workers.large.nodeSelector`, `tolerations`, `affinity`, `terminationGracePeriodSeconds` | | The large worker's own scheduling settings and shutdown grace period |
 | `metrics.serviceMonitor.enabled` | `false` | Needs the Prometheus Operator CRDs |
 | `metrics.serviceMonitor.interval`, `scrapeTimeout`, `labels` | `30s`, `""`, `{}` | |
 | `networkPolicy.enabled` | `true` | Ingress policies described above |
 | `networkPolicy.sqlFrom`, `networkPolicy.metricsFrom` | `[]` | NetworkPolicy peers for the SQL, console, Flight SQL and Iceberg REST ports (5432, 8443, 31337, 8181) and for 8080; empty: everyone |
-| `networkPolicy.objectStorageFrom` | `[]` | NetworkPolicy peers, besides igloo and Lakekeeper, for the bundled object store: engines using the Iceberg REST catalog's credentials; empty: none |
+| `networkPolicy.objectStorageFrom` | `[]` | Additional peers allowed to reach the bundled object store, such as engines using Iceberg REST catalog credentials. The policy already admits igloo, Lakekeeper, and regular and large worker pods across the release's compute pools. |
 | `catalog.image.repository` / `tag` / `pullPolicy` | `quay.io/lakekeeper/catalog` / `v0.15.1` / `IfNotPresent` | |
 | `catalog.replicaCount` | `1` | Lakekeeper pods (a PodDisruptionBudget is added above 1) |
 | `catalog.warehouse` | `igloo` | `IGLOO_CATALOG_WAREHOUSE` |

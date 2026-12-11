@@ -29,10 +29,12 @@ X-Small and Small, 64 from Medium up.
 - **Efficient by design.** Queries run on an embedded
   [DuckDB](https://duckdb.org/), and most analytical workloads fit on one
   machine. You pay for your own machines and storage, with no credits to buy.
-- **AI and forecasting in SQL.** [Forecasts](docs/ml-functions.md#foundation-models)
-  on Amazon's Chronos and Google's TimesFM run inside Igloo, with no model
-  to train and no data leaving, and [AI functions](docs/ai-functions.md)
-  call the model provider you choose, priced and capped before they run.
+- **AI and forecasting in SQL.** [Train models](docs/ml-functions.md) with
+  XGBoost, gradient-boosted trees, e-means clustering, neural nets,
+  principal component analysis (PCA) and matrix factorization. Training and
+  [zero-shot forecasts with Chronos and TimesFM](docs/ml-functions.md#foundation-models)
+  keep data inside Igloo. [AI functions](docs/ai-functions.md) call your own
+  provider, with prices and caps checked before each call.
 - **Know what runs before you move.** A [migration report](docs/migrating.md)
   replays your Snowflake or Databricks query history on Igloo and shows what
   runs, whether the answers match, and what it would cost.
@@ -131,7 +133,9 @@ the official TPC-H answers.
   ```
 - **Users, roles and grants**: SCRAM-SHA-256 passwords, built-in roles for
   the whole warehouse, and custom roles with grants on schemas and tables,
-  all managed in SQL.
+  all managed in SQL. `information_schema`, `pg_catalog` and the web console
+  show only the schemas, tables, views and columns each user's grants and
+  clean-room rules let them see.
 
   ```sql
   CREATE USER ana WITH PASSWORD 'a-long-password' ROLE writer;  -- admin, writer, reader or none
@@ -179,11 +183,11 @@ the official TPC-H answers.
   GRANT SELECT ON SHARE acme_reporting TO RECIPIENT acme;
   CREATE EXTERNAL TABLE partners.viewership FROM SHARE tvco_ads.tv.viewing.daily;
   ```
-- **[Connections to other databases](docs/federation.md)**: query
-  PostgreSQL, MySQL and Snowflake databases in place, read-only, and join
-  them with Iceberg tables, with filters pushed down to them and their
-  tables governed by the same grants and policies, or copy them into
-  Iceberg tables with `CREATE TABLE AS`.
+- **[Connections to other databases](docs/federation.md)** read PostgreSQL,
+  MySQL and Snowflake in place with filter pushdown, and read tables from
+  external Iceberg REST catalogs (`TYPE iceberg`). All four are read-only
+  and use Igloo's grants and policies. Join their tables with Igloo's or
+  copy them into Iceberg with `CREATE TABLE AS`.
 
   ```sql
   CREATE CONNECTION crm TYPE postgres WITH (host 'crm.example.com', database 'crm', user 'igloo_ro', password '...');
@@ -232,12 +236,13 @@ the official TPC-H answers.
   ALTER TABLE marts.daily_spend OWNER TO analytics_eng;
   SELECT upstream_name, last_seen, last_job FROM igloo.lineage WHERE downstream_name = 'daily_spend';
   ```
-- **[Loading and scheduling](docs/loading.md)** with nothing else to run:
-  `COPY INTO` loads CSV, TSV, Parquet and JSON drops from a bucket, each
-  file once; pipes load new files as they land; tasks run SQL on a cron or
-  interval schedule in any time zone; materialized views keep a query's
-  result as a table. Everything runs as its owner, and a scaled-to-zero
-  Igloo is started when work is due.
+- **[Loading and scheduling](docs/loading.md)** with nothing else to run.
+  `COPY INTO` loads CSV, TSV, Parquet and JSON files from a bucket once each.
+  Pipes load files as they land, and `COPY ... FROM STDIN` streams rows from a
+  client. Tasks run SQL on a cron or interval schedule in any time zone.
+  Materialized views and dynamic tables (`CREATE DYNAMIC TABLE ... TARGET_LAG`)
+  refresh incrementally when the query allows it. Scheduled work runs as
+  its owner and wakes a scaled-to-zero Igloo when due.
 
   ```sql
   COPY INTO sales FROM 's3://drops/sales/' (FORMAT csv, PATTERN '.*[.]csv[.]gz');
@@ -260,11 +265,24 @@ the official TPC-H answers.
       SELECT campaign FROM marts.pacing WHERE abs(spend / planned - 1) > 0.2))
     THEN NOTIFY ops_slack MESSAGE 'Pacing is off plan for {{campaign}}' WITH RESULT;
   ```
-- **[Media analytics](docs/media-analytics.md)**: HLL and theta sketches
-  that merge into deduplicated reach and audience overlap across campaigns,
-  platforms and days; geometry and H3 functions for DMA, zip code and
-  store-radius reporting; DuckDB's approximate, statistical and time zone
-  functions.
+- **[Media analytics](docs/media-analytics.md)** measures reach and audience
+  overlap with HyperLogLog (HLL) and theta sketches. ID domains and roaring
+  bitmaps give exact distinct counts. The Report API (`igloo.audience_profile`)
+  counts people by cohort and dimension. Geometry and H3 functions cover
+  media markets, zip codes and store radii, alongside DuckDB's approximate,
+  statistical and time zone functions.
+- **[Snowflake SQL](docs/snowflake-sql.md).** Run `SET sql_dialect = 'snowflake'`
+  to use existing queries, views and dbt models in the session without
+  rewriting them. This includes `VARIANT`, `OBJECT` and `ARRAY` expressions,
+  `FLATTEN`, `QUALIFY` and `SEARCH`.
+- **[ML and AI in SQL](docs/ml-functions.md).** Train and score models with
+  Snowflake ML statements and BigQuery ML model types. Use `IGLOO.ML.XGBOOST`
+  (linked to XGBoost 3.4.2), gradient-boosted trees, random forests, linear
+  and logistic models, neural networks, e-means `KMEANS`, PCA and matrix
+  factorization, or forecast zero-shot with Chronos and TimesFM.
+  For [AI functions](docs/ai-functions.md) such as `AI_COMPLETE`, `AI_FILTER`,
+  `AI_CLASSIFY` and `AI_EXTRACT`, and for decision models, Igloo caches
+  answers and enforces caps before calling your provider.
 - **[Other engines](docs/external-engines.md)** through an Iceberg REST
   catalog on port 8181: Spark, Trino and PyIceberg sign in as Igloo users, Igloo's grants decide what they may read and change,
   their requests go to the query history, and they get storage credentials
@@ -299,11 +317,12 @@ the official TPC-H answers.
   query results as DuckDB's Arrow record batches for ADBC (pandas, polars),
   pyarrow and the Flight SQL JDBC driver, with the same users, grants,
   timeouts and history as SQL clients.
-- **[Your tools, unchanged](docs/integrations.md)**: dbt with the standard
-  dbt-postgres adapter (incremental models, snapshots, tests, docs),
-  Metabase, Superset, Power BI, Tableau and Looker through their PostgreSQL
-  connectors, and SQLAlchemy, pandas and polars in notebooks, tested on
-  every release.
+- **[Your tools, unchanged](docs/integrations.md).** On every pull request
+  and release, continuous integration tests dbt with dbt-postgres,
+  PostgreSQL and Flight SQL drivers, and notebooks with SQLAlchemy,
+  pandas and polars. It also replays the metadata calls and SQL that
+  BI tools such as Tableau and Looker issue.
+  Weekly integration tests run Metabase, Superset and Power BI's Npgsql driver.
 - **Operations basics**: health and readiness endpoints, Prometheus metrics,
   JSON logs, statement timeouts, connection limits, TLS, query cancel.
 
@@ -376,13 +395,15 @@ Connector/C, the MySQL client library, in the `mysql` extension.
   Igloo's tables, through its Iceberg REST catalog
 - [Distributed execution](docs/distributed-execution.md): queries larger than
   one machine, run in parts on workers
+- [Distributed execution design](docs/design/distributed-execution.md): how
+  workers split scans, joins and aggregations
 - [SQL and clients](docs/sql.md): the SQL dialect, Iceberg features, type
   mapping, tested drivers and tools
 - [Snowflake SQL](docs/snowflake-sql.md): Snowflake's dialect for a session,
   so queries, dashboards and dbt models written for Snowflake run without
   being rewritten
-- [Loading and scheduling](docs/loading.md): `COPY INTO`, pipes, tasks and
-  materialized views
+- [Loading and scheduling](docs/loading.md): `COPY INTO`, `COPY ... FROM STDIN`,
+  pipes, tasks, materialized views and dynamic tables
 - [Alerts and notifications](docs/alerts.md): alerts, notification
   integrations for Slack, Teams, email and webhooks, and built-in
   operational alerts
@@ -405,8 +426,8 @@ Connector/C, the MySQL client library, in the `mysql` extension.
   cost per client, role limits, compute pools
 - [Delta Sharing](docs/sharing.md): sharing tables with outside recipients,
   reading partners' shares, and their security
-- [Connections](docs/federation.md): querying PostgreSQL and MySQL
-  databases in place, and governing them with grants
+- [Connections](docs/federation.md): querying PostgreSQL, MySQL, Snowflake
+  and external Iceberg REST catalogs in place under Igloo's grants
 - [Tools and integrations](docs/integrations.md): dbt, BI tools and
   notebooks, how to connect each and what to expect
 - [Clean rooms](docs/clean-rooms.md): measuring with partners on joined
@@ -454,6 +475,7 @@ internal/incremental/ materialized views refreshed from what changed
 internal/iddomain/  ID domains: dense ids for identifier columns, for exact distinct counts
 internal/ai/        AI functions in SQL, through the model provider you choose
 internal/ml/, models/ models trained and scored in SQL
+internal/xgboost/   cgo wrapper for XGBoost's C API
 internal/tsfm/, tsforecast/, modelpack/ forecasts on open-weight foundation models
 internal/gateway/, activity/ the scale-to-zero gateway, and the work it must not stop
 internal/prefetch/  reading ahead into the read cache
@@ -463,8 +485,8 @@ internal/awscreds/, azurecreds/ cloud credentials, refreshed for the whole proce
 internal/uploads/   unfinished uploads to object stores, found and ended
 internal/logwriter/, lockorder/, sqllex/ logging that never blocks, lock order, SQL lexing
 internal/icebergtest/, testdb/ an Iceberg catalog and PostgreSQL databases for tests
-extensions/         Igloo's DuckDB extensions: roaring bitmaps (rb), patches to iceberg
-third_party/        patched copies of duckdb-go, psql-wire and iceberg-go, and CRoaring
+extensions/         roaring bitmaps (rb) and patched DuckDB extensions (iceberg, postgres)
+third_party/        patched duckdb-go, psql-wire and iceberg-go, vendored CRoaring, xgboost build
 deploy/             Docker Compose, Helm chart, AWS/GCP/Azure modules
 docs/               documentation
 site/               the website and its docs pages, built from the repository's markdown

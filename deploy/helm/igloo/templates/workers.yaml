@@ -52,8 +52,8 @@ spec:
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
-      # A stopping worker takes no more tasks and finishes those it runs for
-      # up to 30s; what it has not finished then fails over to other workers.
+      # A stopping worker takes no new tasks. It has up to 110s to finish
+      # active tasks and serve exchange files before other workers take over.
       terminationGracePeriodSeconds: {{ .Values.workers.terminationGracePeriodSeconds }}
       {{- with .Values.podSecurityContext }}
       securityContext:

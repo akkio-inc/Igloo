@@ -346,9 +346,11 @@ partners' requests are also in the query history.
    most). Only those leave the session. A sum across parties reads the
    joins through a subquery that totals each person's rows per group first,
    so it can clamp each total to the bounds. A run that fails from the
-   population check on ends as `refused`, without saying why: its error,
-   such as an overflow, could depend on another party's rows. The host's
-   admins find it in Igloo's log.
+   population check on ends as `refused`. The underlying error, such as an
+   overflow, could depend on another party's rows. Runs marked `failed`
+   also use fixed messages, such as `the run timed out`. Only the host's
+   logs contain the underlying engine, storage or database error. Run
+   history and API responses show the safe message, including for old runs.
 
 ## Thresholds
 
@@ -380,11 +382,12 @@ the partner's audience, and of A with one more person added, differ by
 whether that person is the partner's. Igloo defends against what it can
 tell, and says what remains:
 
-- **Parameters that narrow too little or too much are refused.** Before a
-  template with parameters runs, Igloo counts the distinct identifiers of
-  each dataset a parameter's condition reads, in that dataset alone, with
-  and without those conditions. If they keep between one and threshold-1
-  of them, or leave out between one and threshold-1, the run is refused
+- **Parameters that narrow too little or too much are refused.** For each
+  dataset a parameter filters, Igloo first applies any parameter-free
+  `WHERE` conditions in the template that refer to that dataset alone.
+  Within that population it counts distinct identifiers with and without
+  the parameter conditions. If they keep between one and threshold-1
+  identifiers, or leave out between one and threshold-1, the run is refused
   and recorded as `refused`: comparing it with a run without the filter,
   or with one that leaves nothing out, would show those few people.
   Counting each dataset alone, not the joined data, keeps the refusal from
@@ -510,11 +513,14 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 ```
 
 Errors come as `{"errorCode": ..., "message": ...}` with HTTP status 401
-(no or wrong token), 403 (`PERMISSION_DENIED`, or `RUN_REFUSED` for a run
-Igloo refused to protect the data), 404, 400 (`INVALID_PARAMETER_VALUE`) or
-429 (`RESOURCE_EXHAUSTED`, a run budget spent). Values in results are text,
-as PostgreSQL clients receive them. Without TLS, the API answers only
-requests to `localhost`, as the sharing endpoint does. Every request is in
+(no or wrong token), 403 (`PERMISSION_DENIED` or `RUN_REFUSED`), 404 or
+400 (`INVALID_PARAMETER_VALUE`). Both an exhausted run budget and the
+per-IP failed-authentication limit return HTTP 429 `RESOURCE_EXHAUSTED`.
+After 50 failures in 15 minutes across this API, Delta Sharing and
+activation-link redemption, the response includes `Retry-After`.
+Failed and refused runs expose only safe error messages. Values in results
+are text, as PostgreSQL clients receive them. Without TLS, the API answers
+only requests to `localhost`, as the sharing endpoint does. Every request is in
 the query history as `recipient:<name>`, with `statement_type` `CLEAN ROOM`.
 
 A partner's data comes into the room through a share it grants to the
@@ -553,25 +559,29 @@ places Igloo enforces policies, and fails closed:
   kept with the policies, reach other replicas within 30 seconds as policies
   do, and stay with a table's name: a table of that name created again is
   confined too, and a confined table cannot be renamed.
-- **Changes.** Only a dataset's own party writes to it (`INSERT`, `UPDATE`,
-  `DELETE`, `MERGE`, `COPY ... FROM`), replaces, drops, alters or renames it,
-  or drops its schema, in SQL, with `CLONE` or through the Iceberg REST
-  catalog: otherwise someone else could change what a party contributes,
-  and its runs would read that. A result table is written by its room's
-  runs alone, its own party's users included.
+- **Changes.** In SQL, only a dataset's own party can write to it
+  (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY ... FROM`), replace it
+  (including with `CLONE`), drop, alter or rename it, or drop its schema.
+  Only the room's runs can write its result tables through SQL. Iceberg
+  REST refuses non-admin writes to other parties' datasets and all
+  non-admin writes and DDL in `clean_rooms`. When a non-admin loads a
+  result or refreshes its storage credentials, the credentials are
+  read-only even with write privileges on the table.
 - **Copies and snapshots.** Only a dataset's party may
   [clone](sql.md#clones) it (a clone carries no confinement: it is the
   party's own copy, outside the room), or a schema holding it, and only the
   party reads it at a branch, tag or snapshot (`AT (...)`), lists its
   branches and tags, or makes, moves or drops them.
-- **The catalog** shows a dataset, and a result table, to its own party
-  alone: to everyone else, whatever their role, admins included, its name,
-  description, owner, columns, tags, size, usage, sample rows and
-  `igloo.policy_references` row (`policy_kind` `CLEAN ROOM`) are not in
-  `igloo.tables`, `igloo.columns`, `SHOW OBJECTS`, search or the console's
-  catalog pages, and no lineage edge to or from it shows, not even without
-  its name. Table and column names stay in the system catalogs
-  (`information_schema`, `duckdb_tables()`), as for every table.
+- **The catalog** shows confined datasets and result tables only to their
+  own party, including in `information_schema` and `pg_catalog`. Even
+  admins outside that party cannot see the table's name, description,
+  columns, owner, tags, size, usage, sample rows or its
+  `igloo.policy_references` entry (`policy_kind` `CLEAN ROOM`) or any
+  lineage edge to or from it. The same rule covers `igloo.tables`,
+  `igloo.columns`, `SHOW OBJECTS`, search and the console. While any
+  confinement exists, Igloo blocks raw DuckDB metadata functions such as
+  `duckdb_tables()` for non-admins. It strips name suggestions from bind
+  and catalog errors and denies access when it cannot verify a relation.
 - **Runs** execute as the room's identity, with `SELECT` on the run's
   datasets alone, through the same checks as any statement. A requester's
   grants and policies cannot widen what a run reads, nor apply to another

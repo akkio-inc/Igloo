@@ -26,12 +26,19 @@ CREATE TOKEN ci FOR USER airflow_prod EXPIRES '180d';
 
 - **Console sign-in.** The sign-in page shows *Sign in with SSO*. Igloo
   sends the browser to the provider with the OpenID Connect authorization
-  code flow and PKCE, and when the provider sends it back, exchanges the
-  code for an ID token and verifies it: the provider's signature (with the
-  keys it publishes), the issuer, the audience (Igloo's client ID), the
-  expiry and the sign-in's nonce. Then it admits the user by the allowed
-  domains and groups, finds or creates their Igloo user, applies the group
-  mappings, and starts an ordinary console session.
+  code flow and PKCE. It exchanges the returned code for an ID token and
+  checks the issuer, audience (Igloo's client ID), expiry and sign-in
+  nonce. It verifies the signature with the provider's published keys.
+  Igloo supports RS256/384/512, ES256/384/512, PS256/384/512 and EdDSA.
+  If `id_token_signing_alg_values_supported` lists supported algorithms,
+  Igloo uses those for ID tokens. If the provider omits the list, any
+  supported asymmetric algorithm may sign the ID token. If it advertises
+  only unsupported algorithms, the verifier falls back to RS256.
+  Symmetric (`HS*`) and unsigned (`none`) tokens are refused. A mixed
+  JSON Web Key Set (JWKS) can contain unknown keys, including post-quantum
+  `AKP` keys for `ML-DSA`. Igloo still verifies tokens signed with a
+  supported key. It then checks allowed domains and groups, finds or
+  creates the user, applies the group mappings and starts a console session.
 - **SQL clients** send an access token where they would send a password.
   The login is SCRAM-SHA-256, as for passwords, so the token itself never
   crosses the network, encrypted or not; Igloo keeps only hashes of it.
@@ -265,13 +272,14 @@ from the identity provider itself as the password, for scripts and tools
 that already get one (for instance with a device-code login). Set
 `IGLOO_OIDC_ACCESS_TOKEN_AUDIENCE` to the audience the provider puts in
 access tokens meant for Igloo, such as `api://igloo` (Entra ID) or a custom
-authorization server's audience (Okta). Igloo then checks such a token's
-signature, issuer, audience and expiry, and that it is the user's. For a
-user linked to an account, it must be that account's: the same subject as
-the ID token they sign in to the console with, or, with
-`IGLOO_OIDC_ACCESS_TOKEN_ID_CLAIM`, the same immutable ID. A user not linked
-yet is matched as their first console sign-in would match them: by their
-email, or by a username that maps to their name.
+authorization server's audience (Okta). Igloo checks the token's
+signature, issuer, audience, expiry and user. An access token may use any
+of the supported asymmetric signing algorithms, regardless of the
+provider's advertised ID-token algorithms. For a linked user, the token
+must identify the same subject as the ID token used for console sign-in
+or, with `IGLOO_OIDC_ACCESS_TOKEN_ID_CLAIM`, the same immutable ID.
+Igloo matches a user who has yet to link an account as it would at first
+console sign-in, by email or by a username that maps to their name.
 
 Some providers give access tokens a subject of their own: Okta's is the
 username, and Entra ID's differs between applications. Set

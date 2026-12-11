@@ -17,7 +17,7 @@ its tools in containers.
 
 | Command | What it does |
 |---|---|
-| `make test` | Run the Go tests in a `golang` container, with a throwaway PostgreSQL for the user-store tests |
+| `make test` | Build XGBoost, install DuckDB's extensions, build the `rb`, `iceberg` and `postgres` extensions, then run the Go tests against throwaway PostgreSQL 17 and MySQL 8.4 containers |
 | `make lint` | Check gofmt and run `go vet` |
 | `make migrate-test` | Run the [migration report's](migrate/README.md) unit tests in a Python container |
 | `make bench-test` | Run the [benchmark's](bench/README.md) unit tests in a Python container |
@@ -27,6 +27,7 @@ its tools in containers.
 | `make psql` | Open a SQL shell on the running stack |
 | `make helm-e2e` | Install the Helm chart on a throwaway kind cluster and test it end to end |
 | `make e2e` | Start an isolated copy of the stack and run `scripts/e2e.sh` against it, including the JDBC, psycopg, PyIceberg, notebook (SQLAlchemy, pandas, polars) and dbt checks in `scripts/clients/` |
+| `make e2e-distributed` | Run `scripts/e2e-distributed.sh` on an isolated stack with workers and compare query results with a single machine |
 | `make bi-e2e` | Run `scripts/bi-e2e.sh`: Metabase, Apache Superset and Npgsql (Power BI) against an isolated stack. Pulls about 3 GB of images |
 | `make engines-e2e` | Run Spark and Trino against an isolated copy of the stack's Iceberg REST catalog (`scripts/engines-e2e.sh`; pulls about 3 GB, not part of CI) |
 | `make sharing-e2e` | Test Delta Sharing with the official Python client and the reference sharing server (`scripts/sharing-e2e.sh`); slower, and not part of CI |
@@ -56,8 +57,8 @@ building it with other ones, run `go clean -cache`.
 third_party/xgboost/build.sh ~/.cache/igloo/xgboost-lib
 export PKG_CONFIG_PATH=~/.cache/igloo/xgboost-lib/lib/pkgconfig
 go test -tags duckdb_arrow ./...
-go vet -tags duckdb_arrow ./...
-gofmt -l cmd internal    # must print nothing
+go vet -tags duckdb_arrow,minicore_disabled ./...
+gofmt -l cmd internal extensions    # must print nothing
 ```
 
 The first build links DuckDB and is slow; later builds are cached.
@@ -91,18 +92,21 @@ about 1.5 GB in `~/.cache/igloo/postgres`, and XGBoost's about 100 MB in
 
 ### What CI checks
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull
-request, before every release, which publishes nothing unless it passes, and
-by hand on any branch (Actions, CI, Run workflow; or `gh workflow run ci.yml
---ref BRANCH`). It does not run on pushes to `main`: run the checks your
-change touches locally (above, and `make e2e` for what crosses the stack).
-It checks:
+The [continuous integration (CI) workflow](.github/workflows/ci.yml) runs on
+every pull request and must pass before a release can publish. To run it on
+any branch, choose **Actions → CI → Run workflow** or use
+`gh workflow run ci.yml --ref BRANCH`. For pushes to `main`, run the checks
+your change touches locally, including `make e2e` for changes that cross
+the stack. The workflow runs these checks.
 
-- gofmt, `go vet` and `go test`
+- gofmt, `go vet` and `go test`, plus `go test -race` on the 16 internal
+  package trees listed in the workflow
+- `go -C third_party/iceberg-go test ./io/gocloud/...` for Iceberg's cloud storage drivers
 - `make migrate-test` and `make bench-test`
 - the container image, built natively for linux/amd64 and linux/arm64
-- `make e2e`
-- `helm lint` and `helm template` for `deploy/helm/igloo`
+- `make e2e` and `make e2e-distributed`
+- `helm lint`, `helm template` and `deploy/helm/template-test.sh` for the
+  chart, followed by `make helm-e2e` on a throwaway kind cluster
 - `tofu fmt`, `tofu validate` and `tofu test` for `deploy/aws`, `deploy/gcp` and `deploy/azure`
 - ShellCheck on shell scripts and actionlint on the workflows
 - `make site`: the website builds and has no broken links

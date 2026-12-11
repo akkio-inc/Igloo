@@ -41,7 +41,7 @@ services:
       IGLOO_ADMIN_USER: ${IGLOO_ADMIN_USER:-igloo}
       IGLOO_ADMIN_PASSWORD: ${IGLOO_ADMIN_PASSWORD:?}
       IGLOO_ERASURE_KEY: ${IGLOO_ERASURE_KEY:-}
-      # Users live in the same Postgres database as the catalog (schema "igloo").
+      # The catalog's Postgres database also holds users in "igloo_auth" and Igloo's other "igloo_*" schemas.
       IGLOO_METADATA_DATABASE_URL: *database-url
       IGLOO_CATALOG_URI: http://lakekeeper:8181/catalog
       IGLOO_CATALOG_WAREHOUSE: ${WAREHOUSE:-igloo}

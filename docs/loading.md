@@ -312,9 +312,9 @@ events or longer outages, at the cost of reading more each run.
   and so on, but not statements on tasks, pipes and alerts. Unqualified names resolve in the default schema `public`, as in a
   new session. `IGLOO_STATEMENT_TIMEOUT` applies.
 
-Runs of tasks, pipes, materialized views, dynamic tables and
-[alerts](alerts.md) are in `igloo.task_history`. Admins see every run; other users see the runs of
-what they own.
+`igloo.task_history` records runs of tasks, pipes, materialized views,
+dynamic tables, [alerts](alerts.md) and [erasure requests](privacy.md).
+Admins see every run. Other users see the runs of what they own.
 
 ```sql
 SELECT start_time, name, outcome, duration_ms, error
@@ -324,9 +324,9 @@ FROM igloo.task_history WHERE outcome <> 'succeeded' ORDER BY start_time DESC LI
 | Column | Meaning |
 |---|---|
 | `run_id` | Identifies the run |
-| `kind`, `name` | `task`, `pipe`, `materialized view`, `dynamic table` or `alert`, and its name |
+| `kind`, `name` | The job kind (`task`, `pipe`, `materialized view`, `dynamic table`, `alert` or `erasure`) and its name |
 | `user_name` | The owner it ran as |
-| `trigger` | `schedule`, or `manual` for `EXECUTE TASK`, `REFRESH MATERIALIZED VIEW` and `ALTER DYNAMIC TABLE ... REFRESH` |
+| `trigger` | `schedule`, or `manual` for `EXECUTE TASK`, `EXECUTE ALERT`, `REFRESH MATERIALIZED VIEW` or `ALTER DYNAMIC TABLE ... REFRESH` |
 | `scheduled_time` | When a scheduled run was due |
 | `start_time`, `end_time`, `duration_ms` | When it ran, and for how long |
 | `outcome` | `running`, `succeeded`, `failed`, or `skipped` (the previous run was still running) |

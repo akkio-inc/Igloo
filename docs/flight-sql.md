@@ -71,7 +71,7 @@ A `CommandStatementQuery` descriptor then gets a `FlightInfo` with
 ### JDBC and BI tools
 
 Use the Apache Arrow
-[Flight SQL JDBC driver](https://arrow.apache.org/docs/java/flight_sql_jdbc_driver.html)
+[Flight SQL JDBC driver](https://arrow.apache.org/java/current/flight_sql_jdbc_driver.html)
 (`org.apache.arrow:flight-sql-jdbc-driver`, tested with 19.0.0):
 
 ```
@@ -82,10 +82,13 @@ jdbc:arrow-flight-sql://igloo.example.com:31337/?useEncryption=true
 with the user and password as connection properties. On Java 17 and later,
 start the JVM with `--add-opens=java.base/java.nio=ALL-UNNAMED`, which
 Arrow's memory allocator needs. Tools that take a JDBC driver (DBeaver,
-DataGrip, Tableau's "Other Databases (JDBC)") browse schemas through it:
-`getTables`, `getColumns` and `getSchemas` answer from the information
-schema, and key listings are empty, since Iceberg tables have no enforced
-keys. Tools that offer a PostgreSQL connector can keep using port 5432.
+DataGrip, Tableau's "Other Databases (JDBC)") browse schemas through it.
+`GetCatalogs`, `GetDbSchemas` and `GetTables` read `information_schema`
+as the signed-in user. JDBC's `getSchemas`, `getTables` and `getColumns`
+therefore show only schemas, tables, views, columns and attached connections
+visible under that user's grants and clean-room rules. Key listings are
+empty because Iceberg tables have no enforced keys. Tools that offer a
+PostgreSQL connector can keep using port 5432.
 
 ### Access tokens and service accounts
 
@@ -117,19 +120,27 @@ statements) last until it ends, and it runs one statement at a time. A
 second statement waits for the first; if the first is still running after
 30 seconds, as when a client sends a new query before reading the previous
 result, the second fails with `FAILED_PRECONDITION`. Read or cancel a
-result before starting the next, or use another connection.
+result before starting the next, or use another connection. A metadata
+call made while the session is busy opens a temporary session for the
+same user with the same access token, if any. Igloo immediately rechecks
+that the user may sign in and that the token is neither revoked nor expired.
 
-A session lives as long as the connection it was opened on: closing the
-client, `CloseSession`, a dropped connection, or Igloo restarting (or
-scaling to zero) ends it, and its token stops working. Clients then sign in
-again. Each session counts against `IGLOO_MAX_CONNECTIONS` and appears on
-the console's compute page as `flight sql <address>`.
+Closing the client or session (`CloseSession`), losing the connection,
+or restarting Igloo ends the session and invalidates its handshake token.
+A valid Igloo access token can open a new session. Each session counts
+against `IGLOO_MAX_CONNECTIONS` and appears on
+the console's compute page as `flight sql <address>`. Each connection
+allows up to 256 concurrent HTTP/2 streams. Each session can keep 256
+prepared statements open. A prepared query can bind up to 10,000 rows of
+parameters totaling at most 16 MiB across all batches. Exceeding the
+prepared-statement or bound-parameter limit returns `RESOURCE_EXHAUSTED`.
 
 | Flight SQL | Supported |
 |---|---|
 | `CommandStatementQuery`, `CommandStatementUpdate` | Yes. A query is prepared, and so authorized, when the client asks for its `FlightInfo`, and runs when it fetches the ticket with `DoGet`. A statement that returns no rows (DDL, DML, `SET`) runs when the client executes it: its `FlightInfo` has no endpoints, and the rows it changed as `total_records` (ADBC's `rowcount`). |
 | Prepared statements with parameters | Yes, with the Arrow types DuckDB infers for parameters and results. A query bound with several rows of parameters runs once per row. |
-| `GetCatalogs`, `GetDbSchemas`, `GetTables` (with schemas), `GetTableTypes`, `GetSqlInfo` | Yes. Table types are `TABLE`, `VIEW` and `LOCAL TEMPORARY`; search patterns use `%` and `_`, escaped with `\`. |
+| `GetCatalogs`, `GetDbSchemas`, `GetTables` (with schemas) | Query the caller's filtered `information_schema` views. Search patterns use `%` and `_`, escaped with `\`. |
+| `GetTableTypes`, `GetSqlInfo` | Supported. Table types are `TABLE`, `VIEW` and `LOCAL TEMPORARY`. |
 | `GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys`, `GetCrossReference` | Empty |
 | Cancellation | Canceling the `DoGet` call cancels the statement, as does `CancelFlightInfo` |
 | `CloseSession` | Ends the session |

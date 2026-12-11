@@ -328,6 +328,12 @@ How it works, and its limits:
   activation by default), and rotating or dropping a recipient ends theirs
   on every replica within ten seconds, and at once on the replica that ran
   the statement. Activation links work once and expire after seven days.
+- **Failed authentication.** Each replica counts failures from the same IP
+  across Delta Sharing, the Clean Rooms API and activation-link redemption.
+  Failed attempts back off exponentially from 100 ms to 2 s. After 50
+  failures in 15 minutes, further attempts get HTTP 429 with `Retry-After`.
+  The APIs return `RESOURCE_EXHAUSTED`, and the activation page returns
+  an HTML error.
 - **Transport.** The endpoint serves HTTPS with Igloo's certificate, and
   without one answers only requests to `localhost`.
 - **Data files** are downloaded from URLs that Igloo signs and serves
@@ -363,11 +369,18 @@ How it works, and its limits:
 - **The query sandbox** gains one address: a proxy on the loopback
   interface, under a random path, that serves only files a provider listed
   for an external table, and the lists of deleted rows Igloo makes from
-  their deletion vectors. SQL cannot reach any other URL through it. The
-  proxy, and Igloo when it downloads deletion vectors, do not connect to
-  loopback, link-local (cloud metadata) or multicast addresses, other than
-  the provider's own endpoint, so a hostile provider cannot point Igloo at
-  internal services; neither sends the bearer token with a file download
-  or to a redirect.
+  their deletion vectors. Downloads send no bearer token with a file request
+  or a redirect. Except for an admin-configured provider endpoint, the
+  proxy and deletion-vector downloads refuse loopback, link-local,
+  multicast and unspecified addresses (`0.0.0.0`, `::`), all of
+  `0.0.0.0/8`, broadcast (`255.255.255.255`) and the non-link-local cloud
+  metadata addresses `fd00:ec2::254` and `100.100.100.200`.
+  They also check IPv4 addresses
+  embedded in IPv6, including IPv4-mapped, NAT64 (`64:ff9b::/96`),
+  SIIT (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`), 6to4 (`2002::/16`)
+  and Teredo (`2001::/32`) forms. If any DNS result is blocked, the entire
+  host is refused. The socket's `Control` hook rechecks the peer IP just
+  before connecting to prevent DNS rebinding. The client stops at the third
+  redirect.
 - **History.** Every recipient request is recorded, and failed tokens in
   the login history.

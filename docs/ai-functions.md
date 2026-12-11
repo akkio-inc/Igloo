@@ -92,7 +92,7 @@ mapping a Marketplace endpoint of Chronos (see
 | `AI_COMPLETE(model, prompt [, model_parameters [, response_format [, show_details]]])` | `ai_complete(model, prompt, options)`; with `response_format` or `show_details`, `ai_complete_object` | Text; with `response_format`, an OBJECT of its schema; with `show_details => TRUE`, `{"choices": [{"messages": ...}], "created": ..., "model": ..., "usage": {"completion_tokens", "prompt_tokens", "total_tokens"}}` (`structured_output` in place of `choices` with a `response_format`) |
 | `SNOWFLAKE.CORTEX.COMPLETE(model, prompt)` and `(model, [{'role': ..., 'content': ...}, ...], options)` | `ai_complete`, `ai_complete_object` | Text; with a conversation, a string holding the answer's JSON, as Snowflake's |
 | `PROMPT('... {0} ... {1}', arg0, arg1, ...)` | `json_object('template', ..., 'args', json_array(...))` | An OBJECT `{"template", "args"}`, which the AI functions read as the template with the arguments in place, as text (NULL as empty) |
-| `AI_COUNT_TOKENS(function, [model,] input, ...)`, `SNOWFLAKE.CORTEX.COUNT_TOKENS(model, input)` | `ai_count_tokens(function, model, input, options)` | The input's tokens for the model that would serve `function`: Anthropic and Gemini count them, at no cost; for other providers Igloo estimates them, about four bytes a token |
+| `AI_COUNT_TOKENS(function, [model,] input, ...)`, `SNOWFLAKE.CORTEX.COUNT_TOKENS(model, input)` | `ai_count_tokens(function, model, input, options)` | Input tokens for the model that would serve `function`. The `anthropic`, `gemini` and `vertex` APIs count them at no cost. For other providers Igloo estimates about one token per four bytes. |
 | `AI_CLASSIFY(input, categories [, config_object])` | `ai_classify` | `{"labels": [...]}`: the one category that fits best, or with `{'output_mode': 'multi'}` every one that applies. Categories are labels or `{'label', 'description'}` objects; the config takes `task_description`, `examples` (`[{'input', 'labels', 'explanation'}]`) and `model` |
 | `SNOWFLAKE.CORTEX.CLASSIFY_TEXT(input, categories [, options])` | `ai_classify` | `{"label": ...}` |
 | `AI_FILTER(predicate)`, the predicate as text or `PROMPT(...)` | `ai_filter` | BOOLEAN: whether the statement is true, or the question's answer yes. See [plain predicates first](#plain-predicates-first) |
@@ -110,9 +110,10 @@ mapping a Marketplace endpoint of Chronos (see
 | `AI_DECIDE(state, questions)`, as Databricks' `ai_decide` | `ai_decide(state, questions, options)` | `{"response": {"answers": {...}}, "metadata": {"version": "1.0"}, "error_message": null}`; see [decision models](#decision-models) |
 
 Arguments are by position or by name (`model => ...`), as in Snowflake.
-`model_parameters` takes `temperature`, `top_p` and `max_tokens` (4,096 by
-default); Anthropic's newer API refuses sampling settings, so Igloo never
-sends them to Anthropic. `guardrails => TRUE` (Cortex Guard) is refused.
+`model_parameters` accepts `temperature`, `top_p` and `max_tokens` (default
+4,096). Igloo omits sampling settings for Anthropic. On Bedrock it omits
+the corresponding `temperature` and `topP` fields for `anthropic.*`
+models. `guardrails => TRUE` (Cortex Guard) is refused.
 Igloo adds `refresh => TRUE`, which asks the provider again rather than
 reading the cache, and keeps the new answer.
 
@@ -139,9 +140,10 @@ has a shape (OpenAI enforces it; Gemini answers JSON; Anthropic and Bedrock
 are given the schema in the instructions). The instructions are the same
 for every row, which providers' prompt caches bill for less, and are
 versioned in the cache's key. `AI_CLASSIFY`'s categories, like Snowflake's,
-are sent with every row. `AI_EMBED` and `AI_SIMILARITY` send up to 64
-distinct texts per request, and share what the cache keeps of each text's
-vector.
+are sent with every row. `AI_EMBED` and `AI_SIMILARITY` share cached
+vectors. OpenAI, Azure OpenAI, Gemini, Vertex AI and Bedrock Cohere take
+up to 64 distinct texts per request. Bedrock Titan (`titan-embed`) takes
+one, so each distinct text sent counts as one call against `ai_max_calls`.
 
 ## AI_AGG
 
@@ -167,9 +169,9 @@ combine them. As Snowflake's, `AI_AGG` fails the statement on an error.
 
 A decision model answers questions about a state with probabilities, in
 one pass and without writing text, which costs far less per row than a
-generative model. An integration names one with `DECISION_MODEL`: an
-OpenAI integration's is asked through OpenAI's `POST /decisions`, and a
-`decisions` integration's through the state-and-questions shape that
+generative model. An integration names one with `DECISION_MODEL`.
+Both `openai` and `azure_openai` call it through `POST /decisions`. A
+`decisions` integration sends the state and questions in the format that
 Snowflake's `snowflake-decision` and Databricks' `ai_decide` share.
 
 Where an integration a user may use has a decision model, it answers:
@@ -248,8 +250,9 @@ ai cache | 310 distinct inputs answered from the cache, at no cost
 ai caps  | at most 1000 calls and $1 a statement (0 is no cap)
 ```
 
-so that a statement over its caps can be found before it runs. Output
-tokens are bounded by `max_tokens`, which is why their estimate is high.
+For each completion, `EXPLAIN` and the cost-cap check estimate output
+tokens by clamping `max_tokens` to the range 64–1,024. The default
+`max_tokens` of 4,096 gives an estimate of 1,024 output tokens per call.
 
 The query history records each statement's calls, cache hits, tokens and
 estimated cost (`ai_calls`, `ai_cache_hits`, `ai_input_tokens`,

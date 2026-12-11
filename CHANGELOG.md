@@ -42,6 +42,9 @@ The release workflow publishes the section whose heading matches the tag
 - Built with Go 1.27.4 and current AWS SDK Go v2 patches; bundled RustFS is
   1.0.7 in Docker Compose and the Helm chart, `cosign-installer` is 4.1.4,
   and the site builds with Starlight 0.43.2 and `sharp` 0.35.6.
+- The OpenTofu modules for AWS, Azure and GCP lock the Kubernetes provider
+  to 3.6.0. AWS also locks its provider to 6.74.0 and Azure locks AzureRM
+  to 5.15.0.
 
 ### Fixed
 
@@ -96,6 +99,12 @@ The release workflow publishes the section whose heading matches the tag
   `+` or control characters; Lakekeeper 0.14 accepted `+` in a view's name
   and then could not find the view. The bundled RustFS object store is
   1.0.6 and the curl image 8.23.0.
+- Helm workers can reach the bundled RustFS store, and large workers
+  inherit the configured worker pod labels and annotations. Releases sign
+  the Helm chart and publish its build provenance.
+- On GKE Autopilot, Igloo reserves ephemeral storage for both spill and
+  cache. The AWS, Azure and GCP modules and the bundled RustFS setups expire
+  distributed shuffle files under `_igloo_shuffle/` after one day.
 
 ### Fixed
 
@@ -147,15 +156,42 @@ The release workflow publishes the section whose heading matches the tag
   the connection's settings change after the block's first read failed.
   Igloo took such a session to have no transaction open and moved it to a
   new one, where the rest of the block read outside its transaction.
+- A session can keep `temp` in its `search_path` and still apply masking
+  policies to temporary views. Snowflake division uses `DOUBLE` for
+  `UBIGINT` and `UHUGEINT` operands to avoid signed integer overflow.
+- Distributed `ORDER BY` resolves a select-list alias before a source
+  column of the same name. The `rb` extension preserves string collations
+  and outer-join nulls when simplifying `CASE` comparisons.
+- The catalog proxy forwards authorization for background reads. File
+  rewrites preserve position deletes across equivalent file paths.
+  Compaction cleans up uncommitted output.
+- Erasure combines all matches when several rules clear the same column.
+- Closing a DuckDB connection now waits for in-flight interrupts and
+  progress checks.
+- AI statements bound the memory used to cache duplicate calls. Forecasts
+  reject negative horizons, and the model pack checks tensor offsets and
+  sizes before loading weights.
+- Migration replays preserve SQL aliases when renaming tables, validate
+  translated writes against the scratch schema and rebuild scratch tables
+  before retrying.
+- Benchmark reports group runs by disk and result-cache setting. The
+  scale-to-zero hourly rate and warm-run cost both include disk.
 
 ### Security
 
-- Go modules with fixes for the advisories that reach Igloo's code: gRPC
-  1.84.0, which no longer panics on a request without an authority header
-  (GO-2026-6443), and golang.org/x/net 0.62.0, which fixes five HTTP/2
-  server and transport bugs, both reachable through the Flight SQL port;
-  brotli 1.2.7 against oversized allocations from crafted streams;
+- Flight SQL includes the fix for GO-2026-6443 in gRPC 1.85.0 and five
+  HTTP/2 server and transport fixes in golang.org/x/net 0.62.0. The release
+  uses brotli 1.2.8 with bounds on stream allocations, arrow-go 18.9.0,
   klauspost/compress 1.20.3 and the OpenTelemetry SDK 1.47.0.
+- Igloo checks file access before preparing SQL and checks target grants
+  and clean-room rules before describing a table for `COPY FROM STDIN`.
+- The Iceberg REST catalog issues read-only credentials for clean-room
+  results. External Iceberg connections apply the table storage rules to
+  metadata file paths.
+- Delta Sharing and clean rooms rate-limit failed sign-ins. Flight SQL
+  enforces token expiry and revocation on concurrent metadata requests.
+- Delta Sharing rechecks outbound addresses when connecting. Health and
+  metrics endpoints now limit HTTP read, write and idle times.
 - The single-machine stack keeps its containers apart, as the Helm chart
   does. Until now every container shared one network, so any of them, or
   any container started on it, reached the catalog, which asks for no

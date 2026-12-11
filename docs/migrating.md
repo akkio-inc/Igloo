@@ -301,9 +301,9 @@ checks:
 - it is a single query: `SELECT`, `WITH ... SELECT` or a set operation of
   them, as sqlglot parses it, with no `INTO`, nothing that writes, sets or
   grants anywhere inside it;
-- it calls none of the functions that change something: Snowflake's
-  `SYSTEM$...`, a sequence's `NEXTVAL`, Databricks' `http_request` and the
-  `ai_...` functions;
+- it calls none of the functions the tool blocks on source re-runs,
+  including Snowflake's `SYSTEM$...`, a sequence's `NEXTVAL`, and
+  Databricks' `http_request`, `ai_...` functions and `VECTOR_SEARCH`.
 - it returned at most `--max-compare-rows` rows (100,000) when it last ran.
 
 Every statement the tool sends starts with `/* igloo-migrate */`, and its
@@ -352,6 +352,11 @@ scratch table afterwards unless `--keep-scratch` is given. `DDL` and
 queries that only call Snowflake's system functions, such as
 `SELECT SYSTEM$CANCEL_ALL_QUERIES(...)`) are never replayed.
 
+Before sampling, the tool skips Snowflake queries that call unqualified
+`RESULT_SCAN(...)`, including `TABLE(RESULT_SCAN(...))`. The report marks
+them `not replayed` with the reason `reads an earlier statement's result (RESULT_SCAN)`.
+`LAST_QUERY_ID()` by itself remains eligible.
+
 ## Privacy
 
 Nothing leaves the machine the tool runs on except its statements to the
@@ -389,7 +394,7 @@ of shapes, executions and source time:
 | Lack data in Igloo | A table it reads, or the table it writes into, is not in Igloo |
 | Read the source's own metadata | It reads `INFORMATION_SCHEMA`, `ACCOUNT_USAGE` or `system`, whose Igloo counterparts are its own [catalog views](catalog.md) |
 | Failed on the source too | No execution of it succeeded at the source |
-| Not replayed | `DDL` and `other`, writes without `--replay-writes`, statements that fail the read-only check, or whose text the source hides |
+| Not replayed | `DDL` and `other`, writes without `--replay-writes`, statements that fail the read-only check, statements whose text the source hides, or Snowflake queries that call unqualified `RESULT_SCAN(...)` |
 | Not in the sample | Igloo has its data, but it was beyond `--sample` |
 
 **Failures, by error class**: unknown function, unknown column, unknown

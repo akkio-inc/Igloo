@@ -154,9 +154,9 @@ reaching other servers). So:
 - **The database and schemas** apply when each replica restarts;
   `SHOW CONNECTIONS` says so until then.
 - **Of an Iceberg REST catalog**, the token, credential, scope, token
-  endpoint, region, TLS and timeouts apply at once, like a password; the
-  endpoint, warehouse, schemas and storage settings when each replica
-  restarts.
+  endpoint, `signing_name`, region, TLS and timeouts apply immediately.
+  The catalog endpoint, warehouse, schemas and storage settings take
+  effect when each replica restarts.
 - **Dropping** a connection detaches it at once on the replica that ran it
   and within 15 seconds on the others, and removes its grants.
 
@@ -439,11 +439,15 @@ SHOW GRANTS ON CONNECTION crm;
   not tell apart: Igloo refuses to read either for everyone but admins, and
   refuses grants that name either. Rename one on the database, or connect
   with a database user that sees only one.
-- Table and column names and types of a connection's tables are visible to
-  every user, through the system catalogs, as Iceberg tables' are. The
-  [data catalog](catalog.md#external-tables-and-connections) (`igloo.tables`,
-  its lineage and usage, the console's catalog) shows a connection's
-  tables only to admins and to those with a grant that covers them.
+- Both `information_schema` and `pg_catalog` filter connection databases,
+  schemas, tables and columns. Admins see them all. For other users, a
+  `SELECT` grant on the table, schema or connection reveals the tables it
+  covers and their parent schema and database. The [data
+  catalog](catalog.md#external-tables-and-connections) uses the same rule.
+  While any connection is attached, non-admins cannot call raw DuckDB
+  metadata functions or use `DESCRIBE` or `SHOW` on ungranted connection
+  tables. Bind and catalog errors omit name suggestions, and Igloo returns
+  a permission denial if it cannot verify access.
 - An Iceberg REST catalog's tables are looked up as the catalog names them,
   in their own case: `partner.campaigns.Spend` is not
   `partner.campaigns.spend`. `iceberg_scan`, `iceberg_metadata` and

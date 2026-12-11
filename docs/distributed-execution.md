@@ -1453,10 +1453,11 @@ other manifests only with that port open between them, or say `object`.
 
   | Metric | Labels | Meaning |
   |---|---|---|
-  | `igloo_distributed_queries_total` | `outcome` = `ok`, `error`, `out_of_memory`, `canceled`, `fallback` | Statements whose parts ran on workers (`error`: an error in the data; `out_of_memory`: a part ran out of memory on a worker, also in smaller tasks), and statements that started to and ran on the coordinator instead |
-  | `igloo_distributed_fallbacks_total` | `reason` = `no_workers`, `worker_error`, `combine_error` | Why a statement ran on the coordinator after all |
+  | `igloo_distributed_queries_total` | `outcome` = `ok`, `error`, `out_of_memory`, `bitmap_memory`, `canceled`, `fallback` | Statements attempted on workers. `error` indicates a data error, `out_of_memory` means a worker ran out of memory even with smaller tasks, and `bitmap_memory` means a task's bitmaps exceeded their budget. |
+  | `igloo_distributed_fallbacks_total` | `reason` = `no_workers`, `worker_error`, `worker_memory`, `combine_error` | Why the coordinator took over. With `worker_memory`, workers ran out of memory and the coordinator ran the statement or wrote the table's files. |
   | `igloo_distributed_query_seconds` | | Time to run a statement's parts and combine them, before results are sent |
-  | `igloo_distributed_tasks_total` | `result` = `ok`, `retried`, `failed` | Parts sent to workers |
+  | `igloo_distributed_tasks_total` | `result` = `ok`, `retried`, `throttled`, `cache_race`, `failed` | Tasks sent to workers. `throttled` counts retries after object storage throttled a request, and `cache_race` counts retries after concurrent reads raced for a cache block. |
+  | `igloo_distributed_exchanging_queries_total` | `exchanges` = `local`, `object` | Statements that exchanged rows between stages, by where workers wrote those rows (worker disks or object storage) |
   | `igloo_distributed_workers` | | Workers that answered the last check |
   | `igloo_distributed_scanned_bytes_total` | | Data file bytes divided among workers |
   | `igloo_distributed_received_bytes_total` | | Partial results received |
@@ -1707,13 +1708,13 @@ On the Igloo server:
 | `IGLOO_WORKER_K8S_DEPLOYMENT`, `IGLOO_WORKER_K8S_NAMESPACE` | | `kubernetes`: the workers' Deployment, and its namespace if not the server's |
 | `IGLOO_WORKER_EC2_INSTANCE_IDS` | | `ec2`: the workers' instances |
 | `IGLOO_WORKER_START_COMMAND`, `IGLOO_WORKER_STOP_COMMAND` | | `command`: shell commands that start and stop all workers |
-| `IGLOO_WORKER_PRICE_PER_HOUR` | `0` | What a worker costs an hour, for weighing how many workers, or the large worker, a statement runs on (see [when](#when)); `0` for unknown, when the list price of `IGLOO_WORKER_INSTANCE_TYPE` stands for it (see [prices](#prices)) |
+| `IGLOO_WORKER_PRICE_PER_HOUR` | 0 | Hourly price for one worker when [choosing where a statement runs](#when). At 0, Igloo uses the [list price](#prices) for `IGLOO_WORKER_INSTANCE_TYPE` when known. |
 | `IGLOO_WORKER_INSTANCE_TYPE`, `IGLOO_WORKER_SPOT`, `IGLOO_CLOUD_REGION` | | The workers' instance type (`m7gd.4xlarge`, `Standard_D16pds_v6`, `n4-standard-16`), whether they run on Spot (`false`), and the region, for their list price where no price is set |
 | `IGLOO_LARGE_WORKER_INSTANCE_TYPE`, `IGLOO_LARGE_WORKER_SPOT` | | The same for the large worker |
 | `IGLOO_LARGE_WORKER` | | The pool's [large worker](#a-large-worker), `host[:port]` (port 7433 by default), which auto mode may run a statement on alone; empty for none. Needs `IGLOO_WORKERS` |
 | `IGLOO_LARGE_WORKER_COMPUTE` | | How to start and stop it: `kubernetes` (`IGLOO_LARGE_WORKER_K8S_DEPLOYMENT`, in the workers' namespace), `ec2` (`IGLOO_LARGE_WORKER_EC2_INSTANCE_IDS`), `command` (`IGLOO_LARGE_WORKER_START_COMMAND`, `IGLOO_LARGE_WORKER_STOP_COMMAND`), or empty when it always runs |
 | `IGLOO_LARGE_WORKER_CORES`, `IGLOO_LARGE_WORKER_MEMORY` | | Its cores and DuckDB memory limit (a size such as `400GiB`), for estimates while it is stopped and has not answered; required with `IGLOO_LARGE_WORKER_COMPUTE` |
-| `IGLOO_LARGE_WORKER_PRICE_PER_HOUR` | `0` | What it costs an hour; `0` for unknown |
+| `IGLOO_LARGE_WORKER_PRICE_PER_HOUR` | 0 | Hourly price for the large worker. At 0, Igloo uses the list price for `IGLOO_LARGE_WORKER_INSTANCE_TYPE` when known. |
 
 Distributed execution also needs `IGLOO_DUCKDB_TEMP_DIR` (set in the image),
 where partial results are kept while a statement combines them.
@@ -1725,8 +1726,12 @@ at least `10s`: how long it goes without hearing from any coordinator
 before it empties its caches by itself, for [erasure
 requests](#erasure-requests)), the server's storage settings, and
 `IGLOO_DUCKDB_*`, `IGLOO_CACHE_*`, `IGLOO_HTTP_ADDR` and `IGLOO_LOG_*` as on
-the server; with local exchanges, `IGLOO_EXCHANGE_MAX_SIZE` caps what they
-may take on its disk (empty: a quarter of its free space at a time).
+the server. `IGLOO_PREFETCH` defaults to `false` on workers. When enabled,
+`IGLOO_PREFETCH_CONCURRENCY` limits read-ahead requests in flight per
+worker (default 256). `IGLOO_MODEL_DIR` points to the local model pack
+for forecasting. With local exchanges, including those selected in
+`auto` mode, `IGLOO_EXCHANGE_MAX_SIZE` caps what they may take on the
+worker's disk (empty: a quarter of its free space at a time).
 
 ## Sizing and cost
 
