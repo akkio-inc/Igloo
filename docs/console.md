@@ -40,12 +40,15 @@ Keys in the editor: Tab and Shift+Tab indent and outdent, Escape leaves the
 editor. In the results grid: arrow keys move, Enter (or a double click)
 opens a value in full, Ctrl+C (Cmd+C) copies it.
 
-**Data.** Schemas, tables and views with their columns, types and comments, a
-view's definition, and a sample of 100 rows. A table's row access policy and
-each column's masking policy and tags show as badges
-([policies](security-policies.md)); the sample shows what policies let the
-signed-in user see. Query in a worksheet opens a worksheet with a `SELECT` on
-the table, and Catalog page its page in the catalog.
+**Data.** The page reads `information_schema` and `pg_catalog.pg_views`
+as the signed-in user. It shows only schemas, tables, views and columns
+the user may see. Objects the user has no access to and other parties'
+clean-room tables stay hidden. Select a table or view to see
+column types and comments, the view definition or a 100-row sample.
+Badges show the table's row access policy and each column's masking policy
+and tags. The sample applies those [policies](security-policies.md).
+*Query in a worksheet* opens a `SELECT` on the table, and *Catalog page*
+opens its catalog entry.
 
 **Catalog.** Search over the names, descriptions, columns, column
 descriptions, tags and owners of every table and view the signed-in user

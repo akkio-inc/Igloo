@@ -3,8 +3,10 @@
 Igloo has the functions an agency's analytics team reaches for every day:
 sketches that merge into deduplicated reach across campaigns, platforms and
 days; geometry and H3 functions for DMA, zip code and store-radius reporting;
-and DuckDB's approximate, statistical and time zone functions. They come from
-three DuckDB extensions baked into the image, and from DuckDB itself:
+and DuckDB's approximate, statistical and time zone functions. Alongside
+DuckDB's built-ins and the three extensions below, the image bundles
+Igloo's own `rb` extension. Its `rb_count_distinct` aggregate counts
+distinct integer IDs exactly using roaring bitmaps.
 
 | Extension | License | What it adds |
 |---|---|---|

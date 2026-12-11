@@ -14,12 +14,12 @@ module from other code, because it configures its own providers.
 |---|---|
 | VPC | New VPC (`10.0.0.0/16` by default) across up to three availability zones: public subnets (NAT gateway, load balancer), private subnets (nodes), database subnets (RDS). One NAT gateway by default. A free S3 gateway endpoint keeps table reads and writes off the NAT gateway. |
 | EKS | Cluster with the VPC CNI (NetworkPolicy enforcement on), kube-proxy and CoreDNS add-ons. Kubernetes secrets are encrypted with a KMS key. One managed node group: 2 x `r7gd.xlarge` (Graviton, 4 vCPU, 32 GiB, 237 GB local NVMe SSD), 150 GiB encrypted gp3 root volume each, Amazon Linux 2023. The NVMe instance store holds kubelet's and containerd's directories, and with them DuckDB's spill files ([Spill on local NVMe](#spill-on-local-nvme)). |
-| S3 | Private bucket for Iceberg data, tables under `s3://<bucket>/warehouse`. All public access blocked, SSE-S3 encryption (or your KMS key), a policy that rejects requests without TLS, a lifecycle rule that removes abandoned multipart uploads. Versioning optional. |
+| S3 | Private bucket for Iceberg data under `s3://<bucket>/warehouse`. Public access is blocked, encryption is SSE-S3 (or your KMS key), and requests require TLS. Lifecycle rules abort incomplete multipart uploads after one day and expire objects under <code>warehouse/_igloo_shuffle/</code> after one day (`expire-shuffle`). Versioning is optional. |
 | RDS | PostgreSQL 18, `db.t4g.small`, 20 GiB gp3 (autoscaling to 100 GiB), encrypted, private, reachable only from the cluster, TLS required with hybrid post-quantum key exchange (`X25519MLKEM768` with classical fallback), 7 days of backups, deletion protection on. One database, `igloo`, holds the catalog (schema `public`) and Igloo's users (schema `igloo_auth`). |
 | IAM | Two roles for service accounts (IRSA): one for the igloo pods and one for the Lakekeeper catalog. Each can be assumed only by its own Kubernetes service account and can only list, read, write and delete objects under `warehouse/` in the bucket. A third, `<name_prefix>-engines`, with the same access, can be assumed only by the igloo role: Igloo assumes it, with a session policy for one table, to hand [other engines](../../docs/external-engines.md) credentials for that table for an hour. |
 | Kubernetes | Namespace `igloo`, Secrets `igloo-admin` (key `password`), `igloo-database` (key `url`), `igloo-catalog-encryption` (key `encryption-key`), and `igloo-tls` when TLS is on. |
 | Helm | The Igloo chart: 2 igloo pods (1.5 CPU, 12 GiB each), the Lakekeeper catalog, and a ClusterIP SQL service (or a Network Load Balancer with `expose_sql`). |
-| Workers | Unless `workers_enabled = false`: node groups for [distributed-execution workers](#distributed-execution-workers), Spot with an on-demand fallback, from zero nodes, the Kubernetes cluster autoscaler to scale them, and an IAM role for it; with `large_worker_enabled`, a node group for one large worker too. Workers get an IAM role of their own: read the warehouse, write `_igloo_shuffle/` only. They write tables' files with credentials Igloo makes from the engines role for one task's directory ([security](../../docs/distributed-execution.md#security)). |
+| Workers | Unless `workers_enabled = false`: node groups for [distributed-execution workers](#distributed-execution-workers), Spot with an on-demand fallback, from zero nodes, the Kubernetes cluster autoscaler to scale them, and an IAM role for it; with `large_worker_enabled`, a node group for one large worker too. Workers get an IAM role of their own: read the warehouse, write <code>_igloo_shuffle/</code> only. They write tables' files with credentials Igloo makes from the engines role for one task's directory ([security](../../docs/distributed-execution.md#security)). |
 
 ## Prerequisites
 
@@ -277,8 +277,9 @@ waits for workers at most `workers.startTimeout` (3 minutes) and then runs
 on its igloo pod, so a statement that meets a Spot shortage may run without
 workers; the next one gets the on-demand nodes. EKS managed node groups
 drain a Spot node once AWS sends a rebalance recommendation for it, which
-usually comes before the two-minute notice, and a stopping worker finishes
-its tasks for up to 30 seconds; what it has not finished runs again on
+usually comes before the two-minute notice. A stopping worker has up to
+110 seconds to finish active tasks and serve exchange files within the
+pod's 125-second termination grace period. Unfinished tasks run again on
 other workers. (A worker reads the two-minute notice from instance metadata
 itself only with a hop limit of 2, which these node groups keep at 1, so
 pods cannot take the node's credentials.)
@@ -300,8 +301,10 @@ and costs nothing while stopped.
 Set `workers_price_per_hour` and `large_worker_price_per_hour` to what a
 node costs, so auto mode can weigh price: in us-east-1, an `r7gd.16xlarge`
 lists at about $4.36 an hour on-demand, an `m7gd.4xlarge` at about $0.85,
-and Spot runs 50 to 70% below on-demand, varying by zone and hour. Left at
-0, the price is unknown.
+and Spot runs 50 to 70% below on-demand, varying by zone and hour. At
+`0`, Igloo uses its built-in list price for a known machine. The module
+passes the instance type (`instanceType`), Spot setting (`spot`) and
+`region` to the chart for this lookup.
 
 ## Common settings
 

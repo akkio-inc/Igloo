@@ -227,9 +227,8 @@ is worse than none, so it stops at tables.
 The catalog shows each user only what they may see, which is what they may
 read or change:
 
-- Users with the reader, writer or admin role read every table, so they see
-  every schema, table and view, the locations files were loaded from, and
-  the lineage between them.
+- The reader, writer and admin roles see the warehouse's schemas, tables,
+  views, load locations and lineage, subject to the clean-room rules below.
 - A user with the role none sees the tables and views they have a grant
   on (any privilege, on the object or its schema) or own, and the schemas
   those are in. Of every other object they learn nothing from the catalog:
@@ -237,9 +236,8 @@ read or change:
   `igloo.tables` and the other views, in `igloo_comments()` and
   `pg_description`, or in `igloo.policy_references` and
   `igloo.tag_references`.
-- A connection's table shows, as it is read, to admins and to whoever has
-  a grant on it, its schema or its connection; the built-in roles do not
-  cover connections, so readers and writers see none without a grant.
+- Admins see a connection's tables. All other users, including readers and
+  writers, need a `SELECT` grant on the table, its schema or the connection.
 - An edge of the lineage between a table they may see and one they may
   not shows the latter without a name, and says nothing else about it:
   the console draws "1 hidden upstream table". An edge between two tables
@@ -257,10 +255,13 @@ read or change:
   their own party, whatever anyone else's role, admins included, and no
   edge to or from one shows to anyone else, not even without its name.
 
-Table and column names stay visible to every user through the system
-catalogs (`information_schema`, `pg_catalog`, `duckdb_tables()`), as before;
-what `information_schema.tables` adds (owners, descriptions, sizes) is
-limited like the rest.
+The `information_schema` and `pg_catalog` compatibility views enforce these
+rules to schemas, tables, views, columns, functions and attached
+connections. Flight SQL's `GetTables` returns the same tables and columns
+the user could list in SQL. Igloo blocks direct calls to `duckdb_tables()`
+and other raw DuckDB metadata functions for users with role `none`. It
+also blocks them for readers and writers whenever a connection is attached
+or a clean-room confinement exists.
 
 ## OpenLineage
 
@@ -336,9 +337,12 @@ Snowflake's columns (`function_schema`, `function_name`,
 `argument_signature`, `data_type`, `function_definition`, `comment` and
 others), and `information_schema.procedures` has Snowflake's columns and
 no rows, as Igloo has no procedures.
-Their own columns, rows and table types are DuckDB's, connections'
-catalogs included, so tools that list tables through them, such as Flight
-SQL clients' `GetTables`, see what they did before.
+Flight SQL metadata calls such as `GetTables` use the caller's filtered
+`information_schema` views. As in `pg_catalog`, the caller's role, grants,
+ownership and clean-room visibility determine which objects appear,
+including attached connections. Raw functions such as `duckdb_tables()`
+are blocked for role `none`, and for readers and writers while a connection
+is attached or a clean-room confinement exists. See [Who sees what](#who-sees-what).
 
 `SHOW OBJECTS [IN SCHEMA name]` lists the catalog's schemas, tables, views
 and external tables (`kind` `EXTERNAL TABLE`) with `schema_name`, `name`,

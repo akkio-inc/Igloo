@@ -45,9 +45,9 @@ erasure:
   # empty; requests running when it changes must be made again.
   existingSecret: ""
 
-# PostgreSQL database for Igloo's users (schema "igloo"). Usually the same
-# database as the catalog's. When this is empty Igloo uses catalog.database, and
-# when both are empty, the bundled PostgreSQL (postgresql.enabled).
+# PostgreSQL database for users (schema "igloo_auth") and Igloo's other
+# "igloo_*" schemas. When empty, Igloo uses catalog.database. When both are
+# empty, it uses the bundled PostgreSQL (postgresql.enabled).
 metadataDatabase:
   # Secret with key "url" (postgresql://...) -> IGLOO_METADATA_DATABASE_URL.
   existingSecret: ""

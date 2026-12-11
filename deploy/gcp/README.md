@@ -14,12 +14,12 @@ Run it as a root module: it configures its own providers.
 | VPC and subnet | One regional subnet with secondary ranges for pods and services (VPC-native), Private Google Access, flow logs |
 | Cloud Router and Cloud NAT | Outbound internet for the private nodes, which pull images from `ghcr.io` and `quay.io` |
 | GKE Autopilot cluster | Regional, private nodes, Workload Identity, DNS-based control-plane endpoint authorized by IAM, dedicated node service account |
-| GCS bucket | Uniform bucket-level access, public access prevention enforced, soft delete (7 days), optional versioning. Tables live under `gs://<bucket>/warehouse` |
-| Service accounts | `<name>-igloo` (query engine) and `<name>-catalog` (Lakekeeper), each with object read/write (`roles/storage.objectAdmin`) and bucket metadata read (`roles/storage.legacyBucketReader`) on the warehouse bucket only; `<name>-nodes` for the nodes (logging and monitoring only) |
-| Workload Identity bindings | Kubernetes service account `igloo` (in the namespace) acts as `<name>-igloo`; `igloo-catalog` acts as `<name>-catalog` |
-| HMAC key | For `<name>-igloo`; the query engine's GCS credential (see [Storage access](#storage-access)) |
+| GCS bucket | Uniform bucket-level access, public access prevention, 7-day soft delete and optional versioning. Tables live under `gs://<bucket>/warehouse`. Lifecycle rules abort incomplete multipart uploads after one day and expire objects under <code>warehouse/_igloo_shuffle/</code> after one day. |
+| Service accounts | `<name>-igloo` (query engine) and `<name>-catalog` (Lakekeeper) each have `roles/storage.objectAdmin` and `roles/storage.legacyBucketReader` on the warehouse bucket. With workers enabled, `<name>-worker` reads the bucket and creates objects only in shuffle and statement write directories. `<name>-nodes` handles node logging and monitoring. |
+| Workload Identity bindings | Kubernetes accounts `igloo` and `igloo-catalog` act as `<name>-igloo` and `<name>-catalog`. With workers enabled, `igloo-worker` acts as `<name>-worker`. |
+| HMAC keys | One for `<name>-igloo` and, with workers enabled, one for `<name>-worker`. DuckDB uses them for [storage access](#storage-access). |
 | Cloud SQL for PostgreSQL 17 | Private IP only (private services access), TLS required, daily backups and point-in-time recovery, generated password. One database, `igloo`: the catalog uses schema `public`, Igloo's users and roles use schema `igloo_auth` |
-| Kubernetes namespace and Secrets | `igloo-admin` (`password`), `igloo-database` (`url`), `igloo-catalog-encryption` (`encryption-key`), `igloo-gcs-hmac` (`hmac-key-id`, `hmac-secret`), and `igloo-tls` when you supply a certificate |
+| Kubernetes namespace and Secrets | `igloo-admin` (`password`), `igloo-database` (`url`), `igloo-catalog-encryption` (`encryption-key`), and `igloo-tls` when you supply a certificate. `igloo-gcs-hmac` and, with workers enabled, `igloo-gcs-hmac-worker` each hold `hmac-key-id` and `hmac-secret`. |
 | Helm release `igloo` | The chart at `../helm/igloo`, wired to everything above |
 | Compute classes | Unless `workers_enabled = false`, `igloo-workers` (Spot first, then on-demand) for [distributed-execution workers](#distributed-execution-workers), and with `large_worker_enabled`, `igloo-large-worker`, installed by the Helm release `igloo-compute-classes` from `compute-classes/` |
 | Google APIs | Compute, GKE, Cloud SQL Admin, Service Networking, IAM, IAM Credentials, STS, Storage, Resource Manager. Left enabled on destroy |
@@ -33,7 +33,7 @@ uniform (2 vCPU and 8 GiB each by default), which suits per-pod billing:
 - **Bin-packing waste on Standard.** After GKE's reservations and its
   DaemonSets, an e2-standard-4 (4 vCPU, 16 GB) has room for one igloo pod, not
   two. Two replicas need two such nodes: about $196 a month on demand, plus
-  about $20 of boot disks, to run about $191 of Autopilot pod requests.
+  about $20 of boot disks, to run about $208 of Autopilot pod requests.
 - **Cluster fee.** Both modes charge $0.10 per cluster-hour (about $73 a month),
   and the GKE free tier credits $74.40 a month per billing account against
   Autopilot and zonal Standard clusters. A regional Standard cluster, which you
@@ -180,18 +180,20 @@ See `variables.tf` for the network ranges and the rest.
 
 ## Cost estimate
 
-Defaults in us-central1, at on-demand list prices, per month. Prices change;
-check the [pricing calculator](https://cloud.google.com/products/calculator).
+Monthly estimates for us-central1 assume 730 hours. The igloo pod estimate
+uses the general-purpose Autopilot CPU, memory and ephemeral SSD rates,
+with the same storage rate on Spot. See [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing)
+and the [pricing calculator](https://cloud.google.com/products/calculator).
 
 | Item | Approx. per month |
 |---|---|
 | GKE Autopilot cluster fee ($0.10/hour) | $73, offset by the $74.40 free-tier credit (one per billing account) |
-| 2 igloo pods (2 vCPU, 8 GiB, 50 GiB ephemeral storage each) | $191 ($60 with `spot = true`) |
+| 2 igloo pods (2 vCPU, 8 GiB memory, 101 GiB ephemeral storage each) | $208 ($77 with `spot = true`) |
 | Lakekeeper pod (0.25 vCPU, 0.25 GiB) | $9 |
 | Cloud SQL, db-custom-1-3840, zonal, 10 GB SSD, backups | $52 ($100 with `db_high_availability`) |
 | Cloud NAT | $3, plus $0.045 per GiB processed (mostly image pulls) |
 | Cloud Storage, Standard, regional | $0.020 per GiB stored, plus operations ($2 for 100 GiB) |
-| **Total, before storage growth** | **about $255 on demand; about $125 with `spot = true`** |
+| **Total, before storage growth** | **about $272 on demand, about $141 with `spot = true`** |
 
 Workers and the large worker cost nothing while stopped; while they run,
 their nodes are billed by the hour.
@@ -220,10 +222,11 @@ The igloo pods then get the node selectors
 `cloud.google.com/machine-family: c3` and
 `cloud.google.com/gke-ephemeral-storage-local-ssd: "true"`, and Autopilot
 runs them on nodes of that series whose ephemeral storage, and so every
-`emptyDir`, is on Local SSD. The pods' ephemeral-storage request
-(`spill_size`) may then exceed the general-purpose class's 122 GiB, up to the
-machine type's Local SSD less what GKE reserves; Autopilot picks a machine
-type with enough. It works with `spot = true`.
+`emptyDir`, is on Local SSD. Each igloo pod requests `spill_size` +
+`igloo_cache_size` + 1 GiB for temporary files and logs (101 GiB by
+default). On Local SSD this may exceed the general-purpose class's 122 GiB,
+up to the machine's Local SSD capacity less what GKE reserves. Autopilot
+picks a machine with enough space. It works with `spot = true`.
 
 It is not the default because it changes how the pods are billed: Autopilot
 charges for the whole VM of a selected machine series, plus a premium, rather
@@ -299,17 +302,19 @@ The classes are installed by a small chart of the module's own,
 cluster's API to plan and so cannot be created in the same apply as the
 cluster. Set `workers_price_per_hour` and `large_worker_price_per_hour` to
 what a node costs, so auto mode can weigh price; Spot is typically 60 to 91%
-below on-demand. Left at 0, the price is unknown.
+below on-demand. At `0`, Igloo looks up the machine in its built-in list
+price table using the `instanceType`, `spot` and `region` values the module
+passes to the chart.
 
 ## Storage access
-
-The two components reach the bucket differently:
 
 - **igloo (DuckDB) uses an HMAC key.** DuckDB reads and writes GCS through the
   S3-compatible XML API, which accepts only HMAC keys, not Google OAuth tokens
   or Workload Identity. The module creates an HMAC key for the `<name>-igloo`
   service account and stores it in the `igloo-gcs-hmac` Secret. The key can do
   exactly what that service account can: read and write objects in this bucket.
+- **Workers** use the `<name>-worker` HMAC key from `igloo-gcs-hmac-worker`
+  for the [workers' restricted storage access](#distributed-execution-workers).
 - **The catalog (Lakekeeper) uses Workload Identity.** It runs as the
   `<name>-catalog` service account with `LAKEKEEPER__ENABLE_GCP_SYSTEM_CREDENTIALS=true`
   (chart value `catalog.systemCredentials: gcp`), with no stored key.
@@ -317,7 +322,7 @@ The two components reach the bucket differently:
 The igloo pods also run as `<name>-igloo` through Workload Identity, so
 nothing changes here if a future DuckDB release accepts OAuth tokens.
 
-To rotate the HMAC key:
+To rotate the query engine's HMAC key, run
 
 ```sh
 tofu apply -replace=google_storage_hmac_key.igloo
@@ -369,8 +374,10 @@ kubectl -n igloo rollout restart deployment
   `sslmode=require`, which encrypts traffic but does not verify the server
   certificate: Cloud SQL signs it with a per-instance CA that is not in the
   images' trust stores. Traffic stays on the VPC's private peering.
-- **Bucket.** Public access prevention is enforced and access is granted only
-  through IAM (uniform bucket-level access) to the two Igloo service accounts.
+- **Bucket.** Public access prevention and uniform bucket-level access are
+  enabled. With `workers_enabled = true`, the module grants bucket access
+  to three Igloo service accounts (`<name>-igloo`, `<name>-catalog` and
+  `<name>-worker`). Disabling workers leaves the first two.
 - **Accepted Trivy findings**, each marked `trivy:ignore` in `storage.tf`:
   - GCP-0066, customer-managed encryption key. Data is encrypted at rest with
     Google-managed keys. CMEK is an organization-wide decision that also

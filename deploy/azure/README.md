@@ -34,10 +34,12 @@ Kubernetes workload identity.
   `Microsoft.DBforPostgreSQL`, `Microsoft.ManagedIdentity`, `Microsoft.Network`,
   `Microsoft.Storage`) if the subscription has not registered them yet.
 - vCPU quota in the region for the VM families you use. The defaults need the
-  `Standard DPSv6 Family` (2 to 6 vCPUs) and `Standard EPSv6 Family` (8 to 16
-  vCPUs); Spot nodes draw from the separate low-priority quota. Check with:
+  `Standard DPSv6 Family` for system nodes (2 to 6 vCPUs) and
+  `Standard EPDSv6 Family` for igloo nodes (8 to 16 vCPUs). Allow for
+  [workers](#distributed-execution-workers) as well. Spot nodes draw from
+  the separate low-priority quota. To check quotas, run
   ```sh
-  az vm list-usage --location eastus2 --output table | grep -i -E 'psv6|low-priority'
+  az vm list-usage --location eastus2 --output table | grep -i -E 'pd?sv6|low.?priority'
   ```
 - The Igloo chart at `deploy/helm/igloo` in this repository (or set `chart_path`).
 
@@ -89,7 +91,7 @@ documented in [variables.tf](variables.tf).
 | Igloo node pool | `Standard_E4pds_v6` × 2-4 | Ephemeral OS disk on each VM's local NVMe disk, which holds the spill directory. Label `igloo/pool=query`; Igloo pods select it. Spot when `spot_enabled`. |
 | Storage account | StorageV2, ZRS, hierarchical namespace | TLS 1.2, HTTPS only, no public blob access, shared keys off, firewall default deny, 7-day soft delete. |
 | ADLS Gen2 filesystem | `igloo` | Warehouse at `abfss://igloo@<account>.dfs.core.windows.net/warehouse`. |
-| Managed identities | `<name>-igloo`, `<name>-catalog`, `<name>-aks` | Federated credentials bind the first two to the `igloo` and `igloo-catalog` service accounts. |
+| Managed identities | `<name>-igloo`, `<name>-catalog`, `<name>-aks`, and `<name>-worker` when `workers_enabled = true` | Federated credentials bind the engine and catalog identities to `igloo` and `igloo-catalog`. The worker identity is federated to `igloo-worker`. |
 | PostgreSQL Flexible Server 17 | `B_Standard_B2s`, 32 GiB, 7-day backups, no HA | Private access only; TLS required; database `igloo`. |
 | Private DNS zone | `<name>.private.postgres.database.azure.com` | Linked to the VNet. |
 | Kubernetes namespace | `igloo` | Pod Security: `restricted` enforced, warned and audited. |
@@ -98,6 +100,10 @@ documented in [variables.tf](variables.tf).
 | Public IP | only with `expose_sql` | Static, so the address survives chart reinstalls. |
 | Worker node pools | unless `workers_enabled = false` | `workerspot` (Spot) and `workerreg` (Regular), `Standard_D16pds_v6` × 0-16, for [distributed-execution workers](#distributed-execution-workers); with `large_worker_enabled`, `largereg` (`Standard_E64pds_v6` × 0-1). The cluster autoscaler then uses the priority expander. |
 
+The storage account's `azurerm_storage_management_policy` includes the
+`expire-shuffle` rule. Block blobs under `<filesystem>/warehouse/_igloo_shuffle/`
+expire one day after their last modification.
+
 ### Role assignments
 
 | Identity | Role | Scope | Why |
@@ -105,7 +111,12 @@ documented in [variables.tf](variables.tf).
 | igloo | Storage Blob Data Contributor | the filesystem | DuckDB reads and writes table files. |
 | catalog | Storage Blob Data Contributor | the filesystem | Lakekeeper validates the warehouse and manages metadata files. |
 | catalog | Storage Blob Delegator | the storage account | Lakekeeper vends short-lived user-delegation SAS tokens. Azure accepts this permission only at account scope; it grants no data access by itself. |
+| worker | Storage Blob Data Reader | the filesystem | Workers read warehouse files. |
+| worker | Custom write role | the filesystem | Workers add and write blobs only in the exchange and table-write directories. |
 | aks (control plane) | Network Contributor | the resource group | AKS joins nodes to the subnet and attaches the static SQL IP to its load balancer. |
+
+The worker's write role allows `warehouse/_igloo_shuffle/*` for exchanges
+and `warehouse/*/data/igloo-write-*` for table files written by a statement.
 
 ## Connecting
 
@@ -298,10 +309,13 @@ memory.
 
 Set `workers_price_per_hour` and `large_worker_price_per_hour` to what a
 node costs, so auto mode can weigh price. Spot VMs typically cost 60 to 90%
-less than Regular ones, varying by region and over time. Left at 0, the
-price is unknown. Workers need vCPU quota for the `Standard DPSv6 Family`
-(Regular), the low-priority quota (Spot), and with the large worker 64 more
-vCPUs of the `Standard EPSv6 Family`.
+less than Regular ones, varying by region and over time. At `0`, Igloo
+looks up the machine in its built-in list price table using the chart's
+`instanceType`, `spot` and `region` values from the module. Regular
+`Standard_D16pds_v6` workers need vCPU quota for the `Standard DPDSv6 Family`.
+Spot workers draw on the low-priority quota. The optional
+`Standard_E64pds_v6` large worker needs 64 vCPUs of the
+`Standard EPDSv6 Family` when running on Regular capacity.
 
 ## Cost of the defaults
 

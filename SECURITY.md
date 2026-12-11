@@ -63,10 +63,18 @@ reference for every setting mentioned here.
   not sign in to the web console. Service accounts have no password and
   only admin-made tokens.
 - **Single sign-on** ([details](docs/sso.md)) to the web console uses
-  OpenID Connect's authorization code flow with PKCE, with state and nonce
-  checked in constant time, and verifies the ID token's signature against
-  the provider's published keys, its issuer, audience and expiry. The
-  issuer must be `https`. Identity provider accounts are matched to users by
+  OpenID Connect's authorization code flow with PKCE. Igloo checks state
+  and nonce in constant time. It checks the ID token's issuer, audience
+  and expiry and verifies its signature with the provider's published
+  keys. It accepts
+  RS256/384/512, ES256/384/512, PS256/384/512 and EdDSA. For ID tokens,
+  Igloo uses the supported algorithms the provider advertises in
+  `id_token_signing_alg_values_supported`. When the provider omits that
+  field, and for provider access tokens, the full list applies. Igloo
+  rejects symmetric (`HS*`) and unsigned (`none`) tokens. Unknown keys,
+  including post-quantum `AKP` keys for `ML-DSA`, can coexist with
+  supported keys in the provider's JSON Web Key Set (JWKS). The issuer
+  must be `https`. Identity provider accounts are matched to users by
   their stable subject, then a verified email, and never by name to a user
   with a password; allowed domains and groups limit who may sign in. No
   code, token, state or verifier is logged or put in a URL Igloo makes.
@@ -117,11 +125,31 @@ reference for every setting mentioned here.
   is refused. Users with role `none` may not call functions that read files
   or take a table's name (`read_parquet`, `iceberg_scan`, `query_table` and
   the like), nor macros an admin defined, since those could read data
-  without naming it. Views run with the querying user's privileges. Grants
+  without naming it. Igloo blocks file reads for this role before DuckDB
+  prepares the statement, so replacement scans and schema inference cannot
+  open a file. Views run with the querying user's privileges. Grants
   never allow what needs `admin`. A prepared statement is checked again
   before it runs when grants, the catalog or the session's settings changed,
-  so replacing a view or changing `search_path` cannot widen it. Table and
-  column names are visible to every user through the system catalogs.
+  so replacing a view or changing `search_path` cannot widen it.
+- **Catalog visibility.** The `information_schema` and `pg_catalog`
+  compatibility views filter schemas, tables, views, columns, functions and
+  attached connections for each session. The `igloo_metadata_visible`
+  check uses the caller's role, grants and ownership. Confined datasets
+  and results are visible only to their own party, even for admins.
+  Users with role `none` cannot call raw DuckDB metadata functions directly.
+  The same restriction applies to `reader` and `writer` while a connection
+  is attached or any clean-room confinement exists. The blocked functions
+  are `duckdb_tables`, `duckdb_views`, `duckdb_columns`, `duckdb_schemas`,
+  `duckdb_constraints`, `duckdb_dependencies`, `duckdb_indexes`,
+  `duckdb_databases`, `duckdb_sequences`, `duckdb_functions`, `duckdb_types`,
+  `duckdb_approx_database_count`, `pragma_database_size`,
+  `pragma_metadata_info`, `pragma_storage_info`, `duckdb_table_sample` and
+  `sql_auto_complete`. For these users, `DESCRIBE`, `SHOW`, `SUMMARIZE`,
+  `pragma_table_info` and `pragma_show` check the target's visibility.
+  When binding fails before authorization, Igloo strips `Did you mean`
+  suggestions and removes `Candidate bindings:` from catalog errors. If it
+  cannot verify access to the relations involved, it returns a permission
+  denial.
 - **Policies.** Masking policies, row access policies and tags
   ([details](docs/security-policies.md)) apply to every statement of every
   user, admins included, unless a policy's own expression exempts them.
@@ -147,11 +175,12 @@ reference for every setting mentioned here.
   warehouse's files directly (file functions, `COPY INTO`, pipes) nor call
   table functions that read tables by name. Tasks, pipes and materialized
   views run through their owners' policies. A [clone](docs/sql.md#clones)
-  of a table gets the table's policies and tags before it exists, waiting
-  for other replicas to learn of them the first time a name gets policies,
-  so no statement reads it unprotected; cloning needs `SELECT` on the table
-  and `CREATE` on the clone's schema, and a clone holds every row of its
-  source behind those policies. Policies are not a boundary for admins,
+  inherits its source's policies, tags and `data_retention_days`. Igloo
+  refuses a clone if the existing target has a conflicting retention.
+  It installs the policies before the clone exists and waits for other
+  replicas the first time a name gets policies. Cloning needs `SELECT` on
+  the source and `CREATE` on the target schema. The clone holds every source
+  row behind those policies. Policies are not a boundary for admins,
   who manage them and can read the warehouse's files, nor for other
   engines reading the Iceberg tables directly. Policy changes reach other
   replicas within 30 seconds, and one that cannot read them refuses
@@ -159,10 +188,10 @@ reference for every setting mentioned here.
   `IGLOO_ACCESS_MAX_STALENESS`.
 - **Connections to other databases.** Only admins create, change and drop
   [connections](docs/federation.md) to PostgreSQL, MySQL and Snowflake
-  databases. A
-  connection's tables need a `SELECT` grant (on the table, its schema or the
-  connection) for everyone but admins: the built-in roles `reader` and
-  `writer` do not cover them. Whenever connections are attached, every
+  databases and to external Iceberg REST catalogs. A connection's tables
+  need a `SELECT` grant (on the table, its schema or the connection) for
+  everyone but admins. The built-in roles `reader` and `writer` do not
+  cover them. Whenever connections are attached, every
   statement of a user who is not an admin is checked the way reads are for
   role `none`: DuckDB's plan must scan exactly the connection tables
   DuckDB's parse of the statement names, by type and table, with views
@@ -252,7 +281,13 @@ reference for every setting mentioned here.
   alone rather than failing them. They delete files only in the
   warehouse, only once no table in the catalog references them, holding the
   locks making a clone takes, and orphan files only after 3 days, as
-  maintenance does. They do not reach backups, bucket versions,
+  maintenance does. The `purge` step also aborts unfinished S3 and Google
+  Cloud Storage (GCS) multipart uploads and discards Azure staged blocks
+  under the request's tables, warehouse locations owned by no table or
+  view, and `_igloo_shuffle/`. It covers uploads started before a cutoff
+  five minutes after the latest deletion across requests, or five minutes
+  after this request was created if that was later. The `verify` step
+  checks that none remain. Erasure does not reach backups, bucket versions,
   soft-deleted objects, tables of connections, or copies outside the
   warehouse, such as what engines read with Iceberg REST credentials before
   the files were deleted.
@@ -404,9 +439,10 @@ reference for every setting mentioned here.
   interface, under a random path, which makes each commit apply once
   ([details](docs/operations.md#writes-when-the-catalog-fails)); the query
   sandbox does not let SQL reach it, and errors show the catalog's address
-  instead of the proxy's. Of a commit the catalog refused, the proxy
-  deletes only the files that the commit's own snapshots list as added,
-  under the table's location.
+  instead of the proxy's. Before forwarding a single-table or multi-table
+  commit to Lakekeeper, the proxy refuses any `remove-schemas` update on
+  a live table. When the catalog refuses a commit, the proxy deletes only
+  the files that commit's snapshots list as added under the table's location.
 - **Containers.** Igloo, its workers, the catalog, its PostgreSQL database
   and the bundled object store run with a read-only root filesystem, no
   Linux capabilities and no way to gain privileges, in the Helm chart and
@@ -423,10 +459,13 @@ reference for every setting mentioned here.
   limits and login history; at most 32 sign-ins run at once. Tokens are
   encrypted and authenticated with a key every replica shares, last an hour,
   never longer than the access token they were made from, and end at the
-  next request when the user is dropped or disabled, their password changes,
-  or that access token is dropped. Every request
-  is checked against the user's role and grants, which are read again each
-  time, before Igloo forwards it to Lakekeeper, and is recorded in the query
+  next request when the user is dropped or disabled, their password changes
+  (for tokens issued from a password), or the underlying access token is
+  dropped. Password-derived tokens fingerprint the verifier, the user's
+  credential epoch (`Epoch`) and creation time (`CreatedAt`). Re-enabling
+  the user or recreating the same name cannot restore an earlier token.
+  Igloo checks the user's current role and grants on every request before
+  forwarding it to Lakekeeper and records the request in the query
   history. Engines never learn Lakekeeper's address and never receive Igloo's
   storage keys: with a table they get STS credentials (an hour) whose session
   policy allows only that table's files, read-only unless the user has
@@ -443,11 +482,14 @@ reference for every setting mentioned here.
   Lakekeeper refuses moves and new UUIDs too, and Igloo hands non-admins
   credentials only for a table in the directory the catalog gave it. Names
   in paths are read as Lakekeeper reads them, nested namespaces are for
-  admins only, and a commit naming another table than its path is refused,
-  so a request is checked against the table it changes. Tables with masking
-  or row access policies, which Igloo enforces in the SQL it runs, cannot be
-  loaded or changed through the endpoint except by admins: their files hold
-  the unmasked data. Without TLS the port serves clients on private networks
+  admins only, and a commit naming another table than its path is refused.
+  Each `add-snapshot` manifest list must be under the table's own location.
+  Its path cannot contain `?`, `#`, `%`, `\` or a `.` or `..` segment.
+  Non-admins cannot write data or create, alter or drop objects in
+  `igloo_domains`, `igloo_bitmaps`, `igloo_refresh` or `clean_rooms`
+  through Iceberg REST. Only admins may load or change tables with masking
+  or row access policies through the endpoint. Their files hold the
+  unmasked data. Without TLS the port serves clients on private networks
   only, since passwords, tokens and credentials cross it (behind a proxy,
   such as the scale-to-zero gateway, the proxy's address counts, so enable
   TLS before exposing the proxy); with TLS it serves HTTPS only. What
@@ -469,12 +511,15 @@ reference for every setting mentioned here.
   reads a table function, a view, a temporary table, a connection's table or
   a Delta Sharing external table goes to workers, and a worker refuses a task
   whose SQL reads anything but the files its task lists, and files outside
-  the warehouse and allowed locations. Statements that masking or row
-  access policies apply to, directly or through a view, run on one replica:
-  workers read table files and could not apply the policies. Workers' DuckDB
-  has the server's sandbox and no catalog, no users and no credentials but
-  object storage's. Igloo and its workers talk TLS 1.3 on port 7433 and
-  accept only each other: both derive one key from `IGLOO_WORKER_SECRET`
+  the warehouse and allowed locations. Statements rewritten by masking or
+  row access policies can run on workers. Each stage reads protected tables
+  through the policy rewriter's subquery, so exchanges hold only masked
+  values and rows the caller may see. Clean-room confinements and rules on
+  external tables keep statements that touch those tables on one replica.
+  Workers' DuckDB has the server's sandbox and no catalog, no users and
+  no credentials except for object storage. Igloo and its workers use
+  TLS 1.3 on port 7433 and accept only each other. Both derive one key
+  from `IGLOO_WORKER_SECRET`
   (HKDF-SHA256, Ed25519) and refuse a peer that does not prove it holds it
   (compared in constant time); there is no plain-text mode, on private
   networks either. Protect the secret like the object storage keys, since a
@@ -512,19 +557,26 @@ reference for every setting mentioned here.
   a strict Content-Security-Policy and cannot be framed. Set
   `IGLOO_CONSOLE_ADDR=` to turn the console off.
 - **Arrow Flight SQL.** Port 31337 serves [Arrow Flight SQL](docs/flight-sql.md)
-  (gRPC). Clients sign in with a handshake carrying their Igloo password in
-  HTTP basic authentication, checked against the same SCRAM verifier with
-  the same failed-login delay, logging and login history as SQL logins.
-  Basic authentication sends the password itself, so with TLS configured the
+  (gRPC). In the handshake, clients send their user name and either their
+  Igloo password or an Igloo access token (`igloo_...`) using HTTP Basic
+  authentication. Passwords use the same SCRAM verifier and failed-login
+  limits as SQL logins. Both methods record the login. Clients can send the
+  access token directly as a `Bearer` token without a handshake.
+  Basic authentication sends the credential itself, so with TLS configured the
   port serves TLS only, and without TLS it serves only clients that connect
   to it as `localhost` (on the same machine, or through Docker's published
   ports, an SSH tunnel or `kubectl port-forward`), from this machine or a
   private network, as the console requires; others are refused before
-  their password is checked. The handshake returns a random bearer token
+  their credentials are checked. The handshake returns a random bearer token
   that is valid only on the connection it was issued on and ends with it.
-  Every statement and metadata call runs as the user through the same
-  authorization, sandbox, statement timeout and query history as SQL
-  clients. Set `IGLOO_FLIGHT_ADDR=` to turn it off.
+  Each connection allows 256 concurrent streams. A session can hold 256
+  open prepared statements, and a prepared query can bind up to 10,000
+  parameter rows totaling at most 16 MiB. Exceeding either the statement
+  or parameter limit returns `RESOURCE_EXHAUSTED`. Every statement and
+  metadata call runs under the same authorization, sandbox, timeout and
+  query history as SQL. If the session is busy, a concurrent metadata call
+  keeps its access token and immediately checks that the user may sign in
+  and that the token is still valid. Set `IGLOO_FLIGHT_ADDR=` to turn it off.
 - **Delta Sharing.** Port 8444 serves [Delta Sharing](docs/sharing.md) to
   outside recipients: over HTTPS, or without TLS only to requests addressed
   to `localhost` from this machine or a private network, as the console
@@ -532,7 +584,12 @@ reference for every setting mentioned here.
   Recipients authenticate with 256-bit bearer tokens that Igloo stores as
   SHA-256 hashes and checks in constant time; tokens expire, can be rotated,
   and are delivered through one-time activation links that only a button
-  press redeems. A recipient reads only the shares granted to it, and only
+  press redeems. Delta Sharing, the Clean Rooms API and activation-link
+  redemption share a per-IP limit on each replica. Failed authentication
+  backs off exponentially from 100 ms to 2 s. After 50 failures in
+  15 minutes, all three return HTTP 429 with `Retry-After`. The two APIs
+  return `RESOURCE_EXHAUSTED`, and the activation page returns HTML.
+  A recipient reads only the shares granted to it, and only
   the current version of a table unless the table was shared `WITH
   HISTORY`. Data files are downloaded from URLs Igloo signs and serves,
   each for one file, one token and one hour, with the path encrypted; every
@@ -545,12 +602,20 @@ reference for every setting mentioned here.
   query history. Partners' bearer tokens (`CREATE PROVIDER`) are stored
   encrypted and kept out of the history. DuckDB reads partners' files only
   through a loopback proxy, under a random path, that serves files the
-  provider listed for an external table and does not connect to loopback,
-  link-local or multicast addresses other than the provider's endpoint;
-  the sandbox is otherwise unchanged. Set `IGLOO_SHARING_ADDR=` to turn the
-  endpoint off. Tables with masking or row access policies are never
-  shared: recipients read files with their own tools, which cannot apply
-  Igloo's policies. `ALTER SHARE ... ADD TABLE` refuses them, and a shared
+  provider listed for an external table. Except for an admin-configured
+  provider endpoint, downloads refuse loopback, link-local, multicast,
+  unspecified (`0.0.0.0`, `::`), `0.0.0.0/8`, broadcast
+  (`255.255.255.255`) and non-link-local cloud metadata (`fd00:ec2::254`,
+  `100.100.100.200`) addresses. The check also covers blocked IPv4
+  addresses embedded in IPv6, including IPv4-mapped, NAT64
+  (`64:ff9b::/96`), SIIT (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`),
+  6to4 (`2002::/16`) and Teredo (`2001::/32`) forms. One blocked DNS
+  answer rules out the whole host. The proxy checks the peer IP again at
+  connect time to prevent DNS rebinding and stops at the third redirect.
+  Set `IGLOO_SHARING_ADDR=` to turn the endpoint off. Tables with masking
+  or row access policies are never shared. Recipients read files with their
+  own tools, which cannot apply Igloo's policies.
+  `ALTER SHARE ... ADD TABLE` refuses them, and a shared
   table that gains a policy is refused to recipients from then on (on other
   replicas within 30 seconds; one that cannot read the policies serves no
   table after `IGLOO_ACCESS_MAX_STALENESS`, until it can again), downloads
@@ -570,16 +635,18 @@ reference for every setting mentioned here.
   through any view, over SQL, Flight SQL and the web console. A partner's
   dataset, an external table, is read by no local user. Confined tables
   count as protected: users other than admins cannot read the warehouse's
-  or external tables' files directly, the Iceberg REST catalog refuses them
-  to everyone but admins and their own party, and Delta Sharing neither
-  shares nor serves them; confinements reach other replicas as policies do,
-  within 30 seconds, and result tables are confined from the moment their
-  template exists. Only a dataset's party writes, replaces, drops or alters
-  it, and only a room's runs write its results. A dataset is a table or a
-  partner's external table, without masking or row access policies, which
-  only its owner in the catalog (or the owning role's members) or an admin
-  puts in a room: reading a table is not enough to take it from others; the
-  catalog shows it to its own party alone, and only that party clones it.
+  or external tables' files directly. The Iceberg REST catalog permits
+  only admins and a table's own party to load it. When a non-admin loads
+  a clean-room result or refreshes its storage credentials, the credentials
+  are always read-only, even for a user with write grants. Delta Sharing
+  neither shares nor serves confined tables. Confinements reach other
+  replicas within 30 seconds, and result tables are confined from the
+  moment their template exists. In SQL, only a dataset's party writes,
+  replaces, drops or alters it, and only the room's runs write its results.
+  A dataset is a table or a partner's external table without masking or
+  row access policies. Only its catalog owner, members of the owning role
+  or an admin can put it in a room. Once confined, the table is visible
+  in the catalog only to its own party, and only that party can clone it.
   Templates are checked on DuckDB's parse of them, with anything unknown
   refused, so that identifiers appear only in joins between datasets and
   in counts, and aggregates take bare columns; they run only after every

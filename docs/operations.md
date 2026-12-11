@@ -36,7 +36,7 @@ Every user has one built-in role, which applies to the whole warehouse:
 
 | Role | Can |
 |---|---|
-| `none` | Nothing on its own: only what [grants](#grants) allow, plus reading the system catalogs and their own history |
+| `none` | What their [grants](#grants) allow, plus the grant-filtered system catalogs and their own history |
 | `reader` | Run queries and `EXPLAIN`, and change their own session settings such as `search_path` and `TimeZone` |
 | `writer` | Everything a reader can, plus `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, creating, altering and dropping tables, views and schemas, comments, and table properties such as snapshot retention |
 | `admin` | Everything, including users, roles and grants, secrets, `ATTACH`, global settings, `EXPLAIN ANALYZE`, and several statements in one prepared statement |
@@ -267,7 +267,7 @@ using all of its cores.
   second: what the container's memory limit leaves of its working set, and
   the machine's available memory. When that falls below an eighth of
   Igloo's memory (at least 512 MiB), Igloo first lowers DuckDB's memory
-  limit, down to half of `IGLOO_MEMORY_LIMIT` at most, and on a replica
+  limit, down to half of `IGLOO_DUCKDB_MEMORY_LIMIT` at most, and on a replica
   below what DuckDB holds where that is less than its limit, so that DuckDB
   drops the parts of files it keeps in memory and writes buffers to its
   spill files, and gives their memory back at once (a worker, whose DuckDB
@@ -896,8 +896,9 @@ none.
 
 ## Connections to other databases
 
-[Connections](federation.md) to PostgreSQL, MySQL and Snowflake databases are kept in
-the metadata database and attached by each replica when it starts, so after
+[Connections](federation.md) to PostgreSQL, MySQL and Snowflake databases
+and to external Iceberg REST catalogs (`TYPE iceberg`) are kept in the
+metadata database and attached by each replica when it starts, so after
 `CREATE CONNECTION`, restart the replicas (`docker compose restart igloo`,
 or `kubectl rollout restart deployment/igloo`); changes to credentials,
 hosts and timeouts and `DROP CONNECTION` need none. Each replica checks
@@ -1074,11 +1075,14 @@ Igloo's metrics, besides the standard Go and process metrics:
 | `igloo_prefetch_present_blocks_total`, `igloo_prefetch_errors_total` | | Blocks it found cached already, and reads ahead that failed (the scans then read the block themselves) |
 | `igloo_id_domain_ids_assigned_total` | `domain` | Ids [ID domains](sql.md#id-domains) gave new values |
 | `igloo_id_domain_rows_filled_total` | `domain` | Rows of member tables whose ids were filled in after they were written |
-| `igloo_id_domain_assignments_skipped_total` | `reason` | Assignments left to maintenance: `busy` (another writer held the domain's lease) or `exhausted` (every id below 2^32 handed out) |
+| `igloo_id_domain_assignments_skipped_total` | `reason` | Assignments left to maintenance because another writer held the domain's lease (`busy`), all IDs below 2^32 were assigned (`exhausted`), or an erasure deleted dictionary entries during assignment (`erased`) |
 | `igloo_report_calls_total` | `path` = `index`, `index+scan`, `ids`, `scan` | [Report API](media-analytics.md#report-api) calls prepared, by how they count: from bitmap indexes, people from them and the rest from a scan, through ID domains' ids, or from the tables' values; `ids` and `scan` are both `scan` in the calls' `path` column |
 | `igloo_report_ctes_recognized_total` | | Common table expressions of reports that `IGLOO_REPORT_REWRITE` answered through the report API ([reports as written](media-analytics.md#reports-as-written)) |
 | `igloo_report_rewrite_fallbacks_total` | | Statements whose recognized reports failed to prepare and were prepared as written instead |
 | `igloo_bitmap_index_statements_total` | | Statements prepared whose counts of distinct members in SQL read [bitmap indexes](sql.md#bitmap-indexes) instead of the tables (report API calls count in `igloo_report_calls_total`) |
+| `igloo_bitmap_reruns_total` | | Statements rerun with DuckDB's hash aggregation after their roaring bitmaps exceeded the memory budget for counting distinct IDs |
+| `igloo_shared_prepares_total` | `lock` = `shared` | Statements prepared under the shared catalog lock, which permits concurrent prepares, binds and catalog listings |
+| `igloo_process_threads` | | Current process thread count, including Go and DuckDB threads. Reports 0 when the count is unavailable. |
 | `igloo_log_lines_dropped_total` | | Log lines dropped because stderr, or what reads it, did not keep up. Logging never holds a statement up: Igloo holds up to 4 MiB of lines, drops the rest, and says so in a warning at most once a minute (see `IGLOO_LOG_LEVEL` in [configuration](configuration.md)) |
 | `igloo_memory_exits_total` | | Times Igloo exited because a statement it canceled for running out of memory did not stop, or DuckDB went on with its work after it did, and memory was nearly gone (see [sizing](#sizing)) |
 | `igloo_snowflake_implicit_conversions_total` | | Statements in [Snowflake's dialect](snowflake-sql.md#implicit-conversions) that DuckDB could bind only with Snowflake's implicit conversions, which Igloo then made |

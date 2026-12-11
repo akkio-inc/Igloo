@@ -40,15 +40,20 @@ the user's or role's setting.
   role's setting. **The web console** takes the setting, and a worksheet
   can start with `SET sql_dialect = 'snowflake';`. The console's own pages
   and Flight SQL's catalog calls are always read as DuckDB's.
-- **Drivers' and BI tools' catalog queries**, which name `pg_catalog`,
-  `pg_` functions and tables or use PostgreSQL's `E'...'` strings, pass
-  untranslated whatever the dialect. Other statements a tool writes for
-  PostgreSQL are read as Snowflake's in a Snowflake session; give a role the
-  setting only when its clients send Snowflake SQL.
+- **Drivers' and BI tools' catalog queries** pass untranslated when they
+  use the `pg_catalog.` qualifier or a name on Igloo's list of PostgreSQL
+  system tables, views and functions, such as `pg_class` or `pg_get_expr`.
+  PostgreSQL's `E'...'` strings and `OPERATOR(...)` syntax also trigger
+  pass-through. A user table or function whose name merely starts with
+  `pg_` follows the session's Snowflake dialect.
 - **Views, tasks, pipes, alerts and materialized views** created in
-  Snowflake's dialect store their translation, which is DuckDB SQL: they run
-  the same in every session, and `DESCRIBE` and `duckdb_views()` show the
-  translation. Translations call macros named `sf_...` (such as
+  Snowflake's dialect store their translation as DuckDB SQL and run the
+  same in every session. Read a visible view's translated definition in
+  `pg_views.definition`. Unrestricted sessions can also read
+  `information_schema.views.view_definition`.
+  Igloo blocks direct calls to `duckdb_views()` for users with role `none`,
+  and for other non-admins when a connection is attached or a clean-room
+  confinement exists. Translations call macros named `sf_...` (such as
   `sf_add_days`) that every session has.
 - **Scripts** sent as one query are split as Snowflake splits them, so a
   `;` inside a `'it\'s; fine'` string or after a `//` comment does not end
@@ -352,8 +357,8 @@ comparison reads `a || b`, which Igloo does not convert; write
   ORDER BY CASE k WHEN ...` sorts by the alias, where DuckDB would read
   `k` as a column (and find it in both tables). Not for `SELECT DISTINCT`
   or a set operation.
-- Time travel with `AT (TIMESTAMP => ...)` and `AT (OFFSET => -seconds)`,
-  the table's alias written after it as Snowflake does.
+- Time travel with `AT (TIMESTAMP => ...)`, `AT (OFFSET => -seconds)` or
+  `AT (VERSION => ...)`. The table's alias follows the clause.
 
 ### Types
 
@@ -594,7 +599,7 @@ These fail with SQLSTATE `0A000` and a hint:
   ...`: name the columns in its query); `AUTOINCREMENT` and `IDENTITY`
   columns; `COLLATE`.
 - `CONNECT BY`, the `(+)` outer join, `MATCH_RECOGNIZE`, `CHANGES`,
-  `BEFORE (...)` and `AT (STATEMENT => ...)`, `RESULT_SCAN` and
+  `BEFORE (...)`, `AT (STATEMENT => ...)`, `AT (STREAM => ...)`, `RESULT_SCAN` and
   `SEMANTIC_VIEW`.
 - Snowflake's ML classes other than those [Igloo has](ml-functions.md)
   (`SNOWFLAKE.ML.CUSTOM_CLASSIFIER` and the like), the Model Registry's

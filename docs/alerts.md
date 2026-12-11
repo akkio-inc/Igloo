@@ -6,10 +6,10 @@ email or any webhook, with nothing else to run:
 - **Alerts** run a query on a schedule and send a notification when it
   returns rows: spend pacing off plan, a partner's daily file missing, a
   KPI out of range.
-- **Built-in operational alerts** report failed task, pipe and
-  materialized view runs, files that failed to load, pipes that stopped
-  receiving files, long-running queries, bursts of failed logins and table
-  maintenance failures.
+- **Built-in operational alerts** report failed runs of tasks, pipes,
+  materialized views and dynamic tables, files that failed to load, pipes
+  that stopped receiving files, long-running queries, bursts of failed
+  logins and table maintenance failures.
 - **`SYSTEM$SEND_NOTIFICATION`** sends a message from a task, such as
   "the client report is ready".
 
@@ -41,9 +41,9 @@ ALTER ALERT pacing RESUME;
 ```
 
 With `IDLE_PIPES = 26`, the channel hears of any pipe that has loaded no
-file for 26 hours, such as a partner's daily drop that did not arrive; with
-`FAILED_RUNS`, of every scheduled task, pipe or materialized view run that
-fails.
+file for 26 hours, such as a partner's daily drop that did not arrive.
+`FAILED_RUNS` reports failed scheduled runs of tasks, pipes, materialized
+views and dynamic tables.
 
 ## Notification integrations
 
@@ -235,7 +235,7 @@ ALTER NOTIFICATION INTEGRATION analytics_slack
 
 | Alert | Sends when | At most |
 |---|---|---|
-| `FAILED_RUNS` | A scheduled run of a task, pipe or materialized view fails, or an [erasure request](privacy.md) fails for good or is blocked | Once an hour per task, pipe, view or request |
+| `FAILED_RUNS` | A scheduled task, pipe, materialized view or dynamic table run fails, or an [erasure request](privacy.md) fails for good or is blocked | Once an hour per job or request |
 | `LOAD_ERRORS` | `COPY INTO`, or a pipe, could not load some files, or loaded them without some rows | Once an hour per table |
 | `IDLE_PIPES [= hours]` | A started pipe has loaded no file for that many hours (24 by default) since its last load, or since it was created | Once per that many hours per pipe |
 | `LONG_QUERIES [= minutes]` | A statement has run for that many minutes (60 by default) | Once per statement |

@@ -825,8 +825,10 @@ their order, the label's columns, the best iteration and the parameters.
 
 - The statements are Snowflake's, not `CREATE MODEL ... OPTIONS (...) AS
   SELECT` and `ML.<function>(MODEL m, ...)`: the tables above map one to
-  the other. `TRANSFORM`, `input_label_cols` (use `TARGET_COLNAME`),
-  `data_split_col` and the `'custom'` and `'seq'` splits, `l1_reg`,
+  the other. Only `IGLOO.ML.XGBOOST` supports the `'custom'` split with
+  `data_split_col`, a boolean column where TRUE marks validation rows.
+  No class supports the `'seq'` split.
+- `TRANSFORM`, `input_label_cols` (use `TARGET_COLNAME`), `l1_reg`,
   `auto_class_weights`, `warm_start`, hyperparameter tuning in `CREATE`
   (`num_trials`; the `AUTOML` classes search instead), other k-means
   initializations and distances, and model export are not supported.

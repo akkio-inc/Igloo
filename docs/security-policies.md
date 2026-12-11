@@ -226,15 +226,15 @@ dataset whose table gains one stops running.
   seconds on the others, to statements prepared before them too.
 - **Time travel** (`AT (VERSION => ...)`) reads old snapshots through
   today's policies, as does reading a branch or tag.
-- **Clones** ([details](sql.md#clones)) get their source's masking and row
-  access policies and tags, attached to the clone's name before the clone
-  exists. Unlike `CREATE TABLE AS`, a clone holds the source's raw rows and
-  shows each reader what the source would, so a user with `SELECT` on a
-  protected table and `CREATE` on a schema of their own sees no more of
-  their clone than of the table. The first clone of a protected table under
-  a new name waits 30 seconds, so that every replica protects it. If the
-  name already has a different policy or tag value of its own, from an
-  earlier table, the clone is refused until an admin changes one.
+- **Clones** ([details](sql.md#clones)) inherit the source's masking and
+  row access policies, tags and `data_retention_days`. Igloo attaches them
+  to the clone's name before it exists. The clone holds all the source's
+  raw rows and shows each reader what the source would. A user with
+  `SELECT` on a protected table and `CREATE` on a schema of their own sees
+  no more of the clone than of the source. The first clone of a protected
+  table under a new name waits 30 seconds so every replica protects it.
+  If an existing target has a different policy, tag value or retention
+  period, Igloo refuses the clone until the conflict is resolved.
 
 ## What is refused
 
@@ -274,6 +274,13 @@ While any table has policies:
   statistics (`duckdb_table_sample`, `pragma_storage_info`,
   `iceberg_metadata`, `iceberg_snapshots` of a protected table), and
   `PRAGMA` and `CALL` of anything but the catalog listings.
+
+Raw DuckDB metadata functions have a separate restriction, independent
+of masking or row access policies. Users with role `none` cannot call
+`duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`, `duckdb_schemas()`
+or other raw metadata functions directly. The same applies to readers and
+writers while a connection is attached or a clean-room confinement exists.
+Use the filtered `information_schema` or `pg_catalog` views.
 
 ## Cost
 

@@ -4,18 +4,18 @@ Monthly figures assume the suite runs 24 times a day, each run a separate burst 
 
 | Platform | Size | Scale | $/hour | Resume | Cold run | Warm run | $ per warm run | $ per burst | $ per month | Failed |
 |---|---|---|---|---|---|---|---|---|---|---|
-| igloo, scale to zero | c7g.2xlarge (local disk) | 10 | $0.289 | 15.8s | 14.4s | 11.2s | $0.0009 | $0.0072 | $46.35 | - |
-| igloo, scale to zero | c7g.2xlarge (S3) | 10 | $0.289 | 16.1s | 58.9s | 9.4s | $0.0008 | $0.011 | $48.98 | - |
-| igloo, scale to zero | c7g.4xlarge (S3, disk cache) | 10 | $0.578 | 15.0s | 7.9s | 5.5s | $0.0009 | $0.013 | $50.77 | - |
-| igloo, scale to zero | c7g.4xlarge (local disk) | 10 | $0.578 | 16.1s | 9.2s | 5.5s | $0.0009 | $0.014 | $51.06 | - |
-| igloo, scale to zero | c7g.4xlarge (S3, empty disk cache) | 10 | $0.578 | 15.1s | 28.5s | 5.5s | $0.0009 | $0.017 | $53.20 | - |
-| igloo, scale to zero | c7g.4xlarge (S3) | 10 | $0.578 | 14.2s | 34.5s | 5.5s | $0.0009 | $0.017 | $53.80 | - |
-| igloo, scale to zero | c7g.8xlarge (S3, disk cache) | 10 | $1.16 | 17.0s | 5.1s | 3.8s | $0.0012 | $0.026 | $60.33 | - |
-| igloo, scale to zero | c7g.8xlarge (local disk) | 10 | $1.16 | 17.6s | 7.3s | 4.2s | $0.0014 | $0.027 | $60.97 | - |
-| igloo, scale to zero | c7g.8xlarge (S3, empty disk cache) | 10 | $1.16 | 16.4s | 13.4s | 3.7s | $0.0012 | $0.029 | $62.11 | - |
+| igloo, scale to zero | c7g.2xlarge (local disk) | 10 | $0.341 | 15.8s | 14.4s | 11.2s | $0.0011 | $0.0072 | $46.35 | - |
+| igloo, scale to zero | c7g.2xlarge (S3) | 10 | $0.341 | 16.1s | 58.9s | 9.4s | $0.0009 | $0.011 | $48.98 | - |
+| igloo, scale to zero | c7g.4xlarge (S3, disk cache) | 10 | $0.630 | 15.0s | 7.9s | 5.5s | $0.0010 | $0.013 | $50.77 | - |
+| igloo, scale to zero | c7g.4xlarge (local disk) | 10 | $0.630 | 16.1s | 9.2s | 5.5s | $0.0010 | $0.014 | $51.06 | - |
+| igloo, scale to zero | c7g.4xlarge (S3, empty disk cache) | 10 | $0.630 | 15.1s | 28.5s | 5.5s | $0.0010 | $0.017 | $53.20 | - |
+| igloo, scale to zero | c7g.4xlarge (S3) | 10 | $0.630 | 14.2s | 34.5s | 5.5s | $0.0010 | $0.017 | $53.80 | - |
+| igloo, scale to zero | c7g.8xlarge (S3, disk cache) | 10 | $1.21 | 17.0s | 5.1s | 3.8s | $0.0013 | $0.026 | $60.33 | - |
+| igloo, scale to zero | c7g.8xlarge (local disk) | 10 | $1.21 | 17.6s | 7.3s | 4.2s | $0.0014 | $0.027 | $60.97 | - |
+| igloo, scale to zero | c7g.8xlarge (S3, empty disk cache) | 10 | $1.21 | 16.4s | 13.4s | 3.7s | $0.0013 | $0.029 | $62.11 | - |
 | snowflake | XS (Gen2) | 10 | $4.05 | - | 29.6s | 23.9s | $0.027 | $0.101 | $73.51 | - |
-| igloo, scale to zero | c7g.16xlarge (S3, disk cache) | 10 | $2.32 | 17.8s | 4.6s | 3.2s | $0.0020 | $0.053 | $79.79 | - |
-| igloo, scale to zero | c7g.16xlarge (S3, empty disk cache) | 10 | $2.32 | 17.7s | 10.7s | 3.2s | $0.0021 | $0.057 | $82.64 | - |
+| igloo, scale to zero | c7g.16xlarge (S3, disk cache) | 10 | $2.37 | 17.8s | 4.6s | 3.2s | $0.0021 | $0.053 | $79.79 | - |
+| igloo, scale to zero | c7g.16xlarge (S3, empty disk cache) | 10 | $2.37 | 17.7s | 10.7s | 3.2s | $0.0021 | $0.057 | $82.64 | - |
 | snowflake | XS (Gen1) | 10 | $3.00 | - | 79.1s | 37.2s | $0.031 | $0.116 | $84.56 | - |
 | snowflake | S (Gen1) | 10 | $6.00 | - | 34.3s | 26.0s | $0.043 | $0.157 | $115 | - |
 | snowflake | S (Gen2) | 10 | $8.10 | - | 23.9s | 17.7s | $0.040 | $0.189 | $138 | - |
@@ -23,12 +23,12 @@ Monthly figures assume the suite runs 24 times a day, each run a separate burst 
 | igloo | c7g.2xlarge (local disk) | 10 | $0.341 | - | 13.8s | 9.3s | $0.0009 | $0.0013 | $249 | - |
 | igloo | c7g.4xlarge (S3) | 10 | $0.630 | - | 31.2s | 5.6s | $0.0010 | $0.0055 | $460 | - |
 | igloo | c7g.4xlarge (local disk) | 10 | $0.630 | - | 9.3s | 5.5s | $0.0010 | $0.0016 | $460 | - |
-| igloo, scale to zero | c7g.8xlarge (S3, disk cache) | 100 | $1.16 | 15.6s | 28.6s | 25.2s | $0.0081 | $0.033 | $65.48 | - |
-| igloo, scale to zero | c7g.4xlarge (S3, disk cache) | 100 | $0.578 | 16.6s | 136.1s | 58.5s | $0.0094 | $0.034 | $65.98 | - |
-| igloo, scale to zero | c7g.8xlarge (S3, empty disk cache) | 100 | $1.16 | 16.7s | 102.3s | 25.2s | $0.0081 | $0.058 | $83.05 | - |
-| igloo, scale to zero | c7g.16xlarge (S3, disk cache) | 100 | $2.32 | 15.3s | 17.3s | 15.6s | $0.010 | $0.060 | $84.60 | - |
-| igloo, scale to zero | c7g.4xlarge (S3, empty disk cache) | 100 | $0.578 | 16.3s | 333.3s | 59.1s | $0.0095 | $0.066 | $89.05 | - |
-| igloo, scale to zero | c7g.16xlarge (S3, empty disk cache) | 100 | $2.32 | 16.0s | 58.2s | 15.6s | $0.010 | $0.086 | $104 | - |
+| igloo, scale to zero | c7g.8xlarge (S3, disk cache) | 100 | $1.21 | 15.6s | 28.6s | 25.2s | $0.0085 | $0.033 | $65.48 | - |
+| igloo, scale to zero | c7g.4xlarge (S3, disk cache) | 100 | $0.630 | 16.6s | 136.1s | 58.5s | $0.010 | $0.034 | $65.98 | - |
+| igloo, scale to zero | c7g.8xlarge (S3, empty disk cache) | 100 | $1.21 | 16.7s | 102.3s | 25.2s | $0.0085 | $0.058 | $83.05 | - |
+| igloo, scale to zero | c7g.16xlarge (S3, disk cache) | 100 | $2.37 | 15.3s | 17.3s | 15.6s | $0.010 | $0.060 | $84.60 | - |
+| igloo, scale to zero | c7g.4xlarge (S3, empty disk cache) | 100 | $0.630 | 16.3s | 333.3s | 59.1s | $0.010 | $0.066 | $89.05 | - |
+| igloo, scale to zero | c7g.16xlarge (S3, empty disk cache) | 100 | $2.37 | 16.0s | 58.2s | 15.6s | $0.010 | $0.086 | $104 | - |
 | snowflake | XS (Gen1) | 100 | $3.00 | - | 208.4s | 185.4s | $0.154 | $0.224 | $163 | - |
 | snowflake | XS (Gen2) | 100 | $4.05 | - | 154.2s | 128.3s | $0.144 | $0.241 | $176 | - |
 | snowflake | S (Gen1) | 100 | $6.00 | - | 126.6s | 113.2s | $0.189 | $0.311 | $227 | - |

@@ -307,7 +307,13 @@ and the server's settings for storage
 (`IGLOO_WAREHOUSE_LOCATION`, `IGLOO_ALLOWED_LOCATIONS`, `IGLOO_S3_*`,
 `IGLOO_GCS_*`, `IGLOO_AZURE_*`), DuckDB (`IGLOO_DUCKDB_*`), the read cache
 (`IGLOO_CACHE_*`), `IGLOO_HTTP_ADDR` (health checks and metrics) and logs.
-It needs no catalog, database or users. With `IGLOO_EXCHANGES=local` on the
-server, `IGLOO_EXCHANGE_MAX_SIZE` on a worker (a size such as `30GiB`) caps
-what exchanges may take on its disk, for a volume whose free space the
-worker cannot see, such as a Kubernetes `emptyDir` with a size limit.
+It needs no catalog, database or users. On workers, `IGLOO_PREFETCH`
+defaults to `false`. When enabled, `IGLOO_PREFETCH_CONCURRENCY` limits
+concurrent read-ahead requests per worker (default 256). Set
+`IGLOO_MODEL_DIR` to the local model pack directory for forecasting.
+
+`IGLOO_EXCHANGE_MAX_SIZE` on a worker (for example `30GiB`) caps disk
+space for local exchanges, whether the server selects them in the default
+`IGLOO_EXCHANGES=auto` mode or requests them with `IGLOO_EXCHANGES=local`.
+Set it for a volume whose limit the worker cannot see, such as a
+Kubernetes `emptyDir` with a size limit.

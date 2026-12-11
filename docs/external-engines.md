@@ -57,12 +57,14 @@ Spark, Trino and PyIceberg send as the secret alone.
 Igloo answers with an access token of its own that lasts an hour, or until
 the Igloo access token it was made from expires, whichever comes first;
 clients renew it before then, with their credentials or by exchanging the
-token. It stops working at once when its user is dropped or disabled, when
-their password changes (for one made from a password), or when the access
-token it was made from is dropped (`DROP TOKEN`). Grants are read again on
-every request, so revoking one takes effect on the next request.
-Credentials an engine already holds keep working until they expire, at most
-an hour later.
+token. The bearer token stops working when its user is dropped or disabled,
+or the access token it was made from is dropped (`DROP TOKEN`). A token
+issued from a password fingerprints the password verifier, the user's
+credential epoch (`Epoch`) and creation time (`CreatedAt`). Changing the
+password, disabling and re-enabling the user, or dropping and recreating
+the same name permanently invalidates earlier password-derived tokens.
+Igloo reads grants on every request. Storage credentials already issued to
+an engine work until they expire, at most an hour later.
 
 What each request needs, by the user's built-in role or their grants, as the
 matching SQL statement would:
@@ -78,11 +80,12 @@ matching SQL statement would:
 | Create, drop or change a schema | the `writer` role |
 
 Engines load a table before writing to it, so writing needs `SELECT` as well.
-Loading a table that does not exist answers 404 whatever the user's grants,
-since engines check that way before `CREATE TABLE AS`; table names are no
-secret in Igloo, where SQL clients see every table's name. Dropping a table
-drops its grants, and renaming one moves them, as in SQL. The engine's user
-[owns](catalog.md#owners) the schemas and tables it creates, as in SQL.
+Loading a nonexistent table returns 404 regardless of the user's grants,
+so engines can check for it before `CREATE TABLE AS`. SQL clients browse
+metadata filtered by the caller's grants and clean-room visibility.
+Dropping a table drops its grants, and renaming one moves them. The
+engine's user [owns](catalog.md#owners) the schemas and tables it creates,
+as in SQL.
 
 Only admins may choose a table's or a schema's location, move a table to
 another location or change its UUID (otherwise every table gets a new
@@ -93,10 +96,12 @@ another schema (whose grants would then reach it). No one may set table
 properties that write files outside the table (`write.data.path` and the
 like), or use a dot in a namespace's name. The commit that creates a
 table, as in `CREATE TABLE AS`, restates the UUID and location the catalog
-gave it; Igloo leaves those out, so the table keeps them. A commit whose
-body names another table than its path is refused. Views, registering
-existing tables and multi-table transactions are not served yet. Igloo's
-SQL does not hold writers to the location rule yet: `CREATE TABLE ...
+gave it, and Igloo leaves those out so the table keeps them. A commit
+whose body names a table other than the one in its path is refused.
+An `add-snapshot` manifest list must be under the table's own location.
+Its path cannot contain `?`, `#`, `%`, `\` or a `.` or `..` segment. Views,
+registering existing tables and multi-table transactions are not served
+yet. Igloo's SQL does not hold writers to the location rule yet: `CREATE TABLE ...
 WITH ('location' = ...)` takes the location an expression gives.
 
 ### Tables with data policies
@@ -114,8 +119,13 @@ still show such tables. Igloo checks for policies on every request, so
 attaching one stops new loads at once; credentials an engine got for the
 table before still work until they expire, at most an hour later.
 
-A [clean room](clean-rooms.md)'s datasets and result tables are refused the
-same way, except to their own party's users, who load them as before.
+Non-admins cannot write data or create, alter or drop objects through
+Iceberg REST in `igloo_domains`, `igloo_bitmaps`, `igloo_refresh` or
+`clean_rooms`. They may load a [clean room](clean-rooms.md)'s datasets
+and results only if they belong to the table's party and can read it.
+Loading a result table or refreshing its storage credentials gives these
+users read-only credentials even if they hold all three write privileges.
+Admins retain their usual storage access.
 
 Tags and [data retentions](privacy.md#data-retention) name tables and
 columns too, for [erasure requests](privacy.md): no one, admins included,

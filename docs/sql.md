@@ -96,9 +96,9 @@ machine and takes 2.3 to 2.6 s; over 100 million, 177 s and 4.7 s.
 Tables live in the Iceberg catalog, named `lake` in SQL (`IGLOO_CATALOG_NAME`),
 and the default schema is `public`. Unqualified names resolve to
 `lake.public`, so `events` and `lake.public.events` are the same table.
-[Connections](#connections-to-other-databases) to PostgreSQL, MySQL and
-Snowflake databases are catalogs of their own, such as
-`crm.public.customers`.
+[Connections](#connections-to-other-databases) to PostgreSQL, MySQL,
+Snowflake and external Iceberg REST catalogs (`TYPE iceberg`) each have
+their own catalog name in SQL, as in `crm.public.customers`.
 
 ## Tables
 
@@ -423,6 +423,8 @@ DROP VIEW IF EXISTS recent_orders;
   their DuckDB SQL. `ALTER VIEW` supports only `RENAME TO`; a renamed view
   keeps its grants and comments, and views that read it by its old name
   fail until they are replaced. `DROP VIEW ... CASCADE` drops only the view.
+- `CREATE VIEW` and `ALTER VIEW ... RENAME TO` reject schema or view names
+  containing `+` or an ASCII control character.
 - A view runs with the privileges of whoever queries it: reading one needs
   `SELECT` on the tables it reads (see [grants](#roles-and-grants)).
 
@@ -505,13 +507,11 @@ works and what it means:
 - Users with role `none` need `SELECT` on everything a statement reads,
   including the target of `UPDATE`, `DELETE` and `MERGE`, the query of
   `CREATE TABLE AS`, and the tables behind every view (see below). They can
-  read the system catalogs (`information_schema`, `pg_catalog`, the
-  `duckdb_*` functions, the [catalog's views](catalog.md), which show them
-  only what they may see) and their own
-  [history](#query-history), but not files: `read_parquet`, `read_csv`,
-  `iceberg_scan`, `iceberg_metadata`, `glob`, `COPY ... FROM` and similar
-  functions could read any table's files directly. Statements Igloo cannot
-  analyze, such as `PRAGMA`, are refused for them with SQLSTATE `42501`.
+  read the filtered system catalogs and their own [history](#query-history).
+  Igloo refuses `read_parquet`, `read_csv`, `iceberg_scan`, `iceberg_metadata`,
+  `glob`, `COPY ... FROM` and similar file reads because they could bypass
+  table grants. Statements Igloo cannot analyze, such as `PRAGMA`, are
+  refused for them with SQLSTATE `42501`.
 - Grants are checked for the table a name means as DuckDB binds it. A name
   with no schema, or with a schema such as `sales.orders`, is looked for
   along the session's search path; `sales.orders` only in the databases
@@ -534,13 +534,29 @@ works and what it means:
   keeps them.
 - Grant and role changes apply at once on the replica that made them and
   within 30 seconds on the others, also to statements prepared before.
-- Table and column names are visible to every user, through the system
-  catalogs.
 
-A refused statement gets SQLSTATE `42501` and a message that names the
-table or schema and the privilege it needs, such as `permission denied for
-nora: SELECT on table public.orders needs the reader role or a SELECT
-grant`.
+The `information_schema` and `pg_catalog` compatibility views filter
+schemas, tables, views, columns, functions and attached connections for
+each session. Their `igloo_metadata_visible` filter checks the caller's
+grants, ownership and clean-room visibility. The [catalog's views](catalog.md)
+also show only objects visible to the caller.
+
+Users with role `none` get `permission denied` (SQLSTATE `42501`) for
+unrestricted `SHOW` listings and direct calls to these metadata functions.
+The same rule applies to readers and writers when a connection is attached
+or a clean-room confinement exists.
+
+- `duckdb_tables`, `duckdb_views`, `duckdb_columns`, `duckdb_schemas`,
+  `duckdb_constraints`, `duckdb_dependencies`, `duckdb_indexes`,
+  `duckdb_databases`, `duckdb_sequences`, `duckdb_functions`, `duckdb_types`
+- `duckdb_approx_database_count`, `duckdb_table_sample`, `sql_auto_complete`,
+  `pragma_database_size`, `pragma_metadata_info`, `pragma_storage_info`
+
+`SHOW TABLES` uses the filtered catalog. `DESCRIBE`, `SUMMARIZE`,
+`pragma_table_info` and `pragma_show` check
+whether the caller may see the target. A missing grant also gets SQLSTATE
+`42501`, with a message such as `permission denied for nora: SELECT on
+table public.orders needs the reader role or a SELECT grant`.
 
 ## Policies and tags
 
@@ -615,9 +631,10 @@ DROP ID DOMAIN people;
 - The columns that hold ids are Igloo's own. Statements read member
   tables as if they did not have them, `SELECT *` included, views too, for
   every user; `information_schema.columns`, `pg_attribute` and
-  `igloo.columns` leave them out (`DESCRIBE` and `duckdb_columns()` still
-  show their names). No statement may name a column, or anything else,
-  beginning with `_igloo_id_`. Delta Sharing refuses a member table, whose
+  `igloo.columns` leave them out. `DESCRIBE` shows their names on a visible
+  table, as does `duckdb_columns()` for callers allowed to use it. No
+  statement may name a column, or anything else, beginning with
+  `_igloo_id_`. Delta Sharing refuses a member table, whose
   files hold the ids: share a copy made with `CREATE TABLE ... AS SELECT *`,
   which leaves them out. Igloo's Iceberg REST endpoint gives member tables
   to admins only, and a clean room's dataset of one has the columns
@@ -833,6 +850,10 @@ FROM igloo.login_history WHERE result = 'failure';
 | `job` | The task, pipe or materialized view it ran for, such as `task nightly`; `NULL` for a session's own statements |
 | `workers`, `stages`, `exchanges` | How many workers ran parts of the statement ([distributed execution](distributed-execution.md)), in how many stages of tasks, and how many exchanges of rows from one stage to later ones the stages wrote; 0 when it ran on one replica |
 | `plan_key` | For a statement that could run on workers, what identifies it across runs: its text without literals other than integers, and its tables' sizes to a factor of two; `auto` mode runs it where it was faster before ([distributed execution](distributed-execution.md#when)); `NULL` for others |
+| `ai_calls`, `ai_cache_hits` | Requests to AI providers and distinct inputs answered from the AI cache |
+| `ai_input_tokens`, `ai_output_tokens` | Input and output tokens for the statement's AI calls |
+| `ai_cost_usd` | Estimated cost of those calls in US dollars at the integrations' prices |
+| `ai_models` | List of models called, as `integration/model` |
 | `placement` | For such a statement, where it ran and why: `this replica`, how many workers, or `the large worker`, and `auto` mode's reason, such as `4 workers: one machine should take 97 s and workers 33 s; 4 workers, 33 s, within a fifth of the fastest, 16 workers at 28 s, for 30% of its cost` (see [when](distributed-execution.md#when)); `NULL` for others |
 | `catalog_wait_ms` | Time it waited for the replica's catalog lock, which DDL holds alone and preparing, binding and listings of the catalog (`information_schema`, `SHOW`, `DESCRIBE`) hold shared (see [concurrency on a replica](operations.md#concurrency-on-a-replica)) |
 
@@ -868,12 +889,13 @@ ALTER ROLE analysts RESET ALL;
 SHOW ROLE SETTINGS;
 ```
 
-`ALTER ROLE` takes a custom role, a built-in role (`reader` means every
-reader) or a user, and only admins may run it. The settings are
-`query_tag`, `statement_timeout`, `max_concurrent_statements`,
-`memory_limit` and `sql_dialect` (the [SQL dialect](snowflake-sql.md) its
-sessions start in); [workload management](workload-management.md) says how
-they combine and how they are enforced.
+Only admins can change role and user defaults. `ALTER ROLE` accepts a
+custom role, a built-in role (`reader` applies to every reader) or a user.
+`ALTER USER` sets defaults for a user. The settings are `query_tag`,
+`statement_timeout`, `statement_queued_timeout`, `max_concurrent_statements`, `memory_limit`,
+`ai_max_calls`, `ai_max_cost_usd` and `sql_dialect` (the starting
+[SQL dialect](snowflake-sql.md)). See [workload management](workload-management.md)
+for how the limits combine and how Igloo enforces them.
 
 ## Delta Sharing
 
@@ -897,9 +919,9 @@ and the security model.
 
 ## Connections to other databases
 
-Admins connect PostgreSQL, MySQL and Snowflake databases, which Igloo then
-queries in place, read-only, alongside its Iceberg tables; see
-[connections](federation.md) for everything about them.
+Admins can connect PostgreSQL, MySQL and Snowflake databases and external
+Iceberg REST catalogs (`TYPE iceberg`). Igloo queries them in place,
+read-only, alongside its own Iceberg tables. See [connections](federation.md).
 
 ```sql
 CREATE CONNECTION crm TYPE postgres
@@ -1178,7 +1200,7 @@ Values go to clients as these PostgreSQL types:
 | `TINYINT`, `SMALLINT`, `UTINYINT` | `smallint` |
 | `INTEGER`, `USMALLINT` | `integer` |
 | `BIGINT`, `UINTEGER` | `bigint` |
-| `UBIGINT`, `HUGEINT`, `UHUGEINT`, `DECIMAL(p,s)` | `numeric` |
+| `UBIGINT`, `HUGEINT`, `UHUGEINT`, `BIGNUM`, `DECIMAL(p,s)` | `numeric` |
 | `FLOAT`, `DOUBLE` | `real`, `double precision` |
 | `VARCHAR`, `ENUM` | `text` |
 | `BLOB` | `bytea` |
@@ -1268,6 +1290,9 @@ the same users and grants; see [other engines](external-engines.md).
   Igloo can check it, so only admins may; others, and users with role
   `none` everywhere, list the columns, as in
   `PIVOT sales ON quarter IN ('q1', 'q2') USING sum(amount)`.
+- Igloo refuses PostgreSQL Unicode-escaped identifiers (`U&"..."`) for
+  every user, including admins (SQLSTATE `42501`). Write the identifier
+  directly.
 - `query()` and `json_execute_serialized_sql()`, which run SQL given as a
   string, are refused for everyone, admins included: Igloo checks a
   statement's text, and cannot check SQL that a statement builds. Write the
@@ -1310,7 +1335,14 @@ the same users and grants; see [other engines](external-engines.md).
 - Errors carry PostgreSQL's SQLSTATE for what is missing: `42P01` for a
   table, view or sequence, `42883` for a function (`no_such_function(1)`),
   `42704` for a type (`1::NUMBER`), `3F000` for a schema in which a table
-  is created, `42703` for a column.
+  is created, `42703` for a column. For users with role `none`, and for
+  non-admins when a connection is attached or a clean-room confinement
+  exists, a failed bind on a relation the caller cannot read or Igloo
+  cannot verify returns `permission denied` (`42501`) in place of
+  `42P01` or `42703`. The error omits
+  `Did you mean` and `Candidate bindings:` hints that could reveal hidden
+  names. A verified, readable relation can still return `42703` for a
+  missing column.
 - `current_user`, `session_user` and `current_role` (also written with
   parentheses) are the signed-in user's name. As a select list's item of
   its own they name their column as in PostgreSQL (`current_user`), and in

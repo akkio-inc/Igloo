@@ -61,6 +61,6 @@ suspend_after_seconds = 60
 minimum_seconds = 60
 
 [storage]
-# All three keep data in object storage at about the same price; reports
-# show compute only unless --include-storage is given.
+# Reports exclude table storage because all three platforms keep tables in
+# object storage at similar rates.
 s3_per_gb_month = 0.023

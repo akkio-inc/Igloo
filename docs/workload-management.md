@@ -150,15 +150,17 @@ SHOW ROLE SETTINGS;                                  -- admins see all; others, 
 | `statement_queued_timeout` | The longest a statement may wait to start, behind the limits below and [the replica's](#the-replicas-limit) (Snowflake's `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS`). A session's own `SET statement_queued_timeout` can be shorter, not longer. `0`, the default, means no limit. |
 | `max_concurrent_statements` | How many statements may run at once on a replica. On a user, it counts that user's statements; on a custom or built-in role, all its members' together. Further statements wait in line. |
 | `memory_limit` | The memory each statement reserves out of the replica's query memory (DuckDB's memory limit) before it starts. A statement whose reservation does not fit next to those already running waits in line. |
+| `ai_max_calls` | Maximum provider calls per statement. Cache hits do not count. Overrides `IGLOO_AI_MAX_CALLS`. |
+| `ai_max_cost_usd` | Maximum estimated cost of a statement's AI calls in US dollars, at the integrations' prices. Overrides `IGLOO_AI_MAX_COST_USD`. |
 | `query_tag` | The default [query tag](#query-tags) |
 | `sql_dialect` | The SQL dialect sessions start in, `duckdb` or `snowflake` ([Snowflake SQL](snowflake-sql.md)) |
 
-Which setting applies to a user: their own, if they have one; otherwise
-their custom roles' (where several set it, the most generous: the longest
-timeout, the most statements, the smallest reservation; for the tag, the
-first role by name, and so for the dialect); otherwise their built-in
-role's. A concurrency limit
-counts against the user or role it came from.
+A user's own setting takes precedence, followed by their custom roles'
+settings and then their built-in role's. When several custom roles set a
+limit, Igloo takes the longest timeout, the most statements, the smallest
+memory reservation or the highest AI cap. An AI cap of 0 is unlimited.
+For a query tag or dialect, the first custom role by name wins.
+A concurrency limit counts against the user or role it came from.
 
 How limits are enforced:
 
