@@ -29,7 +29,7 @@ const METRICS = {
 		ticks: [0, 0.25, 0.5, 0.75],
 		tick: (v) => `$${v.toFixed(2)}`,
 		value: (v) => `$${v < 0.01 ? v.toFixed(4) : v.toFixed(3)}`,
-		lead: (r) => [lead(r), 'lower cost'],
+		lead: (r, compact = false) => [lead(r), compact ? 'less' : 'lower cost'],
 	},
 };
 
@@ -70,10 +70,11 @@ function draw(plot, metric, key, rows, W) {
 		svg.append(el('line', { class: 'vx-bm-grid', x1: m.l, x2: W - m.r, y1: y(t), y2: y(t) }));
 		svg.append(el('text', { class: 'vx-bm-axis', x: m.l - 10, y: y(t) + 4, 'text-anchor': 'end' }, metric.tick(t)));
 	}
-	// Under each size, Igloo's lead there over the faster (or cheaper) of the other two.
+	// Under each size, show Igloo's median lead over the other two warehouses.
 	rows.forEach((r, i) => {
-		svg.append(el('text', { class: 'vx-bm-size', x: x(i), y: H - m.b + 22, 'text-anchor': 'middle' }, r.size));
-		const [n, word] = metric.lead(r[key]);
+		const sizeLabel = step < 58 ? r.size.split('-').map((part) => part[0]).join('') : r.size;
+		svg.append(el('text', { class: 'vx-bm-size', x: x(i), y: H - m.b + 22, 'text-anchor': 'middle' }, sizeLabel));
+		const [n, word] = metric.lead(r[key], step < 68);
 		svg.append(el('text', { class: 'vx-bm-lead-at', x: x(i), y: H - m.b + 44, 'text-anchor': 'middle' }, n));
 		svg.append(el('text', { class: 'vx-bm-axis', x: x(i), y: H - m.b + 60, 'text-anchor': 'middle' }, word));
 	});
