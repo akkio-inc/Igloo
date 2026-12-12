@@ -268,13 +268,9 @@ func (p *Plan) linear(ctx context.Context, n node, nullable bool, outer string) 
 // columns itself: they are its first branch's, and a refresh may read another
 // branch alone (see pinned).
 func (p *Plan) nameUnion(ctx context.Context, from, body node) error {
-	text, err := p.print(ctx, body)
+	cols, err := p.unionColumns(ctx, body)
 	if err != nil {
 		return err
-	}
-	cols, err := p.env.Describe(ctx, text)
-	if err != nil {
-		return refuse("a subquery of it could not be read on its own (it may name what its FROM reads): %v", err)
 	}
 	names := list(from["column_name_alias"])
 	for _, c := range cols[min(len(names), len(cols)):] {
@@ -282,6 +278,44 @@ func (p *Plan) nameUnion(ctx context.Context, from, body node) error {
 	}
 	from["column_name_alias"] = names
 	return nil
+}
+
+func (p *Plan) unionColumns(ctx context.Context, body node) ([]Column, error) {
+	text, err := p.print(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	cols, err := p.env.Describe(ctx, text)
+	if err != nil {
+		return nil, refuse("a subquery of it could not be read on its own (it may name what its FROM reads): %v", err)
+	}
+	return cols, nil
+}
+
+// castBranch preserves the types DuckDB resolved before branch pruning.
+// Bind by position, since a right branch can use entirely different names.
+func (p *Plan) castBranch(ctx context.Context, branch node, cols []Column, signed bool) (node, error) {
+	var selectList []string
+	var aliases []any
+	for i, c := range cols {
+		if c.Type == "" {
+			return nil, refuse("unknown type for union column %s", c.Name)
+		}
+		alias := "__c" + strconv.Itoa(i)
+		aliases = append(aliases, alias)
+		selectList = append(selectList, "CAST("+alias+" AS "+c.Type+") AS "+quoteIdent(c.Name))
+	}
+	if signed {
+		selectList = append(selectList, "__igloo_sign")
+	}
+	q, err := p.parse(ctx, "SELECT "+strings.Join(selectList, ", ")+" FROM (SELECT 1) AS __igloo_branch")
+	if err != nil {
+		return nil, err
+	}
+	from := q["from_table"].(node)
+	from["column_name_alias"] = aliases
+	from["subquery"].(node)["node"] = branch
+	return q, nil
 }
 
 // leaves counts the tables n reads.

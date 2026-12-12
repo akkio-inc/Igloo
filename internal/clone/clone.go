@@ -61,6 +61,8 @@ import (
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
+
+	"github.com/akkio-inc/igloo/internal/catalog"
 )
 
 // Properties Igloo sets on a clone.
@@ -356,19 +358,23 @@ func (m *Manager) cloneLocked(ctx context.Context, r Request, first *table.Table
 		}
 	}
 	tbl, err := m.cat.Register(ctx, r.Target, metaLoc, r.Replace)
+	if err == nil && tbl.Metadata().TableUUID() != id {
+		err = errors.New("registration returned a different table")
+	}
 	if err != nil {
+		if errors.Is(err, catalog.ErrRegistrationRejected) || errors.Is(err, icecat.ErrTableAlreadyExists) {
+			undo()
+			return Result{}, false, err
+		}
 		// The catalog may have registered the clone all the same, its
 		// answer lost or the load after it failed; undoing would then
-		// delete a live clone's metadata file and shares. Undo only what
-		// the catalog does not have.
+		// delete a live clone's metadata file and shares. A negative lookup
+		// cannot rule out a pending registration or a concurrent rename.
 		got, lerr := m.cat.LoadTable(context.WithoutCancel(ctx), r.Target)
 		switch {
 		case lerr == nil && got.Metadata().TableUUID() == id:
 			m.log.Warn("the catalog registered a clone whose registration failed", "table", strings.Join(r.Target, "."), "err", err)
 			tbl = got
-		case lerr == nil || errors.Is(lerr, icecat.ErrNoSuchTable):
-			undo()
-			return Result{}, false, err
 		default:
 			// A maintenance pass forgets the shares of a clone that was
 			// never made.

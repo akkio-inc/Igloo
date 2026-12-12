@@ -170,10 +170,11 @@ type Request struct {
 	// tables before then (see Views). ViewsRebuilt counts those it
 	// replaced, ViewsFailed those it could not, with why, and ViewsLeft,
 	// once it was closed, those that may still hold the person's rows.
-	ViewsSince   time.Time `json:"views_since,omitzero"`
-	ViewsRebuilt int       `json:"views_rebuilt,omitempty"`
-	ViewsFailed  []string  `json:"views_failed,omitempty"`
-	ViewsLeft    []string  `json:"views_left,omitempty"`
+	ViewsSince   time.Time            `json:"views_since,omitzero"`
+	ViewBuilds   map[string]ViewBuild `json:"view_builds,omitempty"`
+	ViewsRebuilt int                  `json:"views_rebuilt,omitempty"`
+	ViewsFailed  []string             `json:"views_failed,omitempty"`
+	ViewsLeft    []string             `json:"views_left,omitempty"`
 	// WorkersLeft are, once it was closed, the workers of distributed
 	// execution that had not purged what it deleted (see workersLeft).
 	WorkersLeft  []string      `json:"workers_left,omitempty"`
@@ -308,9 +309,12 @@ type Table struct {
 
 // Column is a column that holds identifiers.
 type Column struct {
-	Name  string `json:"name"`
-	Tag   string `json:"tag"`
-	Value string `json:"value"`
+	// FieldID pins an inherited clone field across renames and name reuse.
+	// A local tag applies to every historical field with its name.
+	FieldID int    `json:"field_id,omitempty"`
+	Name    string `json:"name"`
+	Tag     string `json:"tag"`
+	Value   string `json:"value"`
 	// Digest is the algorithm whose hex digests of the identifiers the
 	// column holds, or empty.
 	Digest string `json:"digest,omitempty"`

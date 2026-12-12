@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akkio-inc/igloo/internal/audit"
+	"github.com/akkio-inc/igloo/internal/schedule"
 	"github.com/akkio-inc/igloo/internal/testdb"
 )
 
@@ -738,5 +739,70 @@ func TestNextDue(t *testing.T) {
 	s.Kick()
 	if due, ok, err := s.NextDue(ctx); !ok || err != nil || !due.Equal(at) {
 		t.Errorf("next due: %v %v %v", due, ok, err)
+	}
+}
+
+type replaceAtLease struct {
+	Store
+	replace func()
+}
+
+func (s replaceAtLease) TryLease(ctx context.Context, key string) (Lease, bool, error) {
+	s.replace()
+	return s.Store.TryLease(ctx, key)
+}
+
+func TestReplacedAfterClaim(t *testing.T) { stores(t, testGeneration) }
+
+func testGeneration(t *testing.T, store Store) {
+	ctx := t.Context()
+	cron, err := schedule.Parse("USING CRON 0 6 * * * America/New_York", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Date(2026, time.March, 7, 11, 0, 0, 0, time.UTC)
+	j := Job{Kind: KindTask, Name: "replace", Owner: "ana", Statement: "SELECT 1", Schedule: cron.String(), Timezone: cron.Zone(), State: StateSuspended}
+	if err := store.CreateJob(ctx, j, false); err != nil {
+		t.Fatal(err)
+	}
+	defer store.DropJob(ctx, j.Kind, j.Name)
+	if err := store.SetState(ctx, j.Kind, j.Name, StateStarted, due); err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.Job(ctx, j.Kind, j.Name)
+	if err != nil || old.Generation == 0 {
+		t.Fatal(old, err)
+	}
+	parsed, err := schedule.Parse(old.Schedule, old.Timezone)
+	if err != nil || !parsed.Next(due, due).Equal(due.Add(23*time.Hour)) {
+		t.Fatal(parsed, err)
+	}
+	j.Statement = "SELECT 2"
+	j.State, j.NextRun = StateStarted, due
+	replace := func() {
+		if err := store.CreateJob(ctx, j, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewScheduler(replaceAtLease{store, replace}, Options{})
+	r := &fakeRunner{}
+	s.fire(ctx, r, old, due)
+	if r.runs.Load() != 0 {
+		t.Fatal("ran obsolete SQL")
+	}
+	stale := WithGeneration(ctx, old)
+	if _, err := store.Job(stale, j.Kind, j.Name); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale runner could still load job: %v", err)
+	}
+	if claimed, err := store.Claim(stale, j.Kind, j.Name, due, due.Add(time.Hour)); err != nil || claimed {
+		t.Fatal("obsolete claim", err)
+	}
+	if err := store.SetRefresh(stale, j.Kind, j.Name, "stale"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	s.suspend(ctx, old, ErrOwnerGone)
+	now, err := store.Job(ctx, j.Kind, j.Name)
+	if err != nil || now.Generation == old.Generation || now.LastRun != nil || now.State != StateStarted || now.Refresh != "" || !now.NextRun.Equal(due) {
+		t.Fatal(now, err)
 	}
 }

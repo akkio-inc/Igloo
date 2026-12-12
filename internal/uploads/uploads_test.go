@@ -159,11 +159,13 @@ func TestFor(t *testing.T) {
 // fakeAzure answers as Azure's blob endpoint does for a container's listing of
 // uncommitted blobs, a blob's staged blocks and the account's kind.
 type fakeAzure struct {
-	code    string // an error of this code to the listing, if set
-	status  int
-	list    string
-	blocks  map[string]int
-	deleted []string
+	code                string // an error of this code to the listing, if set
+	status              int
+	list                string
+	blocks              map[string]int
+	version             string
+	completeAfterCommit bool
+	deleted             []string
 }
 
 func (f *fakeAzure) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
@@ -193,8 +195,22 @@ func (f *fakeAzure) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(rw, `</UncommittedBlocks></BlockList>`)
 	case q.Get("comp") == "blocklist" && r.Method == http.MethodPut:
+		// Like Azure, an unconditional PUT would replace a live blob.
+		if match := r.Header.Get("If-Match"); match != "" && match != f.version || r.Header.Get("If-None-Match") == "*" && f.version != "" {
+			rw.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		f.version = "empty"
+		rw.Header().Set("ETag", f.version)
+		if f.completeAfterCommit {
+			f.version = "live"
+		}
 		rw.WriteHeader(http.StatusCreated)
 	case r.Method == http.MethodDelete:
+		if match := r.Header.Get("If-Match"); match != "" && match != f.version {
+			rw.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		f.deleted = append(f.deleted, name)
 		rw.WriteHeader(http.StatusAccepted)
 	default:
@@ -251,7 +267,7 @@ func TestAzureListingFailsClosed(t *testing.T) {
 // through a commit of no blocks and a delete.
 func TestAzureUncommitted(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeAzure{blocks: map[string]int{"w/staged": 2, "w/empty": 0}, list: listedBlob("w/full", 100, "") +
+	f := &fakeAzure{version: "e", blocks: map[string]int{"w/staged": 2, "w/empty": 0}, list: listedBlob("w/full", 100, "") +
 		listedBlob("w/dir", 0, "<ResourceType>directory</ResourceType>") + listedBlob("w/staged", 0, "") + listedBlob("w/empty", 0, "") + listedBlob("w/gone", 0, "")}
 	s := azureStoreOf(t, f)
 	got, err := s.List(ctx, "abfss://warehouse@a.dfs.core.windows.net/w/")
@@ -271,5 +287,30 @@ func TestAzureUncommitted(t *testing.T) {
 	f.list, f.blocks = `<Blob><Name>w/folder</Name><Properties><Last-Modified>Sun, 01 Nov 2026 10:00:00 GMT</Last-Modified><Etag>e</Etag><Content-Length>0</Content-Length><BlobType>BlockBlob</BlobType></Properties><Metadata><hdi_isfolder>true</hdi_isfolder></Metadata></Blob>`, nil
 	if got, err := s.List(ctx, "abfss://warehouse@a.dfs.core.windows.net/w/"); err != nil || len(got) != 0 {
 		t.Errorf("a folder: %+v, %v", got, err)
+	}
+}
+
+func TestAzureConcurrentCommit(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		for _, hasTag := range []bool{true, false} {
+			t.Run(fmt.Sprintf("after=%v/tag=%v", after, hasTag), func(t *testing.T) {
+				f := &fakeAzure{version: "e", blocks: map[string]int{"w/staged": 1}, list: listedBlob("w/staged", 0, ""), completeAfterCommit: after}
+				if !hasTag {
+					f.version = ""
+					f.list = strings.Replace(f.list, "<Etag>e</Etag>", "", 1)
+				}
+				s := azureStoreOf(t, f)
+				list, err := s.List(t.Context(), s.base+"w/")
+				if err != nil || len(list) != 1 {
+					t.Fatal(list, err)
+				}
+				if !after {
+					f.version = "live"
+				}
+				if err := s.Abort(t.Context(), list[0]); err == nil || f.version != "live" || len(f.deleted) != 0 {
+					t.Fatal(err, f.version, f.deleted)
+				}
+			})
+		}
 	}
 }

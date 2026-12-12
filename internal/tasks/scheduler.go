@@ -206,7 +206,7 @@ func (s *Scheduler) fire(ctx context.Context, r Runner, j Job, now time.Time) {
 	if err == nil {
 		next = sched.Next(j.NextRun, now)
 	}
-	claimed, cerr := s.store.Claim(ctx, j.Kind, j.Name, j.NextRun, next)
+	claimed, cerr := s.store.Claim(WithGeneration(ctx, j), j.Kind, j.Name, j.NextRun, next)
 	if cerr != nil || !claimed {
 		if cerr != nil && ctx.Err() == nil {
 			s.log.Warn("could not claim a run", "kind", j.Kind, "name", j.Name, "err", cerr)
@@ -242,7 +242,7 @@ func (s *Scheduler) RunNow(ctx context.Context, r Runner, j Job) (Run, error) {
 // every heldEvery while it runs, and is canceled once it does not, before
 // the row can expire.
 func (s *Scheduler) execute(ctx context.Context, r Runner, j Job, trigger string, scheduled time.Time) (Run, error) {
-	run := Run{ID: audit.NewID(s.nowFunc()), Kind: j.Kind, Name: j.Name, User: j.Owner, Trigger: trigger,
+	run := Run{Generation: j.Generation, ID: audit.NewID(s.nowFunc()), Kind: j.Kind, Name: j.Name, User: j.Owner, Trigger: trigger,
 		Scheduled: scheduled, Start: s.nowFunc(), Rows: -1}
 	lease, ok, err := s.store.TryLease(ctx, JobKey(j.Kind, j.Name))
 	if err != nil {
@@ -258,6 +258,7 @@ func (s *Scheduler) execute(ctx context.Context, r Runner, j Job, trigger string
 		return run, nil
 	}
 	defer lease.Release()
+	ctx = WithGeneration(ctx, j)
 	// Holding the lock, any run still marked running was left by a
 	// replica that stopped.
 	if err := s.store.AbandonRuns(ctx, j.Kind, j.Name); err != nil {
@@ -273,7 +274,7 @@ func (s *Scheduler) execute(ctx context.Context, r Runner, j Job, trigger string
 	defer cancel(nil)
 	if err = lease.Held(ctx); err != nil {
 		cancel(fmt.Errorf("%w: %w", errLockLost, err))
-	} else {
+	} else if err = s.stillDue(ctx, j, trigger); err == nil {
 		stop := s.watch(runCtx, lease, cancel)
 		var detail string
 		run.Rows, err = r.RunJob(context.WithValue(context.WithValue(runCtx, runKey{}, run), detailKey{}, &detail), j)
@@ -303,6 +304,21 @@ func (s *Scheduler) execute(ctx context.Context, r Runner, j Job, trigger string
 		s.suspend(ctx, j, err)
 	}
 	return run, err
+}
+
+// Check again under the lease, as a replacement can race the claim.
+func (s *Scheduler) stillDue(ctx context.Context, j Job, trigger string) error {
+	if j.Generation == 0 {
+		return nil
+	} // Manual callers can supply an unstored job.
+	current, err := s.store.Job(ctx, j.Kind, j.Name)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err != nil || current.Generation != j.Generation || current.Owner != j.Owner || trigger == TriggerSchedule && current.State != StateStarted {
+		return fmt.Errorf("%w: the job was changed or dropped", ErrSkipped)
+	}
+	return nil
 }
 
 // watch checks every heldEvery that lease is still held, until stop is
@@ -358,7 +374,7 @@ func (s *Scheduler) write(ctx context.Context, run Run) {
 func (s *Scheduler) suspend(ctx context.Context, j Job, cause error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 	defer cancel()
-	if err := s.store.SetState(ctx, j.Kind, j.Name, StateSuspended, time.Time{}); err != nil {
+	if err := s.store.SetState(WithGeneration(ctx, j), j.Kind, j.Name, StateSuspended, time.Time{}); err != nil {
 		s.log.Warn("could not suspend", "kind", j.Kind, "name", j.Name, "err", err)
 		return
 	}

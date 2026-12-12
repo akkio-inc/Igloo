@@ -309,3 +309,37 @@ func must[T any](v T, err error) T {
 	}
 	return v
 }
+
+type unavailableClone struct{ *clonetest.Catalog }
+
+func (c unavailableClone) LoadTable(ctx context.Context, id table.Identifier) (*table.Table, error) {
+	if id[0] == "dev" {
+		return nil, errors.New("clone unavailable")
+	}
+	return c.Catalog.LoadTable(ctx, id)
+}
+
+func TestIncompleteInventoryKeepsCloneFiles(t *testing.T) {
+	ctx := context.Background()
+	cat := clonetest.New(t.TempDir())
+	src := fragmented(t, cat)
+	files := clonetest.Files(t, src)
+	dst := clone1(t, cat, clone.NewMemoryStore(), "events", "events")
+	age(t, cat.Dir)
+	store := clone.NewMemoryStore()
+	unavailable := unavailableClone{cat}
+	guard := clone.NewGuard(unavailable, store, quiet)
+	New(unavailable, cat.Dir+"/", Options{Interval: time.Hour, Retention: time.Hour, Clones: guard}, quiet).RunOnce(ctx)
+	if store.Authoritative() || len(exist(t, files)) != len(files) {
+		t.Fatal("partial inventory allowed deletion")
+	}
+	if got := clonetest.IDs(t, dst); !slices.Equal(got, []int64{1, 3, 4, 5, 6}) {
+		t.Fatal(got)
+	}
+	pass := guard.Begin()
+	pass.Failed()
+	pass.Settle(ctx)
+	if _, err := pass.Delete(ctx, src, files, nil); !errors.Is(err, clone.ErrUnsure) {
+		t.Fatalf("Delete returned %v", err)
+	}
+}

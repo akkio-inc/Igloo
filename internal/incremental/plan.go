@@ -1096,14 +1096,24 @@ func (p *Plan) pinned(ctx context.Context, pins []Pin) (node, error) {
 			start := i
 			left, right := n["left"].(node), n["right"].(node)
 			nl, nr := leaves(left), leaves(right)
-			switch {
-			case changed >= start && changed < start+nl:
-				kept, signed, err := query(left)
+			if changed >= start && changed < start+nl+nr {
+				// Resolve this boundary while both original branches are intact.
+				cols, err := p.unionColumns(ctx, n)
+				if err != nil {
+					return nil, false, err
+				}
+				branch := left
+				if changed >= start+nl {
+					i = start + nl
+					branch = right
+				}
+				kept, signed, err := query(branch)
 				i = start + nl + nr
+				if err != nil {
+					return nil, false, err
+				}
+				kept, err = p.castBranch(ctx, kept, cols, signed)
 				return kept, signed, err
-			case changed >= start+nl && changed < start+nl+nr:
-				i = start + nl
-				return query(right)
 			}
 			l, ls, err := query(left)
 			if err != nil {

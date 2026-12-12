@@ -293,7 +293,7 @@ func (m *Manager) needsSyncLocked(defs []catalog.View, since uint64) bool {
 			continue
 		}
 		_, failed := m.failed[k]
-		if cur, ok := m.views[k]; !ok || failed || cur.Version != v.Version || cur.SQL != v.SQL {
+		if cur, ok := m.views[k]; !ok || failed || cur.Version != v.Version || !sameView(cur, v) {
 			return true
 		}
 	}
@@ -379,7 +379,7 @@ func (m *Manager) applyViews(ctx context.Context, defs []catalog.View, this, sin
 			continue
 		}
 		_, failed := m.failed[k]
-		if cur, ok := m.views[k]; !ok || failed || missing(k) || cur.Version != v.Version || cur.SQL != v.SQL {
+		if cur, ok := m.views[k]; !ok || failed || missing(k) || cur.Version != v.Version || !sameView(cur, v) {
 			pending[k] = v
 		}
 	}
@@ -505,7 +505,8 @@ func (m *Manager) CreateView(ctx context.Context, conn *duckdb.Conn, schema, nam
 		return err
 	}
 
-	err = m.cat.PutView(ctx, catalog.View{Schema: schema, Name: name, SQL: query, Columns: cols}, replace)
+	installed := catalog.View{Schema: schema, Name: name, SQL: query, Columns: cols}
+	err = m.cat.PutView(ctx, installed, replace)
 	if errors.Is(err, catalog.ErrViewExists) {
 		err = fmt.Errorf("view %q %w", name, ErrExists)
 	}
@@ -516,12 +517,38 @@ func (m *Manager) CreateView(ctx context.Context, conn *duckdb.Conn, schema, nam
 	v, ok, err := m.cat.LoadDuckDBView(ctx, schema, name)
 	if err != nil || !ok {
 		// Created, but the version is unknown; the next sync records it.
-		v = catalog.View{Schema: schema, Name: name, SQL: query, Columns: cols}
+		v = installed
+	}
+	if err := m.reconcileView(ctx, conn, installed, v); err != nil {
+		return err
+	}
+	m.reloadTable(ctx, schema, name, true)
+	return nil
+}
+
+// sameView compares the local definition. Column comments alone do not
+// require DuckDB to rebind a view.
+func sameView(a, b catalog.View) bool {
+	return a.SQL == b.SQL && slices.EqualFunc(a.Columns, b.Columns, func(x, y catalog.Column) bool { return x.Name == y.Name && x.Type == y.Type })
+}
+
+// A second replica can replace the view before the read after our write.
+// Publish its version only once DuckDB serves the corresponding definition.
+// The caller holds m.mu.
+func (m *Manager) reconcileView(ctx context.Context, conn *duckdb.Conn, installed, v catalog.View) error {
+	k := keyOf(v.Schema, v.Name)
+	if !sameView(installed, v) {
+		if err := m.createLocal(ctx, conn, v); err != nil {
+			m.stubLocal(context.WithoutCancel(ctx), v, err)
+			delete(m.views, k)
+			m.failed[k] = &unloadedError{schema: v.Schema, name: v.Name, why: err}
+			m.publish(nil)
+			return err
+		}
 	}
 	m.views[k] = v
 	delete(m.failed, k)
 	m.publish(nil)
-	m.reloadTable(ctx, schema, name, true)
 	return nil
 }
 

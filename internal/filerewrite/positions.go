@@ -3,11 +3,10 @@ package filerewrite
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
@@ -17,13 +16,11 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-
-	"github.com/akkio-inc/igloo/internal/deletefiles"
 )
 
 // Position deletes a file at a time.
 //
-// iceberg-go loads every position delete file of the files it reads, whole,
+// iceberg-go collects positions for all the data files it will read
 // before it reads their rows. An UPDATE of every row of a large table, as
 // DuckDB writes one, leaves delete files that cover all of it: 141 million
 // positions, which took more memory than compaction's default budget, so
@@ -34,11 +31,16 @@ import (
 // and drops the rows each file's deletes name, loading only those, from
 // the row groups of the delete files whose range of paths holds the file's
 // (writers sort position deletes by path). What it holds at once is then
-// one file's deletes, a few bytes a position.
+// one file's deletes, a bit per data row.
 
-// positionBytes is what a deleted position takes while it is applied: the
-// position, and its share of the path it came with while it is read.
-const positionBytes = 16
+// Keep one bit per data row in a metered buffer. Repeated deletes set
+// the same bit and never require another allocation.
+func bitmapBytes(t table.FileScanTask) int64 {
+	if len(t.DeleteFiles) == 0 {
+		return 0
+	}
+	return bitutil.BytesForBits(t.File.Count())
+}
 
 // positionsOnly reports whether every delete of tasks is a position delete
 // in a Parquet file, which applyPositions can apply.
@@ -63,11 +65,7 @@ func positionsOnly(tasks []table.FileScanTask) bool {
 func fileDeleteBytes(tasks []table.FileScanTask) int64 {
 	var most int64
 	for _, t := range tasks {
-		var n int64
-		for _, d := range t.DeleteFiles {
-			n += d.Count()
-		}
-		most = max(most, min(n, t.File.Count())*positionBytes)
+		most = max(most, bitmapBytes(t))
 	}
 	return most
 }
@@ -90,13 +88,22 @@ func applyPositions(ctx context.Context, fs iceio.IO, tasks []table.FileScanTask
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		mem := compute.GetAllocator(ctx)
 		i, at := 0, int64(0) // the file being read, and the position of its next row
-		var deleted []int64  // file i's deleted positions, sorted
-		load := func() (err error) {
-			deleted = nil
-			if i < len(tasks) {
-				deleted, err = filePositions(ctx, fs, tasks[i].DeleteFiles, tasks[i].File.FilePath(), mem)
+		var deleted []byte
+		release := func() {
+			if deleted != nil {
+				mem.Free(deleted)
+				deleted = nil
 			}
-			return err
+		}
+		defer release()
+		load := func() error {
+			release()
+			if i < len(tasks) && bitmapBytes(tasks[i]) > 0 {
+				deleted = mem.Allocate(int(bitmapBytes(tasks[i])))
+				clear(deleted)
+				return filePositions(ctx, fs, tasks[i], mem, deleted)
+			}
+			return nil
 		}
 		// advance moves past the files whose rows are all read; a batch
 		// never spans two files, and files without rows give none.
@@ -127,7 +134,10 @@ func applyPositions(ctx context.Context, fs iceio.IO, tasks []table.FileScanTask
 				yield(nil, err)
 				return
 			}
-			out, err := dropPositions(ctx, mem, rec, at, deleted)
+			var out arrow.RecordBatch
+			if at+rec.NumRows() <= tasks[i].File.Count() {
+				out, err = dropPositions(ctx, mem, rec, at, deleted)
+			}
 			at += rec.NumRows()
 			rec.Release()
 			if err == nil && at > tasks[i].File.Count() {
@@ -154,69 +164,60 @@ func applyPositions(ctx context.Context, fs iceio.IO, tasks []table.FileScanTask
 
 // dropPositions returns rec, whose first row is at position at of its file,
 // without the rows at deleted's positions; nil for none left.
-func dropPositions(ctx context.Context, mem memory.Allocator, rec arrow.RecordBatch, at int64, deleted []int64) (arrow.RecordBatch, error) {
-	n := rec.NumRows()
-	lo, _ := slices.BinarySearch(deleted, at)
-	hi, _ := slices.BinarySearch(deleted, at+n)
-	if lo == hi {
+func dropPositions(ctx context.Context, mem memory.Allocator, rec arrow.RecordBatch, at int64, deleted []byte) (arrow.RecordBatch, error) {
+	n := int(rec.NumRows())
+	count := 0
+	if len(deleted) > 0 {
+		count = bitutil.CountSetBits(deleted, int(at), n)
+	}
+	if count == 0 {
 		rec.Retain()
 		return rec, nil
 	}
-	if int64(hi-lo) == n {
+	if count == n {
 		return nil, nil
 	}
 	b := array.NewBooleanBuilder(mem)
 	defer b.Release()
-	b.Reserve(int(n))
-	j := lo
-	for r := int64(0); r < n; r++ {
-		if j < hi && deleted[j] == at+r {
-			b.UnsafeAppend(false)
-			j++
-			continue
-		}
-		b.UnsafeAppend(true)
+	b.Reserve(n)
+	for r := range n {
+		b.UnsafeAppend(!bitutil.BitIsSet(deleted, int(at)+r))
 	}
 	keep := b.NewBooleanArray()
 	defer keep.Release()
 	return compute.FilterRecordBatch(compute.WithAllocator(ctx, mem), rec, keep, compute.DefaultFilterOptions())
 }
 
-// filePositions returns the positions of path that deletes name, sorted
-// and without repeats, reading only the row groups whose range of paths
-// holds path.
-func filePositions(ctx context.Context, fs iceio.IO, deletes []iceberg.DataFile, path string, mem memory.Allocator) ([]int64, error) {
-	want := deletefiles.Canonical(path)
-	var out []int64
-	for _, d := range deletes {
-		if ref := d.ReferencedDataFile(); ref != nil && deletefiles.Canonical(*ref) != want {
+// filePositions marks positions in the current task's bitmap as they arrive.
+func filePositions(ctx context.Context, fs iceio.IO, task table.FileScanTask, mem memory.Allocator, deleted []byte) error {
+	path := task.File.FilePath()
+	want := table.CanonicalFilePath(path)
+	for _, d := range task.DeleteFiles {
+		if ref := d.ReferencedDataFile(); ref != nil && table.CanonicalFilePath(*ref) != want {
 			continue
 		}
-		pos, err := deletePositions(ctx, fs, d.FilePath(), path, want, mem)
-		if err != nil {
-			return nil, fmt.Errorf("read the deletes %s: %w", d.FilePath(), err)
+		if err := deletePositions(ctx, fs, d.FilePath(), path, want, mem, task.File.Count(), deleted); err != nil {
+			return fmt.Errorf("read the deletes %s: %w", d.FilePath(), err)
 		}
-		out = append(out, pos...)
 	}
-	slices.Sort(out)
-	return slices.Compact(out), nil
+	return nil
 }
 
-func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want string, mem memory.Allocator) ([]int64, error) {
+func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want string, mem memory.Allocator, rows int64, deleted []byte) error {
 	f, err := fs.Open(deletes)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	rdr, err := file.NewParquetReader(f, file.WithReadProps(parquet.NewReaderProperties(mem)))
 	if err != nil {
 		_ = f.Close()
-		return nil, err
+		return err
 	}
 	defer rdr.Close() //nolint:errcheck
 	schema := rdr.MetaData().Schema
 	pathCol, posCol := schema.ColumnIndexByName("file_path"), schema.ColumnIndexByName("pos")
 	if pathCol < 0 || posCol < 0 {
-		return nil, fmt.Errorf("no file_path and pos columns")
+		return fmt.Errorf("no file_path and pos columns")
 	}
 	var groups []int
 	for i := range rdr.NumRowGroups() {
@@ -225,7 +226,7 @@ func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want strin
 		}
 	}
 	if len(groups) == 0 {
-		return nil, nil
+		return nil
 	}
 	props := pqarrow.ArrowReadProperties{BatchSize: 64 << 10}
 	// A delete repeats the full data file path at every position. Keep one
@@ -233,28 +234,44 @@ func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want strin
 	props.SetReadDict(pathCol, true)
 	fr, err := pqarrow.NewFileReader(rdr, props, mem)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	rr, err := fr.GetRecordReader(ctx, []int{pathCol, posCol}, groups)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rr.Release()
-	var out []int64
 	for rr.Next() {
 		rec := rr.RecordBatch()
 		paths, poss := rec.Column(0), rec.Column(1)
 		pos, ok := poss.(*array.Int64)
 		if !ok {
-			return nil, fmt.Errorf("positions as %s", poss.DataType())
+			return fmt.Errorf("positions as %s", poss.DataType())
 		}
-		for r := 0; r < int(rec.NumRows()); r++ {
-			if deletefiles.Canonical(stringAt(paths, r)) == want {
-				out = append(out, pos.Value(r))
+		if paths.NullN() != 0 || pos.NullN() != 0 {
+			return fmt.Errorf("null path or position")
+		}
+		// Canonicalize once per dictionary entry, even for long paths
+		// repeated at every row of a large delete file.
+		dict, _ := paths.(*array.Dictionary)
+		var matches []bool
+		if dict != nil {
+			matches = make([]bool, dict.Dictionary().Len())
+			for j := range matches {
+				matches[j] = table.CanonicalFilePath(stringAt(dict.Dictionary(), j)) == want
+			}
+		}
+		for r := range pos.Len() {
+			if dict != nil && matches[dict.GetValueIndex(r)] || dict == nil && table.CanonicalFilePath(stringAt(paths, r)) == want {
+				v := pos.Value(r)
+				if v < 0 || v >= rows {
+					return fmt.Errorf("position %d outside file with %d rows", v, rows)
+				}
+				bitutil.SetBit(deleted, int(v))
 			}
 		}
 	}
-	return out, rr.Err()
+	return rr.Err()
 }
 
 // mayHold reports whether a row group's statistics leave room for path in
@@ -278,54 +295,7 @@ func mayHold(rg *metadata.RowGroupMetaData, col int, path string) bool {
 	if !ok {
 		return true
 	}
-	lo, hi := string(bs.Min()), string(bs.Max())
-	prefix := uriPrefix(path)
-	if uriPrefix(lo) != prefix || uriPrefix(hi) != prefix {
-		return true
-	}
-	if hasNonCanonicalChars(lo, prefix) || hasNonCanonicalChars(hi, prefix) || hasNonCanonicalChars(path, prefix) {
-		return true
-	}
-	return lo <= path && path <= hi
-}
-
-// uriPrefix returns the scheme/authority prefix that deletefiles.Canonical
-// strips (or "" for bare paths), so mayHold only prunes row groups whose
-// min and max share path's exact URI prefix form.
-func uriPrefix(p string) string {
-	scheme, rest, ok := strings.Cut(p, "://")
-	if !ok {
-		return ""
-	}
-	if strings.EqualFold(scheme, "file") {
-		if strings.HasPrefix(rest, "localhost/") {
-			return scheme + "://localhost/"
-		}
-		if strings.HasPrefix(rest, "/") {
-			return scheme + ":///"
-		}
-	}
-	return scheme + "://"
-}
-
-// hasNonCanonicalChars reports whether s (after prefix) contains escapes,
-// doubled/trailing slashes, or characters that another engine may percent-encode
-// (such as spaces or '=' in Hive partition paths), in which case raw byte bounds
-// cannot safely prune against deletefiles.Canonical equality.
-func hasNonCanonicalChars(s, prefix string) bool {
-	rest := strings.TrimPrefix(s, prefix)
-	if strings.Contains(rest, "%") || strings.Contains(rest, "//") || strings.HasSuffix(rest, "/") {
-		return true
-	}
-	for i := range len(rest) {
-		c := rest[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '/' || c == '-' || c == '_' || c == '.' || c == '~' {
-			continue
-		}
-		return true
-	}
-	return false
+	return table.PositionDeleteMayMatch(path, string(bs.Min()), string(bs.Max()))
 }
 
 func stringAt(a arrow.Array, i int) string {
@@ -339,8 +309,6 @@ func stringAt(a arrow.Array, i int) string {
 		return c.Value(i)
 	case *array.Binary:
 		return string(c.Value(i))
-	case *array.Dictionary:
-		return stringAt(c.Dictionary(), c.GetValueIndex(i))
 	}
 	return ""
 }

@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -46,130 +48,114 @@ const (
 
 var PositionalDeleteArrowSchema, _ = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
 
-type (
-	positionDeletes   = []*arrow.Chunked
-	perFilePosDeletes = map[string]positionDeletes
-)
+type positionDeletes = set[int64]
 
-// releasePerFilePosDeletes releases every Arrow chunk in a positional-delete
-// map. Required on every error return between readAllDeleteFiles and the
-// iterator returned by createIterator — Arrow allocations are not freed by
-// GC, so dropping the map on the floor leaks the chunks. Safe to call on a
-// nil map; the nil-chunk guard is defensive — readDeletes never inserts a
-// nil *arrow.Chunked, but the guard keeps callers safe if that invariant
-// ever changes (e.g. when readAllDeletionVectors lands and starts merging
-// into the same map).
-func releasePerFilePosDeletes(deletesPerFile perFilePosDeletes) {
-	for _, chunks := range deletesPerFile {
-		for _, chunk := range chunks {
-			if chunk != nil {
-				chunk.Release()
-			}
+// Index first by delete file, then by the target's canonical path. The
+// same target can appear in different tasks with different sequence bounds.
+type perFilePosDeletes map[string]map[string]positionDeletes
+
+func (all perFilePosDeletes) forTask(task FileScanTask) positionDeletes {
+	var out positionDeletes
+	path := CanonicalFilePath(task.File.FilePath())
+	for _, d := range task.DeleteFiles {
+		rows := all[d.FilePath()][path]
+		if len(rows) == 0 {
+			continue
 		}
+		if len(task.DeleteFiles) == 1 {
+			return rows
+		}
+		if out == nil {
+			out = make(positionDeletes, len(rows))
+		}
+		maps.Copy(out, rows)
 	}
+	return out
 }
 
 func readAllDeleteFiles(ctx context.Context, fs iceio.IO, tasks []FileScanTask, concurrency int) (perFilePosDeletes, error) {
-	var (
-		deletesPerFile = make(perFilePosDeletes)
-		uniqueDeletes  = make(map[string]iceberg.DataFile)
-		err            error
-	)
-
-	for _, t := range tasks {
-		for _, d := range t.DeleteFiles {
+	all := make(perFilePosDeletes)
+	files := make(map[string]iceberg.DataFile)
+	for _, task := range tasks {
+		path := CanonicalFilePath(task.File.FilePath())
+		for _, d := range task.DeleteFiles {
 			if d.ContentType() != iceberg.EntryContentPosDeletes {
 				continue
 			}
-
-			if _, ok := uniqueDeletes[d.FilePath()]; !ok {
-				uniqueDeletes[d.FilePath()] = d
+			key := d.FilePath()
+			if all[key] == nil {
+				all[key] = make(map[string]positionDeletes)
+				files[key] = d
 			}
+			all[key][path] = nil
 		}
 	}
-
-	if len(uniqueDeletes) == 0 {
-		return deletesPerFile, nil
-	}
-
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrency)
-
-	perFileChan := make(chan map[string]*arrow.Chunked, concurrency)
-	go func() {
-		defer close(perFileChan)
-		for _, v := range uniqueDeletes {
-			g.Go(func() error {
-				deletes, err := readDeletes(ctx, fs, v)
-				if deletes != nil {
-					perFileChan <- deletes
-				}
-
-				return err
-			})
-		}
-
-		err = g.Wait()
-	}()
-
-	for deletes := range perFileChan {
-		for file, arr := range deletes {
-			deletesPerFile[file] = append(deletesPerFile[file], arr)
-		}
+	for key, file := range files {
+		g.Go(func() error { return readDeletes(ctx, fs, file, all[key]) })
 	}
-
-	return deletesPerFile, err
+	return all, g.Wait()
 }
 
-func readDeletes(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFile) (_ map[string]*arrow.Chunked, err error) {
+func readDeletes(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFile, targets map[string]positionDeletes) (err error) {
 	src, err := internal.GetFile(ctx, fs, dataFile, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
 	rdr, err := src.GetReader(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer iceinternal.CheckedClose(rdr, &err)
 
-	tbl, err := rdr.ReadTable(ctx)
+	// The required file_path and pos are the first two fields. Avoid
+	// materializing the optional deleted row payload.
+	rr, err := rdr.GetRecords(ctx, []int{0, 1}, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer tbl.Release()
-
-	tbl, err = array.UnifyTableDicts(compute.GetAllocator(ctx), tbl)
-	if err != nil {
-		return nil, err
-	}
-	defer tbl.Release()
-
-	filePathCol := tbl.Column(tbl.Schema().FieldIndices("file_path")[0]).Data()
-	posCol := tbl.Column(tbl.Schema().FieldIndices("pos")[0]).Data()
-	dict := filePathCol.Chunk(0).(*array.Dictionary).Dictionary().(*array.String)
-
-	results := make(map[string]*arrow.Chunked)
-	for i := 0; i < dict.Len(); i++ {
-		v := dict.Value(i)
-
-		mask, err := compute.CallFunction(ctx, "equal", nil,
-			compute.NewDatumWithoutOwning(filePathCol), compute.NewDatum(v))
-		if err != nil {
-			return nil, err
+	defer rr.Release()
+	for rr.Next() {
+		if err := groupPositions(rr.RecordBatch(), targets); err != nil {
+			return err
 		}
-		defer mask.Release()
-
-		filtered, err := compute.Filter(ctx, compute.NewDatumWithoutOwning(posCol),
-			mask, *compute.DefaultFilterOptions())
-		if err != nil {
-			return nil, err
-		}
-
-		results[v] = filtered.(*compute.ChunkedDatum).Value
 	}
+	return rr.Err()
+}
 
-	return results, nil
+// Resolve each dictionary entry once per batch. Only the integer positions
+// survive the batch, and only for targets the planner assigned to this file.
+func groupPositions(rec arrow.RecordBatch, targets map[string]positionDeletes) error {
+	if rec.NumCols() != 2 || rec.ColumnName(0) != "file_path" || rec.ColumnName(1) != "pos" {
+		return fmt.Errorf("expected file_path and pos in position deletes")
+	}
+	paths, ok := rec.Column(0).(*array.Dictionary)
+	pos, valid := rec.Column(1).(*array.Int64)
+	if !ok || !valid || paths.NullN() != 0 || pos.NullN() != 0 {
+		return fmt.Errorf("invalid position delete columns")
+	}
+	dict := paths.Dictionary()
+	groups := make([]positionDeletes, dict.Len())
+	for i := range groups {
+		path := CanonicalFilePath(dict.ValueStr(i))
+		rows, wanted := targets[path]
+		if !wanted {
+			continue
+		}
+		if rows == nil {
+			rows = make(positionDeletes)
+			// The dictionary string may point into the batch being released.
+			targets[strings.Clone(path)] = rows
+		}
+		groups[i] = rows
+	}
+	for i, v := range pos.Int64Values() {
+		if rows := groups[paths.GetValueIndex(i)]; rows != nil {
+			rows[v] = struct{}{}
+		}
+	}
+	return nil
 }
 
 type set[T comparable] map[T]struct{}
@@ -339,12 +325,18 @@ type enumeratedRecord struct {
 	Err    error
 }
 
-func (as *arrowScan) prepareToRead(ctx context.Context, file iceberg.DataFile) (*iceberg.Schema, []int, internal.FileReader, error) {
+func (as *arrowScan) prepareToRead(ctx context.Context, file iceberg.DataFile, deletes ...*equalityDeleteSet) (*iceberg.Schema, []int, internal.FileReader, error) {
 	ids, err := as.projectedFieldIDs()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
+	// Equality columns must be read even when absent from the projection.
+	for _, del := range deletes {
+		for _, id := range del.fieldIDs {
+			ids[id] = struct{}{}
+		}
+	}
 	src, err := internal.GetFile(ctx, as.fs, file, false)
 	if err != nil {
 		return nil, nil, nil, err
@@ -576,7 +568,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task internal.Enumerat
 		dropFile   bool
 	)
 
-	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File)
+	iceSchema, colIndices, rdr, err = as.prepareToRead(ctx, task.Value.File, eqDeleteSets...)
 	if err != nil {
 		return err
 	}
@@ -584,16 +576,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task internal.Enumerat
 
 	pipeline := make([]recProcessFn, 0, 2)
 	if len(positionalDeletes) > 0 {
-		deletes := set[int64]{}
-		for _, chunk := range positionalDeletes {
-			for _, a := range chunk.Chunks() {
-				for _, v := range a.(*array.Int64).Int64Values() {
-					deletes[v] = struct{}{}
-				}
-			}
-		}
-
-		pipeline = append(pipeline, processPositionalDeletes(ctx, deletes))
+		pipeline = append(pipeline, processPositionalDeletes(ctx, positionalDeletes))
 	}
 
 	if len(eqDeleteSets) > 0 {
@@ -681,16 +664,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task interna
 	pipeline := make([]recProcessFn, 0, 2)
 	pipeline = append(pipeline, enrichRecordsWithPosDeleteFields(ctx, task.Value.File))
 	if len(positionalDeletes) > 0 {
-		deletes := set[int64]{}
-		for _, chunk := range positionalDeletes {
-			for _, a := range chunk.Chunks() {
-				for _, v := range a.(*array.Int64).Int64Values() {
-					deletes[v] = struct{}{}
-				}
-			}
-		}
-
-		pipeline = append(pipeline, processPositionalDeletes(ctx, deletes))
+		pipeline = append(pipeline, processPositionalDeletes(ctx, positionalDeletes))
 	}
 
 	filterFunc, dropFile, err = as.getRecordFilter(ctx, iceSchema)
@@ -726,7 +700,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task interna
 	return err
 }
 
-func createIterator(ctx context.Context, numWorkers uint, records <-chan enumeratedRecord, deletesPerFile perFilePosDeletes, cancel context.CancelCauseFunc, rowLimit int64) iter.Seq2[arrow.RecordBatch, error] {
+func createIterator(ctx context.Context, numWorkers uint, records <-chan enumeratedRecord, cancel context.CancelCauseFunc, rowLimit int64) iter.Seq2[arrow.RecordBatch, error] {
 	isBeforeAny := func(batch enumeratedRecord) bool {
 		return batch.Task.Index < 0
 	}
@@ -768,8 +742,6 @@ func createIterator(ctx context.Context, numWorkers uint, records <-chan enumera
 					rec.Record.Value.Release()
 				}
 			}
-
-			releasePerFilePosDeletes(deletesPerFile)
 		}()
 
 		defer cancel(nil)
@@ -848,7 +820,7 @@ func (as *arrowScan) recordBatchesFromTasksAndDeletes(ctx context.Context, tasks
 					}
 
 					if err := as.recordsFromTask(ctx, task, records,
-						deletesPerFile[task.Value.File.FilePath()],
+						deletesPerFile.forTask(task.Value),
 						eqDeleteSets[task.Index]); err != nil {
 						cancel(err)
 
@@ -871,8 +843,7 @@ func (as *arrowScan) recordBatchesFromTasksAndDeletes(ctx context.Context, tasks
 		close(records)
 	}()
 
-	return createIterator(ctx, uint(numWorkers), records, deletesPerFile,
-		cancel, as.rowLimit)
+	return createIterator(ctx, uint(numWorkers), records, cancel, as.rowLimit)
 }
 
 func (as *arrowScan) GetRecords(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
@@ -903,19 +874,12 @@ func (as *arrowScan) GetRecords(ctx context.Context, tasks []FileScanTask) (*arr
 
 	deletesPerFile, err := readAllDeleteFiles(ctx, as.fs, tasks, as.concurrency)
 	if err != nil {
-		// readAllDeleteFiles can return a partially-populated map alongside
-		// the error if some goroutines completed before the failure.
-		releasePerFilePosDeletes(deletesPerFile)
-
 		return nil, nil, err
 	}
 
 	eqDeleteSets, err := readAllEqualityDeleteFiles(ctx, as.fs,
 		as.metadata.CurrentSchema(), tasks, as.concurrency)
 	if err != nil {
-		// Positional deletes were fully loaded; release them before aborting.
-		releasePerFilePosDeletes(deletesPerFile)
-
 		return nil, nil, err
 	}
 

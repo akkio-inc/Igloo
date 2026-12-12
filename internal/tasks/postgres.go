@@ -90,6 +90,9 @@ var migrations = []string{
 	// What materialized views and dynamic tables keep between refreshes,
 	// and what each run did beyond its outcome.
 	`ALTER TABLE igloo_tasks.jobs ADD COLUMN IF NOT EXISTS refresh text`,
+	`ALTER TABLE igloo_tasks.runs ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT 0`,
+	`CREATE SEQUENCE IF NOT EXISTS igloo_tasks.job_generation`,
+	`ALTER TABLE igloo_tasks.jobs ADD COLUMN IF NOT EXISTS generation bigint NOT NULL DEFAULT nextval('igloo_tasks.job_generation')`,
 	`ALTER TABLE igloo_tasks.runs ADD COLUMN IF NOT EXISTS detail text`,
 }
 
@@ -135,16 +138,17 @@ func OpenPostgres(ctx context.Context, url string) (*PostgresStore, error) {
 }
 
 const jobColumns = `j.kind, j.name, j.owner, j.statement, coalesce(j.schedule, ''), coalesce(j.timezone, ''), j.state,
-	j.next_run, j.created_at, coalesce(j.refresh, '')`
+	j.next_run, j.created_at, coalesce(j.refresh, ''), j.generation`
 
 func scanJob(row pgx.Row, withRun bool) (Job, error) {
 	var (
 		j    Job
 		next *time.Time
 	)
-	dest := []any{&j.Kind, &j.Name, &j.Owner, &j.Statement, &j.Schedule, &j.Timezone, &j.State, &next, &j.CreatedAt, &j.Refresh}
+	dest := []any{&j.Kind, &j.Name, &j.Owner, &j.Statement, &j.Schedule, &j.Timezone, &j.State, &next, &j.CreatedAt, &j.Refresh, &j.Generation}
 	var (
 		runID               *string
+		generation          *int64
 		r                   Run
 		scheduled, end      *time.Time
 		start               *time.Time
@@ -154,7 +158,7 @@ func scanJob(row pgx.Row, withRun bool) (Job, error) {
 		user, trigger, kind *string
 	)
 	if withRun {
-		dest = append(dest, &runID, &kind, &user, &trigger, &scheduled, &start, &end, &outcome, &errText, &rows, &detail)
+		dest = append(dest, &runID, &kind, &user, &trigger, &scheduled, &start, &end, &outcome, &errText, &rows, &detail, &generation)
 	}
 	if err := row.Scan(dest...); err != nil {
 		return j, err
@@ -163,7 +167,7 @@ func scanJob(row pgx.Row, withRun bool) (Job, error) {
 		j.NextRun = *next
 	}
 	if runID != nil {
-		r = Run{ID: *runID, Kind: *kind, Name: j.Name, User: *user, Trigger: *trigger, Outcome: *outcome, Rows: -1}
+		r = Run{Generation: *generation, ID: *runID, Kind: *kind, Name: j.Name, User: *user, Trigger: *trigger, Outcome: *outcome, Rows: -1}
 		if scheduled != nil {
 			r.Scheduled = *scheduled
 		}
@@ -189,8 +193,9 @@ func scanJob(row pgx.Row, withRun bool) (Job, error) {
 
 // lastRunJoin adds each job's latest run.
 const lastRunJoin = ` LEFT JOIN LATERAL (
-		SELECT run_id, kind, user_name, trigger, scheduled_time, start_time, end_time, outcome, error, row_count, detail
+		SELECT run_id, kind, user_name, trigger, scheduled_time, start_time, end_time, outcome, error, row_count, detail, generation
 		FROM igloo_tasks.runs r WHERE r.kind = j.kind AND lower(r.name) = lower(j.name)
+			AND (r.generation = 0 OR r.generation = j.generation)
 		ORDER BY start_time DESC LIMIT 1) r ON true`
 
 func (s *PostgresStore) CreateJob(ctx context.Context, j Job, replace bool) error {
@@ -213,7 +218,7 @@ func (s *PostgresStore) CreateJob(ctx context.Context, j Job, replace bool) erro
 
 func (s *PostgresStore) Job(ctx context.Context, kind, name string) (Job, error) {
 	j, err := scanJob(s.pool.QueryRow(ctx, `SELECT `+jobColumns+`, r.* FROM igloo_tasks.jobs j`+lastRunJoin+`
-		WHERE j.kind = $1 AND lower(j.name) = lower($2)`, kind, name), true)
+		WHERE j.kind = $1 AND lower(j.name) = lower($2) AND ($3::bigint=0 OR j.generation=$3)`, kind, name, generation(ctx, kind, name)), true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
@@ -238,17 +243,17 @@ func (s *PostgresStore) exec(ctx context.Context, sql string, args ...any) error
 }
 
 func (s *PostgresStore) SetState(ctx context.Context, kind, name, state string, next time.Time) error {
-	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET state = $3, next_run = $4 WHERE kind = $1 AND lower(name) = lower($2)`,
-		kind, name, state, nullTime(next))
+	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET state = $3, next_run = $4 WHERE kind = $1 AND lower(name) = lower($2) AND ($5::bigint=0 OR generation=$5)`,
+		kind, name, state, nullTime(next), generation(ctx, kind, name))
 }
 
 func (s *PostgresStore) SetSchedule(ctx context.Context, kind, name, schedule, timezone string, next time.Time) error {
-	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET schedule = $3, timezone = $4, next_run = $5
-		WHERE kind = $1 AND lower(name) = lower($2)`, kind, name, nullable(schedule), nullable(timezone), nullTime(next))
+	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET schedule = $3, timezone = $4, next_run = $5, generation=nextval('igloo_tasks.job_generation')
+		WHERE kind = $1 AND lower(name) = lower($2) AND ($6::bigint=0 OR generation=$6)`, kind, name, nullable(schedule), nullable(timezone), nullTime(next), generation(ctx, kind, name))
 }
 
 func (s *PostgresStore) SetRefresh(ctx context.Context, kind, name, refresh string) error {
-	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET refresh = $3 WHERE kind = $1 AND lower(name) = lower($2)`, kind, name, nullable(refresh))
+	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET refresh = $3 WHERE kind = $1 AND lower(name) = lower($2) AND ($4::bigint=0 OR generation=$4)`, kind, name, nullable(refresh), generation(ctx, kind, name))
 }
 
 func (s *PostgresStore) DropJob(ctx context.Context, kind, name string) error {
@@ -256,7 +261,7 @@ func (s *PostgresStore) DropJob(ctx context.Context, kind, name string) error {
 }
 
 func (s *PostgresStore) DisownJobs(ctx context.Context, owner, tombstone string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE igloo_tasks.jobs SET owner = $2, state = 'suspended', next_run = NULL WHERE owner = $1`,
+	_, err := s.pool.Exec(ctx, `UPDATE igloo_tasks.jobs SET owner = $2, generation=nextval('igloo_tasks.job_generation'), state = 'suspended', next_run = NULL WHERE owner = $1`,
 		owner, tombstone)
 	return err
 }
@@ -272,7 +277,7 @@ func (s *PostgresStore) Scheduled(ctx context.Context) ([]Job, error) {
 
 func (s *PostgresStore) Claim(ctx context.Context, kind, name string, due, next time.Time) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `UPDATE igloo_tasks.jobs SET next_run = $4
-		WHERE kind = $1 AND lower(name) = lower($2) AND state = 'started' AND next_run = $3`, kind, name, due, nullTime(next))
+		WHERE kind = $1 AND lower(name) = lower($2) AND state = 'started' AND next_run = $3 AND ($5::bigint=0 OR generation=$5)`, kind, name, due, nullTime(next), generation(ctx, kind, name))
 	return err == nil && tag.RowsAffected() == 1, err
 }
 
@@ -454,12 +459,12 @@ func (s *PostgresStore) WriteRun(ctx context.Context, r Run) error {
 		rows = r.Rows
 	}
 	_, err := s.pool.Exec(ctx, `INSERT INTO igloo_tasks.runs
-			(run_id, kind, name, user_name, trigger, scheduled_time, start_time, end_time, outcome, error, row_count, detail)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			(run_id, kind, name, user_name, trigger, scheduled_time, start_time, end_time, outcome, error, row_count, detail, generation)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (run_id) DO UPDATE SET end_time = excluded.end_time, outcome = excluded.outcome,
 			error = excluded.error, row_count = excluded.row_count, detail = excluded.detail`,
 		r.ID, r.Kind, r.Name, r.User, r.Trigger, nullTime(r.Scheduled), r.Start, nullTime(r.End), r.Outcome,
-		nullable(r.Error), rows, nullable(r.Detail))
+		nullable(r.Error), rows, nullable(r.Detail), r.Generation)
 	return err
 }
 
@@ -471,7 +476,7 @@ func (s *PostgresStore) AbandonRuns(ctx context.Context, kind, name string) erro
 
 func (s *PostgresStore) Runs(ctx context.Context, v audit.Viewer, p audit.Page) ([]Run, error) {
 	rows, err := s.pool.Query(ctx, `SELECT run_id, kind, name, user_name, trigger, scheduled_time, start_time,
-			end_time, outcome, coalesce(error, ''), coalesce(row_count, -1), coalesce(detail, '')
+			end_time, outcome, coalesce(error, ''), coalesce(row_count, -1), coalesce(detail, ''), generation
 		FROM igloo_tasks.runs
 		WHERE ($1::text IS NULL OR user_name = $1)
 		  AND ($2::timestamptz IS NULL OR start_time >= $2)
@@ -487,7 +492,7 @@ func (s *PostgresStore) Runs(ctx context.Context, v audit.Viewer, p audit.Page) 
 			r              Run
 			scheduled, end *time.Time
 		)
-		err := row.Scan(&r.ID, &r.Kind, &r.Name, &r.User, &r.Trigger, &scheduled, &r.Start, &end, &r.Outcome, &r.Error, &r.Rows, &r.Detail)
+		err := row.Scan(&r.ID, &r.Kind, &r.Name, &r.User, &r.Trigger, &scheduled, &r.Start, &end, &r.Outcome, &r.Error, &r.Rows, &r.Detail, &r.Generation)
 		if scheduled != nil {
 			r.Scheduled = *scheduled
 		}

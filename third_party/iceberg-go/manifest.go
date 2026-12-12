@@ -376,7 +376,7 @@ func (m *manifestFile) FetchEntries(fs iceio.IO, discardDeleted bool) (_ []Manif
 	return ReadManifest(m, f, discardDeleted)
 }
 
-func getFieldIDMap(sc *avro.Schema) (map[string]int, map[int]string, map[int]int) {
+func getFieldIDMap(sc *avro.Schema) dataFileFieldMaps {
 	root := sc.Root()
 	getField := func(node avro.SchemaNode, name string) *avro.SchemaField {
 		for i := range node.Fields {
@@ -391,6 +391,7 @@ func getFieldIDMap(sc *avro.Schema) (map[string]int, map[int]string, map[int]int
 	result := make(map[string]int)
 	logicalTypes := make(map[int]string)
 	fixedSizes := make(map[int]int)
+	decimals := make(map[int]DecimalType)
 
 	entryField := getField(*root, "data_file")
 	partitionField := getField(entryField.Type, "partition")
@@ -417,11 +418,12 @@ func getFieldIDMap(sc *avro.Schema) (map[string]int, map[int]string, map[int]int
 			logicalTypes[fid] = typ.LogicalType
 			if typ.LogicalType == atype.Decimal {
 				fixedSizes[fid] = typ.Scale
+				decimals[fid] = DecimalTypeOf(typ.Precision, typ.Scale)
 			}
 		}
 	}
 
-	return result, logicalTypes, fixedSizes
+	return dataFileFieldMaps{nameToID: result, idToType: logicalTypes, idToFixedSize: fixedSizes, decimals: decimals}
 }
 
 type hasFieldToIDMap interface {
@@ -668,7 +670,7 @@ func NewManifestReader(file ManifestFile, in io.Reader) (*ManifestReader, error)
 			}
 		}
 	}
-	fieldNameToID, fieldIDToType, fieldIDToSize := getFieldIDMap(sc)
+	fields := getFieldIDMap(sc)
 
 	inheritRowIDs := formatVersion >= 3 &&
 		content == ManifestContentData &&
@@ -684,9 +686,9 @@ func NewManifestReader(file ManifestFile, in io.Reader) (*ManifestReader, error)
 		formatVersion:  formatVersion,
 		isFallback:     isFallback,
 		content:        content,
-		fieldNameToID:  fieldNameToID,
-		fieldIDToType:  fieldIDToType,
-		fieldIDToSize:  fieldIDToSize,
+		fieldNameToID:  fields.nameToID,
+		fieldIDToType:  fields.idToType,
+		fieldIDToSize:  fields.idToFixedSize,
 		inheritRowIDs:  inheritRowIDs,
 		nextFirstRowID: nextFirstRowID,
 	}, nil
@@ -1137,8 +1139,7 @@ type ManifestWriter struct {
 	schema  *Schema
 	content ManifestContent
 
-	partFieldNameToID map[string]int
-	partFieldIDToType map[int]string
+	fields dataFileFieldMaps
 
 	snapshotID    int64
 	addedFiles    int32
@@ -1185,20 +1186,17 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 		return nil, err
 	}
 
-	nameToID, idToType, _ := getFieldIDMap(fileSchema)
-
 	w := &ManifestWriter{
-		impl:              impl,
-		version:           version,
-		output:            out,
-		spec:              spec,
-		content:           ManifestContentData,
-		schema:            schema,
-		partFieldNameToID: nameToID,
-		partFieldIDToType: idToType,
-		snapshotID:        snapshotID,
-		minSeqNum:         -1,
-		partitions:        make([]map[int]any, 0),
+		impl:       impl,
+		version:    version,
+		output:     out,
+		spec:       spec,
+		content:    ManifestContentData,
+		schema:     schema,
+		fields:     getFieldIDMap(fileSchema),
+		snapshotID: snapshotID,
+		minSeqNum:  -1,
+		partitions: make([]map[int]any, 0),
 	}
 
 	for _, apply := range opts {
@@ -1333,25 +1331,17 @@ func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
 	}
 
 	if setter, ok := entry.DataFile().(hasFieldToIDMap); ok {
-		setter.setFieldNameToIDMap(w.partFieldNameToID)
-		setter.setFieldIDToLogicalTypeMap(w.partFieldIDToType)
+		setter.setFieldNameToIDMap(w.fields.nameToID)
+		setter.setFieldIDToLogicalTypeMap(w.fields.idToType)
 	}
-
-	w.partitions = append(w.partitions, entry.Data.Partition())
-	partitionData := avroPartitionData(entry.Data.Partition(), w.partFieldIDToType)
-
-	if dataFile, ok := entry.DataFile().(*dataFile); ok {
-		convertedPartitionData := make(map[string]any)
-		for fieldID, convertedValue := range partitionData {
-			for fieldName, id := range w.partFieldNameToID {
-				if id == fieldID {
-					convertedPartitionData[fieldName] = convertedValue
-
-					break
-				}
-			}
-		}
-		dataFile.PartitionData = convertedPartitionData
+	partition := entry.Data.Partition()
+	converted, err := avroEncodePartitionData(partition, w.fields)
+	if err != nil {
+		return err
+	}
+	w.partitions = append(w.partitions, partition)
+	if df, ok := entry.DataFile().(*dataFile); ok {
+		df.PartitionData = converted
 	}
 
 	if (entry.Status() == EntryStatusADDED || entry.Status() == EntryStatusEXISTING) &&
@@ -1720,19 +1710,6 @@ func mapToAvroColMap[K comparable, V any](m map[K]V) *[]colMap[K, V] {
 	return &out
 }
 
-func avroPartitionData(input map[int]any, logicalTypes map[int]string) map[int]any {
-	out := make(map[int]any)
-	for k, v := range input {
-		if logical, ok := logicalTypes[k]; ok {
-			out[k] = convertLogicalTypeValue(v, logical)
-		} else {
-			out[k] = v
-		}
-	}
-
-	return out
-}
-
 func convertLogicalTypeValue(v any, logicalType string) any {
 	switch logicalType {
 	case atype.Date:
@@ -1741,8 +1718,6 @@ func convertLogicalTypeValue(v any, logicalType string) any {
 		return convertTimeMicrosValue(v)
 	case atype.TimestampMicros:
 		return convertTimestampMicrosValue(v)
-	case atype.Decimal:
-		return convertDecimalValue(v)
 	case atype.UUID:
 		return convertUUIDValue(v)
 	default:
@@ -1774,35 +1749,12 @@ func convertTimestampMicrosValue(v any) any {
 	return v
 }
 
-func convertDecimalValue(v any) any {
-	if dec, ok := v.(Decimal); ok {
-		fixedSize := internal.DecimalRequiredBytes(len(dec.String()))
-		bytes, err := DecimalLiteral(dec).MarshalBinary()
-		if err != nil {
-			return v
-		}
-
-		return padOrTruncateBytes(bytes, fixedSize)
-	}
-
-	return v
-}
-
 func convertUUIDValue(v any) any {
 	if uuidVal, ok := v.(uuid.UUID); ok {
 		return [16]byte(uuidVal)
 	}
 
 	return v
-}
-
-func padOrTruncateBytes(bytes []byte, size int) []byte {
-	if len(bytes) >= size {
-		return bytes[len(bytes)-size:]
-	}
-	padded := slices.Grow(bytes, size-len(bytes))
-
-	return append(make([]byte, size-len(bytes)), padded...)
 }
 
 type dataFile struct {

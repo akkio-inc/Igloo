@@ -3,6 +3,7 @@ package erasure
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,6 +29,84 @@ type Views interface {
 	// Stale names the views Rebuild would replace: those that may hold
 	// what the person's rows gave.
 	Stale(ctx context.Context, tables []string, since time.Time) ([]string, error)
+}
+
+// VersionedViews lets erasure order affected views independently of job
+// listing order and verify the exact upstream versions consumed. Names
+// are lower-case schema.table. Versions must distinguish table replacement
+// and snapshot changes, for example by combining table UUID and snapshot ID.
+type VersionedViews interface {
+	Views
+	// ViewDependencies returns every affected view mapped to its direct
+	// inputs, including base tables. A view may itself be in tables.
+	ViewDependencies(ctx context.Context, tables []string) (map[string][]string, error)
+	// ViewVersion reads the current identity of a view or base table.
+	ViewVersion(ctx context.Context, name string) (string, error)
+	// RebuildView replaces one view and its state, reporting the output
+	// version and the input versions actually read by that build.
+	RebuildView(ctx context.Context, name string, since time.Time) (ViewBuild, error)
+}
+
+// ViewBuild records a replacement and the upstream versions it consumed.
+type ViewBuild struct {
+	Version string            `json:"version"`
+	Inputs  map[string]string `json:"inputs"`
+}
+
+// checkBuild rejects missing evidence and changes to either the dependency
+// set or the versions read, even when every snapshot is newer than since.
+func checkBuild(ctx context.Context, v VersionedViews, name string, deps []string, builds map[string]ViewBuild) (bool, error) {
+	b := builds[name]
+	if b.Version == "" || len(b.Inputs) != len(deps) {
+		return false, nil
+	}
+	current, err := v.ViewVersion(ctx, name)
+	if err != nil || current != b.Version {
+		return false, err
+	}
+	for _, dep := range deps {
+		used := b.Inputs[dep]
+		if used == "" {
+			return false, nil
+		}
+		if parent, ok := builds[dep]; ok && parent.Version != used {
+			return false, nil
+		}
+		current, err := v.ViewVersion(ctx, dep)
+		if err != nil || used != current {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func rebuildVersioned(ctx context.Context, v VersionedViews, r *Request) (Rebuilt, error) {
+	var res Rebuilt
+	inputs, err := v.ViewDependencies(ctx, derivedTables(r))
+	if err != nil {
+		return res, err
+	}
+	order, err := viewOrder(inputs)
+	if err != nil {
+		return res, err
+	}
+	r.ViewBuilds = make(map[string]ViewBuild, len(order))
+	for _, name := range order {
+		b, err := v.RebuildView(ctx, name, r.ViewsSince)
+		if err != nil {
+			return res, fmt.Errorf("rebuild %s: %w", name, err)
+		}
+		res.Views++
+		r.ViewBuilds[name] = b
+		ok, err := checkBuild(ctx, v, name, inputs[name], r.ViewBuilds)
+		if err != nil {
+			return res, err
+		}
+		if !ok {
+			return res, Busy(fmt.Errorf("%s did not read the completed upstream versions", name))
+		}
+	}
+	return res, nil
 }
 
 // Busy marks err, from Views.Rebuild, as a refresh of a view running
@@ -56,7 +135,13 @@ func (s *Service) rebuildViews(ctx context.Context, r *Request) error {
 			return err
 		}
 	}
-	res, err := v.Rebuild(ctx, derivedTables(r), r.ViewsSince)
+	var res Rebuilt
+	var err error
+	if versioned, ok := v.(VersionedViews); ok {
+		res, err = rebuildVersioned(ctx, versioned, r)
+	} else {
+		res, err = v.Rebuild(ctx, derivedTables(r), r.ViewsSince)
+	}
 	r.ViewsRebuilt += res.Views
 	r.ViewsFailed = nil
 	for _, f := range res.Failed {
@@ -83,15 +168,7 @@ func (s *Service) rebuildViews(ctx context.Context, r *Request) error {
 // viewsRemaining counts, for verification, the views made from the
 // request's tables that may still hold what the person's rows gave.
 func (s *Service) viewsRemaining(ctx context.Context, r *Request) (int64, error) {
-	v := s.opts.Views
-	if v == nil {
-		return 0, nil
-	}
-	since := r.ViewsSince
-	if since.IsZero() {
-		since = s.now()
-	}
-	stale, err := v.Stale(ctx, derivedTables(r), since)
+	stale, err := s.leaveViews(ctx, r)
 	return int64(len(stale)), err
 }
 
@@ -107,5 +184,34 @@ func (s *Service) leaveViews(ctx context.Context, r *Request) ([]string, error) 
 	if since.IsZero() {
 		since = s.now()
 	}
-	return v.Stale(ctx, derivedTables(r), since)
+	tables := derivedTables(r)
+	stale, err := v.Stale(ctx, tables, since)
+	versioned, ok := v.(VersionedViews)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		if len(r.ViewBuilds) > 0 {
+			return nil, fmt.Errorf("cannot verify the recorded view versions on this replica")
+		}
+		return stale, nil
+	}
+	inputs, err := versioned.ViewDependencies(ctx, tables)
+	if err != nil {
+		return nil, err
+	}
+	order, err := viewOrder(inputs)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range order {
+		valid, err := checkBuild(ctx, versioned, name, inputs[name], r.ViewBuilds)
+		if err != nil {
+			return nil, err
+		}
+		if !valid && !slices.Contains(stale, name) {
+			stale = append(stale, name)
+		}
+	}
+	return stale, nil
 }

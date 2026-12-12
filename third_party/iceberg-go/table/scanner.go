@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -359,27 +360,85 @@ func minSequenceNum(manifests []iceberg.ManifestFile) int64 {
 	return n
 }
 
+// CanonicalFilePath is the identity used to match position deletes. Keep
+// storage backends and authorities distinct, but accept their URI aliases.
+func CanonicalFilePath(path string) string {
+	prefix := ""
+	if scheme, rest, ok := strings.Cut(path, "://"); ok {
+		scheme = strings.ToLower(scheme)
+		path = rest
+		switch scheme {
+		case "s3a", "s3n":
+			scheme = "s3"
+		case "abfss":
+			scheme = "abfs"
+		case "gcs":
+			scheme = "gs"
+		case "file":
+			if strings.HasPrefix(path, "localhost/") {
+				path = path[len("localhost"):]
+			}
+			if strings.HasPrefix(path, "/") {
+				scheme = ""
+			}
+		}
+		if scheme != "" {
+			prefix = scheme + "://"
+		}
+	}
+	if unescaped, err := url.PathUnescape(path); err == nil {
+		path = unescaped
+	}
+	for strings.Contains(path, "//") {
+		path = strings.ReplaceAll(path, "//", "/")
+	}
+	return prefix + strings.TrimSuffix(path, "/")
+}
+
+// PositionDeleteMayMatch applies the same conservative test to manifest
+// and Parquet path bounds. Different URI spellings need not sort together.
+func PositionDeleteMayMatch(path, lo, hi string) bool {
+	if lo == "" || hi == "" || lo > hi || lo <= path && path <= hi {
+		return true
+	}
+	if lo == hi {
+		return CanonicalFilePath(lo) == CanonicalFilePath(path)
+	}
+	if path != CanonicalFilePath(path) || lo != CanonicalFilePath(lo) || hi != CanonicalFilePath(hi) {
+		return true
+	}
+
+	// Every entry has the common prefix. At the first different byte
+	// an escape or repeated slash can move a match earlier in the range.
+	// Only prune when neither spelling can fall between the bounds.
+	i := 0
+	for i < len(lo) && lo[i] == hi[i] {
+		i++
+	}
+	if i == len(lo) || i >= len(path) || !strings.Contains(lo[:i], "/") || !strings.HasPrefix(path, lo[:i]) || lo[i] <= '/' {
+		return true
+	}
+	return lo[i] <= path[i] && path[i] <= hi[i]
+}
+
 func matchDeletesToData(entry iceberg.ManifestEntry, positionalDeletes []iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
 	idx, _ := slices.BinarySearchFunc(positionalDeletes, entry, func(me1, me2 iceberg.ManifestEntry) int {
 		return cmp.Compare(me1.SequenceNum(), me2.SequenceNum())
 	})
 
-	evaluator, err := newInclusiveMetricsEvaluator(iceberg.PositionalDeleteSchema,
-		iceberg.EqualTo(iceberg.Reference("file_path"), entry.DataFile().FilePath()), true, false)
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]iceberg.DataFile, 0)
+	path := entry.DataFile().FilePath()
+	want := CanonicalFilePath(path)
+	pathID := iceberg.PositionalDeleteSchema.Field(0).ID
+	var out []iceberg.DataFile
 	for _, relevant := range positionalDeletes[idx:] {
 		df := relevant.DataFile()
-		ok, err := evaluator(df)
-		if err != nil {
-			return nil, err
+		if ref := df.ReferencedDataFile(); ref != nil && CanonicalFilePath(*ref) != want {
+			continue
 		}
-		if ok {
-			out = append(out, df)
+		if !PositionDeleteMayMatch(path, string(df.LowerBoundValues()[pathID]), string(df.UpperBoundValues()[pathID])) {
+			continue
 		}
+		out = append(out, df)
 	}
 
 	return out, nil

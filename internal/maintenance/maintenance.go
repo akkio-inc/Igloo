@@ -333,8 +333,8 @@ func (m *Maintainer) RunOnce(ctx context.Context) {
 			cleanups = append(cleanups, c)
 		}
 	}
-	// Files are deleted once every table was seen, so what every clone
-	// shares is known.
+	// Settle certifies a complete inventory. After a failed discovery,
+	// Delete requires an independently authoritative store.
 	pass.Settle(ctx)
 	for _, c := range cleanups {
 		if ctx.Err() != nil {
@@ -850,7 +850,8 @@ func (m *Maintainer) rewriteGroups(ctx context.Context, tbl *table.Table, groups
 }
 
 // expire removes snapshots older than the table's retention, always keeping
-// the current one, and returns the table as committed and the files inside
+// the current one. The age cutoff also covers unpublished snapshots.
+// It returns the table as committed and the files inside
 // its location that only those snapshots referenced, for clean to delete.
 // Files that compaction replaced stay until the snapshots that read them
 // expire, so time travel within the retention window keeps working.

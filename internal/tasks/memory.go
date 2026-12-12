@@ -20,11 +20,12 @@ const (
 // MemoryStore keeps everything in memory, for one replica without a
 // metadata database. It is lost on restart.
 type MemoryStore struct {
-	mu    sync.Mutex
-	jobs  map[[2]string]Job
-	runs  []Run
-	loads []Load
-	locks map[string]chan struct{}
+	mu         sync.Mutex
+	generation int64
+	jobs       map[[2]string]Job
+	runs       []Run
+	loads      []Load
+	locks      map[string]chan struct{}
 }
 
 // NewMemoryStore returns an empty store.
@@ -44,16 +45,18 @@ func (m *MemoryStore) CreateJob(_ context.Context, j Job, replace bool) error {
 	if j.CreatedAt.IsZero() {
 		j.CreatedAt = time.Now()
 	}
+	m.generation++
+	j.Generation = m.generation
 	j.LastRun = nil
 	m.jobs[k] = j
 	return nil
 }
 
-func (m *MemoryStore) Job(_ context.Context, kind, name string) (Job, error) {
+func (m *MemoryStore) Job(ctx context.Context, kind, name string) (Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j, ok := m.jobs[mapKey(kind, name)]
-	if !ok {
+	if g := generation(ctx, kind, name); !ok || g != 0 && g != j.Generation {
 		return Job{}, ErrNotFound
 	}
 	j.LastRun = m.lastRun(j)
@@ -62,7 +65,7 @@ func (m *MemoryStore) Job(_ context.Context, kind, name string) (Job, error) {
 
 func (m *MemoryStore) lastRun(j Job) *Run {
 	for i := len(m.runs) - 1; i >= 0; i-- {
-		if r := m.runs[i]; r.Kind == j.Kind && strings.EqualFold(r.Name, j.Name) {
+		if r := m.runs[i]; r.Kind == j.Kind && strings.EqualFold(r.Name, j.Name) && (r.Generation == 0 || r.Generation == j.Generation) {
 			return &r
 		}
 	}
@@ -83,12 +86,12 @@ func (m *MemoryStore) Jobs(_ context.Context, kind string) ([]Job, error) {
 	return out, nil
 }
 
-func (m *MemoryStore) update(kind, name string, fn func(*Job)) error {
+func (m *MemoryStore) update(ctx context.Context, kind, name string, fn func(*Job)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := mapKey(kind, name)
 	j, ok := m.jobs[k]
-	if !ok {
+	if g := generation(ctx, kind, name); !ok || g != 0 && g != j.Generation {
 		return ErrNotFound
 	}
 	fn(&j)
@@ -96,16 +99,20 @@ func (m *MemoryStore) update(kind, name string, fn func(*Job)) error {
 	return nil
 }
 
-func (m *MemoryStore) SetState(_ context.Context, kind, name, state string, next time.Time) error {
-	return m.update(kind, name, func(j *Job) { j.State, j.NextRun = state, next })
+func (m *MemoryStore) SetState(ctx context.Context, kind, name, state string, next time.Time) error {
+	return m.update(ctx, kind, name, func(j *Job) { j.State, j.NextRun = state, next })
 }
 
-func (m *MemoryStore) SetSchedule(_ context.Context, kind, name, schedule, timezone string, next time.Time) error {
-	return m.update(kind, name, func(j *Job) { j.Schedule, j.Timezone, j.NextRun = schedule, timezone, next })
+func (m *MemoryStore) SetSchedule(ctx context.Context, kind, name, schedule, timezone string, next time.Time) error {
+	return m.update(ctx, kind, name, func(j *Job) {
+		m.generation++
+		j.Generation = m.generation
+		j.Schedule, j.Timezone, j.NextRun = schedule, timezone, next
+	})
 }
 
-func (m *MemoryStore) SetRefresh(_ context.Context, kind, name, refresh string) error {
-	return m.update(kind, name, func(j *Job) { j.Refresh = refresh })
+func (m *MemoryStore) SetRefresh(ctx context.Context, kind, name, refresh string) error {
+	return m.update(ctx, kind, name, func(j *Job) { j.Refresh = refresh })
 }
 
 func (m *MemoryStore) DropJob(_ context.Context, kind, name string) error {
@@ -124,6 +131,8 @@ func (m *MemoryStore) DisownJobs(_ context.Context, owner, tombstone string) err
 	defer m.mu.Unlock()
 	for k, j := range m.jobs {
 		if j.Owner == owner {
+			m.generation++
+			j.Generation = m.generation
 			j.Owner, j.State, j.NextRun = tombstone, StateSuspended, time.Time{}
 			m.jobs[k] = j
 		}
@@ -144,12 +153,12 @@ func (m *MemoryStore) Scheduled(context.Context) ([]Job, error) {
 	return out, nil
 }
 
-func (m *MemoryStore) Claim(_ context.Context, kind, name string, due, next time.Time) (bool, error) {
+func (m *MemoryStore) Claim(ctx context.Context, kind, name string, due, next time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := mapKey(kind, name)
 	j, ok := m.jobs[k]
-	if !ok || j.State != StateStarted || !j.NextRun.Equal(due) {
+	if g := generation(ctx, kind, name); !ok || g != 0 && g != j.Generation || j.State != StateStarted || !j.NextRun.Equal(due) {
 		return false, nil
 	}
 	j.NextRun = next

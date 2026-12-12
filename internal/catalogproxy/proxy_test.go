@@ -546,3 +546,23 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestConflictingSnapshotManifest(t *testing.T) {
+	for _, endpoint := range endpoints {
+		t.Run(endpoint, func(t *testing.T) {
+			e := newEnv(t)
+			path, body := e.appendCommit(endpoint, 1001, 0)
+			if status, resp := e.do(t, http.MethodPost, path, body); status >= 300 {
+				t.Fatal(status, resp)
+			}
+			other := strings.Replace(body, "snap-1001.avro", "different.avro", 1)
+			wrongTable := strings.Replace(body, `"requirements": [`, `"requirements": [{"type":"assert-table-uuid","uuid":"00000000-0000-0000-0000-000000000000"},`, 1)
+			if status, _ := e.do(t, http.MethodPost, path, wrongTable); status < 300 {
+				t.Fatal("recovered a commit on another table")
+			}
+			if status, resp := e.do(t, http.MethodPost, path, other); status != http.StatusConflict {
+				t.Fatal(status, resp)
+			}
+		})
+	}
+}

@@ -50,9 +50,9 @@ var requiredLength = [...]int{
 
 // DecimalRequiredBytes returns the required number of bytes to store a
 // decimal value of the given precision. If the precision is outside
-// the range (0, 40], this returns -1 as it is invalid.
+// Iceberg’s range [1, 38], this returns -1 as it is invalid.
 func DecimalRequiredBytes(precision int) int {
-	if precision <= 0 || precision >= 40 {
+	if precision <= 0 || precision > 38 {
 		return -1
 	}
 
@@ -62,7 +62,7 @@ func DecimalRequiredBytes(precision int) int {
 func DecimalNode(precision, scale int) avro.SchemaNode {
 	return avro.SchemaNode{
 		Type:        atype.Fixed,
-		Name:        "fixed",
+		Name:        fmt.Sprintf("decimal_%d_%d", precision, scale),
 		Size:        DecimalRequiredBytes(precision),
 		LogicalType: atype.Decimal,
 		Precision:   precision,

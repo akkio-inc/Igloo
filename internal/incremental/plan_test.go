@@ -262,3 +262,63 @@ func TestPinnedUnion(t *testing.T) {
 		t.Errorf("a change outside the union reads %s", q)
 	}
 }
+
+func TestPinnedUnionPreservesTypes(t *testing.T) {
+	env := testEnv(t)
+	db := env.Parser.(dbParser).db
+	if _, err := db.Exec("INSERT INTO f (x,amount) VALUES (1,1.23)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		"SELECT x FROM (SELECT x FROM f UNION ALL SELECT name FROM dim) AS u WHERE x='01'",
+		"SELECT x FROM (SELECT x FROM f UNION ALL SELECT name FROM dim) AS u WHERE x='1'",
+		"SELECT x FROM (SELECT amount AS x FROM f UNION ALL SELECT 0.0001::DECIMAL(15,4) FROM dim) AS u",
+		"SELECT x FROM (SELECT name AS x FROM dim UNION ALL SELECT x FROM f) AS u WHERE x='01'",
+		"SELECT x FROM (SELECT x FROM f UNION ALL SELECT 0.00::DECIMAL(10,2) FROM dim UNION ALL SELECT name FROM dim) AS u",
+	} {
+		p, err := Analyze(t.Context(), env, query)
+		if err != nil || p.Reason != "" {
+			t.Fatal(query, err, p.Reason)
+		}
+		pins := make([]Pin, len(p.Sources))
+		for i, src := range p.Sources {
+			pins[i] = Pin{Version: -1, Changed: src.Name == "f"}
+		}
+		got, err := p.Query(t.Context(), pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := func(sql string) string {
+			var value string
+			if err := db.QueryRow("SELECT typeof(first(x)) || '/' || count(*) || '/' || coalesce(first(x)::VARCHAR,'') FROM (" + sql + ")").Scan(&value); err != nil {
+				t.Fatal(sql, err)
+			}
+			return value
+		}
+		if a, b := result(got), result(query); a != b {
+			t.Errorf("%s gave %s, want %s", got, a, b)
+		}
+	}
+}
+
+func TestPinnedUnionPreservesSign(t *testing.T) {
+	env := testEnv(t)
+	ctx := t.Context()
+	p, err := Analyze(ctx, env, "SELECT x, count(*) FROM (SELECT name AS x FROM dim UNION ALL SELECT x FROM f) u GROUP BY x")
+	if err != nil || p.Reason != "" {
+		t.Fatal(p, err)
+	}
+	db := env.Parser.(dbParser).db
+	if _, err := db.Exec("CREATE TEMP VIEW signed_rows AS SELECT 1 AS x, -1 AS __igloo_sign"); err != nil {
+		t.Fatal(err)
+	}
+	sql, err := p.Input(ctx, []Pin{{Version: -1}, {View: "signed_rows", Changed: true, Signed: true}}, "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var typ string
+	var sign int
+	if err := db.QueryRow("SELECT typeof(__k0),__s FROM ("+sql+")").Scan(&typ, &sign); err != nil || typ != "VARCHAR" || sign != -1 {
+		t.Fatal(sql, typ, sign, err)
+	}
+}

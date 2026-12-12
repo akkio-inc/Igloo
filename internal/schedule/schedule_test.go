@@ -108,3 +108,20 @@ func TestCron(t *testing.T) {
 		t.Error("February 31st matched")
 	}
 }
+
+func TestInlineZoneRoundTrip(t *testing.T) {
+	s, err := Parse("USING CRON 0 6 * * * America/New_York", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := Parse(s.String(), s.Zone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for day, hour := range map[int]int{7: 11, 8: 10} {
+		start := time.Date(2026, time.March, day, 0, 0, 0, 0, time.UTC)
+		if got := stored.First(start); !got.Equal(start.Add(time.Duration(hour) * time.Hour)) {
+			t.Fatal(got)
+		}
+	}
+}

@@ -339,11 +339,23 @@ func TestRecheckIn(t *testing.T) {
 // rather than after the three days it would have waited; and that while the file is
 // there, however often it looks, it does not complete.
 func TestWaitEndsWhenFileGoes(t *testing.T) {
+	for _, suffix := range []string{".parquet", ".PARQUET", ".PaRqUeT", ".tmp", "", ".partial"} {
+		t.Run("suffix="+suffix, func(t *testing.T) { waitForOrphan(t, suffix) })
+	}
+}
+
+func waitForOrphan(t *testing.T, suffix string) {
 	f := newFixture(t)
 	f.people("crm.people", [][]any{ann, subject})
 	f.tag(policy.ColumnTag{Schema: "crm", Table: "people", Column: "email", Value: "email"})
-	young := filepath.Join(f.load("crm.people").Location(), "data", "in-progress.parquet")
-	f.eng.exec(t, fmt.Sprintf("COPY (SELECT 9 AS id, '%s' AS email) TO '%s' (FORMAT parquet)", storedEmail, young))
+	young := filepath.Join(f.load("crm.people").Location(), "data", "in-progress"+suffix)
+	if suffix == ".partial" {
+		if err := os.WriteFile(young, []byte("incomplete"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		f.eng.exec(t, fmt.Sprintf("COPY (SELECT 9 AS id, '%s' AS email) TO '%s' (FORMAT parquet)", storedEmail, young))
+	}
 	jobs := tasks.NewMemoryStore()
 	f.svc.opts.Jobs = tasks.NewScheduler(jobs, tasks.Options{})
 	r, err := f.svc.Submit(f.ctx, "privacy", []Wanted{byEmail})

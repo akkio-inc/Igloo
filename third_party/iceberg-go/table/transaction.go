@@ -344,7 +344,7 @@ func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
 				break
 			}
 
-			snapAge := time.Now().UnixMilli() - snap.TimestampMs
+			snapAge := nowMs - snap.TimestampMs
 			if (snapAge > *maxSnapshotAgeMs) && (numSnapshots >= *minSnapshotsToKeep) {
 				break
 			}
@@ -362,8 +362,11 @@ func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
 
 	var snapsToDelete []int64
 
+	// Unpublished writes and snapshots detached by rollback may have
+	// no ref at all. They still get the table's retention window.
+	maxAge := *cmp.Or(cfg.maxSnapshotAgeMs, &propMaxSnapshotAgeMs)
 	for _, snap := range t.meta.snapshotList {
-		if _, found := snapsToKeep[snap.SnapshotID]; !found {
+		if _, found := snapsToKeep[snap.SnapshotID]; !found && nowMs-snap.TimestampMs > maxAge {
 			snapsToDelete = append(snapsToDelete, snap.SnapshotID)
 		}
 	}
@@ -1670,10 +1673,6 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 	deletesPerFile, err := readAllDeleteFiles(ctx, fs, tasks, concurrency)
 	if err != nil {
-		// readAllDeleteFiles can return a partially-populated map alongside
-		// the error if some goroutines completed before the failure.
-		releasePerFilePosDeletes(deletesPerFile)
-
 		return nil, err
 	}
 
@@ -1699,7 +1698,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 						return
 					}
 
-					if err := scanner.producePosDeletesFromTask(ctx, task, deletesPerFile[task.Value.File.FilePath()], records); err != nil {
+					if err := scanner.producePosDeletesFromTask(ctx, task, deletesPerFile.forTask(task.Value), records); err != nil {
 						cancel(err)
 
 						return
@@ -1721,7 +1720,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 		close(records)
 	}()
 
-	return createIterator(ctx, uint(numWorkers), records, deletesPerFile, cancel, scanner.rowLimit), nil
+	return createIterator(ctx, uint(numWorkers), records, cancel, scanner.rowLimit), nil
 }
 
 func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {

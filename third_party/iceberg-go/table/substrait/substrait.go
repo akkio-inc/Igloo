@@ -19,6 +19,7 @@ package substrait
 
 import (
 	_ "embed"
+	"encoding/binary"
 	"fmt"
 	"strings"
 
@@ -250,12 +251,16 @@ func toByteSliceSubstraitLiteral[T []byte | types.UUID](v T) expr.Literal {
 	return expr.NewByteSliceLiteral(v, false)
 }
 
-func toDecimalLiteral(v iceberg.DecimalLiteral) expr.Literal {
-	byts, _ := v.MarshalBinary()
+func toDecimalLiteral(typ iceberg.DecimalType, v iceberg.DecimalLiteral) expr.Literal {
+	// Substrait requires a signed little-endian 128-bit integer, unlike
+	// the variable-width big-endian representation in Iceberg bounds.
+	byts := make([]byte, 16)
+	binary.LittleEndian.PutUint64(byts, v.Val.LowBits())
+	binary.LittleEndian.PutUint64(byts[8:], uint64(v.Val.HighBits()))
 	result, _ := expr.NewLiteral(&types.Decimal{
 		Scale:     int32(v.Scale),
 		Value:     byts,
-		Precision: int32(v.Type().(*iceberg.DecimalType).Precision()),
+		Precision: int32(typ.Precision()),
 	}, false)
 
 	return result
@@ -296,7 +301,7 @@ func toSubstraitLiteral(typ iceberg.Type, lit iceberg.Literal) expr.Literal {
 	case iceberg.UUIDLiteral:
 		return toByteSliceSubstraitLiteral(types.UUID(lit[:]))
 	case iceberg.DecimalLiteral:
-		return toDecimalLiteral(lit)
+		return toDecimalLiteral(typ.(iceberg.DecimalType), lit)
 	}
 	panic(fmt.Errorf("invalid literal type: %s", lit.Type()))
 }

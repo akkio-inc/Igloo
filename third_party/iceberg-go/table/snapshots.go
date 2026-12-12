@@ -345,7 +345,8 @@ func (s Snapshot) dataFiles(fio iceio.IO, fileFilter set[iceberg.ManifestEntryCo
 		}
 
 		for _, m := range manifests {
-			for entry, err := range m.Entries(fio, false) {
+			// A tombstone for a path is not another live copy of a re-added file.
+			for entry, err := range m.Entries(fio, true) {
 				if err != nil {
 					yield(nil, err)
 

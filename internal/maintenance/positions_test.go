@@ -97,3 +97,39 @@ func TestCompactionAppliesLargeDeletesAFileAtATime(t *testing.T) {
 		t.Logf("compaction held at most %s of %s", memlimit.Format(peak), memlimit.Format(budget))
 	}
 }
+
+func TestPositionReaderPeakWithManyTargets(t *testing.T) {
+	db := openDuckDB(t)
+	peak := func(distinct int) int64 {
+		cat := people(t, iceberg.Properties{}, []string{"gone", "kept"})
+		target := dataFiles(t, cat.tbl)[0]
+		path := filepath.Join(cat.tbl.Location(), "data", "paths.parquet")
+		const rows = 65536
+		if _, err := db.Exec(fmt.Sprintf("COPY (SELECT CASE WHEN i %% %d=0 THEN '%s' ELSE 'file-' || (i %% %d) END AS file_path,0::BIGINT AS pos FROM range(%d) t(i)) TO '%s' (FORMAT parquet)", distinct, target, distinct, rows, path)); err != nil {
+			t.Fatal(err)
+		}
+		df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, nil, nil, nil, rows, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addDeleteFile(t, cat.tbl, df.Build())
+		meter := unmetered()
+		result, err := cat.tbl.Scan().ToArrowTable(compute.WithAllocator(t.Context(), meter))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.NumRows() != 1 {
+			t.Error(result.NumRows())
+		}
+		result.Release()
+		if meter.Live() != 0 {
+			t.Errorf("retained %d bytes", meter.Live())
+		}
+		return meter.Peak()
+	}
+	one, many := peak(1), peak(10000)
+	t.Logf("one path %d bytes, 10000 paths %d bytes", one, many)
+	if many > one+4<<20 {
+		t.Fatal("position reader retained per-path masks")
+	}
+}

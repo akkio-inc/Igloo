@@ -2,7 +2,13 @@ package ddl
 
 import (
 	"context"
+	"database/sql/driver"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -191,4 +197,73 @@ func TestPollDoesNotHoldCatalogLockDuringFetch(t *testing.T) {
 	if !runFetchedUnlocked.Load() {
 		t.Fatal("Run did not execute view list check")
 	}
+}
+
+func TestViewWriteRacingReplacement(t *testing.T) {
+	fake, other, _, mgr := openTestManager(t)
+	dest, err := url.Parse(fake.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(dest)
+	var written atomic.Bool
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if strings.HasSuffix(resp.Request.URL.Path, "/v1/config") {
+			// Keep the catalog's advertised endpoint behind the barrier.
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			_ = resp.Body.Close()
+			config := strings.ReplaceAll(string(b), fake.URL, "http://"+resp.Request.Host)
+			resp.Body = io.NopCloser(strings.NewReader(config))
+			resp.ContentLength = int64(len(config))
+			resp.Header.Del("Content-Length")
+		}
+		if resp.Request.Method == http.MethodPost && strings.Contains(resp.Request.URL.Path, "/views") && resp.StatusCode < 300 {
+			written.Store(true)
+		}
+		return nil
+	}
+	ctx := t.Context()
+	next := catalog.View{Schema: "public", Name: "race", SQL: "SELECT 2 AS x", Columns: []catalog.Column{{Name: "b", Type: "INTEGER"}}}
+	// Delay the writer's reload until another replica has committed.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/views/race") && written.CompareAndSwap(true, false) {
+			if err := other.PutView(ctx, next, true); err != nil {
+				t.Error(err)
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	mgr.cat, err = catalog.Open(ctx, config.Config{Catalog: config.Catalog{URI: server.URL, Warehouse: "test", Name: "lake", Schema: "public"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, value int32) {
+		t.Helper()
+		if _, err := mgr.PollViews(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := mgr.conn.QueryContext(ctx, "SELECT "+name+" FROM "+mgr.localName("public", "race"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		dest := make([]driver.Value, 1)
+		if err := rows.Next(dest); err != nil || dest[0] != value {
+			t.Fatal(dest, err)
+		}
+	}
+	if err := mgr.CreateView(ctx, mgr.conn, "public", "race", nil, "SELECT 1 AS a", false); err != nil {
+		t.Fatal(err)
+	}
+	check("b", 2)
+	next = catalog.View{Schema: "public", Name: "race", SQL: "SELECT 3 AS x", Columns: []catalog.Column{{Name: "c", Type: "INTEGER"}}}
+	comment := "column"
+	if err := mgr.Comment(ctx, CommentTarget{Kind: "COLUMN", Schema: "public", Name: "race", Column: "b", Text: &comment}); err != nil {
+		t.Fatal(err)
+	}
+	check("c", 3)
 }

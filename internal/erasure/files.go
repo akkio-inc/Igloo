@@ -212,6 +212,13 @@ func fields(tbl *table.Table, t *Table) []field {
 	for _, c := range t.Columns {
 		var ids []int
 		for _, s := range schemas {
+			if c.FieldID != 0 {
+				if _, ok := s.FindFieldByID(c.FieldID); ok {
+					ids = append(ids, c.FieldID)
+					break
+				}
+				continue
+			}
 			if f, ok := s.FindFieldByNameCaseInsensitive(c.Name); ok && !slices.Contains(ids, f.ID) {
 				ids = append(ids, f.ID)
 			}

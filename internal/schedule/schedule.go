@@ -84,6 +84,14 @@ func Location(tz string) (*time.Location, error) {
 // String is the schedule as written, normalized.
 func (s Schedule) String() string { return s.text }
 
+// Zone returns the resolved time zone to persist alongside String.
+func (s Schedule) Zone() string {
+	if s.loc == nil {
+		return "UTC"
+	}
+	return s.loc.String()
+}
+
 // IsInterval reports whether the schedule is an interval.
 func (s Schedule) IsInterval() bool { return s.cron == nil }
 

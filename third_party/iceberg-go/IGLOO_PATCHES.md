@@ -188,6 +188,42 @@ compact large tables within `IGLOO_MAINTENANCE_MEMORY`:
   every partition field was skipped, and manifests were written and read
   without their partition values, with no error.
 
+- In `table/transaction.go`, snapshot expiration checks the age of each
+  candidate, including staged writes and snapshots detached by rollback.
+  Explicit snapshot removal for erasure remains independent of retention.
+  `table/snapshot_producers.go` has a formatting-only change to the
+  indentation of the snapshot updates and requirements.
+
+- `table/equality_delete_reader.go` and `table/arrow_scanner.go` read equality
+  keys by field ID even after a rename or when the query omits the key.
+  Both readers check validity before reading a value and use the same width
+  for integers and floating-point values across schema promotions. The Arrow
+  mask releases its data reference. `table/delete_reader_test.go` covers
+  null slots and integer widening.
+
+- `table/scanner.go` supplies `CanonicalFilePath` and `PositionDeleteMayMatch`
+  for both scan planning and Igloo's bounded rewrite reader. They recognize
+  storage aliases and keep ambiguous path ranges. `table/arrow_scanner.go`
+  streams position deletes by dictionary index and retains positions only
+  for planned targets, grouped by delete file. Scans and delete generation
+  in `table/transaction.go` apply only the files assigned to each task.
+  `table/snapshots.go` excludes deleted entries from live file checks so
+  a reintroduced path can be added and compacted. Igloo's maintenance
+  and file rewrite tests cover sequence numbers, aliases and peak memory.
+
+- `internal/avro_schemas.go`, `manifest.go`, `data_file_codec.go` and
+  `literals.go` use the declared precision and scale for every decimal
+  partition. Both Avro writers reject overflow and sign-extend the unscaled
+  integer to the schema's fixed width. `decimal_partition_test.go` checks
+  the bytes and both round trips. For filtered reads, `table/evaluators.go`
+  converts integer-backed Parquet decimal bounds to big-endian bytes and
+  `table/substrait/substrait.go` encodes constants as signed 128-bit
+  little-endian values with the column's precision.
+
+- `table/internal/parquet_files.go` closes the open file or Parquet reader
+  if either reader constructor fails. `table/internal/parquet_files_test.go`
+  counts closes for malformed footers and invalid Arrow schemas.
+
 Drop this copy and the `replace` directive once an iceberg-go release reads
 DuckDB-written tables, lets callers choose these Parquet writer defaults,
 no longer needs an MPL-licensed dependency and can rewrite manifests.
