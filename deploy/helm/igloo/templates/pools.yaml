@@ -9,18 +9,16 @@ runs, and is billed, only for its own clients' statements.
 */ -}}
 {{- if .Values.pools }}
 {{- include "igloo.validatePools" . }}
-{{- $seen := dict }}
+{{- $seen := dict (include "igloo.catalogName" .) true }}
+{{- if .Values.postgresql.enabled }}
+{{- $_ := set $seen (include "igloo.postgresqlName" .) true }}
+{{- end }}
+{{- if .Values.objectStorage.enabled }}
+{{- $_ := set $seen (include "igloo.objectStorageName" .) true }}
+{{- end }}
 {{- include "igloo.registerPool" (list $seen .) }}
 {{- $accounts := dict }}
-{{- if .Values.serviceAccount.create }}
-{{- $_ := set $accounts (include "igloo.serviceAccountName" .) true }}
-{{- end }}
-{{- if .Values.catalog.serviceAccount.create }}
-{{- $_ := set $accounts (include "igloo.catalogServiceAccountName" .) true }}
-{{- end }}
-{{- if .Values.scaleToZero.enabled }}
-{{- $_ := set $accounts (include "igloo.gatewayName" .) true }}
-{{- end }}
+{{- include "igloo.reserveAccounts" (list . $accounts) }}
 {{- include "igloo.workerAccount" (list . $accounts) }}
 {{- /* Generated secrets are computed once per render; do it before the
 pools copy the values, so their pods see the same checksum. */ -}}

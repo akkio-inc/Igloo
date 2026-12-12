@@ -16,7 +16,7 @@ import pathlib
 import time
 
 from .. import compare, statements, workload
-from . import MARKER, Extract, Filters, Meter, Rerun, Spend, TableInfo, iso, json_list, num, timed
+from . import MARKER, Extract, Filters, Meter, Rerun, Spend, TableInfo, comparison_timeout, iso, json_list, num, timed
 
 DIALECT = "snowflake"
 UNIT = "credits"
@@ -529,7 +529,7 @@ SELECT warehouse_name, SUM(credits_used) AS credits FROM TABLE(SNOWFLAKE.INFORMA
             return spend
         return Spend(unit=UNIT, note="could not read warehouse metering: " + "; ".join(tried))
 
-    def rerun(self, shape, timeout: int, max_rows: int) -> Rerun:
+    def rerun(self, shape, timeout: int, max_rows: int, *, budget: float | None = None) -> Rerun:
         """Runs the shape's statement again, exactly as the history has it,
         after checking that it only reads. Its result is fetched and
         digested, never kept."""
@@ -537,6 +537,10 @@ SELECT warehouse_name, SUM(credits_used) AS credits FROM TABLE(SNOWFLAKE.INFORMA
         if problem:
             return Rerun(ok=False, skipped=f"not run on the source: {problem}")
         cur = self.conn.cursor()
+        timeout, why = comparison_timeout(self, shape, budget, timeout)
+        if why:
+            cur.close()
+            return Rerun(ok=False, skipped=why)
         start = time.perf_counter()
         try:
             ns = (shape.database, shape.schema)

@@ -100,6 +100,27 @@ else
   pass "rejects truncated pool name collision"
 fi
 
+# The pool suffix truncates the trailing "-pool" from the release name.
+for shared in catalog postgresql object-storage; do
+  long="$(printf '%*s' "$((57 - ${#shared}))" '' | tr ' ' a)-pool"
+  if out=$(render "${bundled[@]}" --set "fullnameOverride=$long,pools[0].name=$shared" 2>&1) ||
+     ! grep -Fq "duplicate name \"$long-$shared\"" <<<"$out"; then
+    fail "pool must not reuse the shared $shared name"
+  else
+    pass "rejects a pool that collides with $shared"
+  fi
+done
+
+for account in igloo igloo-catalog igloo-gateway; do
+  if out=$(render "${bundled[@]}" --set scaleToZero.enabled=true \
+      --set "workers.serviceAccount.create=true,workers.serviceAccount.name=$account" 2>&1) ||
+     ! grep -Fq "conflicting pool ServiceAccount \"$account\"" <<<"$out"; then
+    fail "worker account must not reuse $account without pools"
+  else
+    pass "reserves $account without pools"
+  fi
+done
+
 accounts=(--set 'pools[0].name=bi,pools[1].name=etl')
 for i in 0 1; do
   accounts+=(--set "pools[$i].workers.serviceAccount.create=true,pools[$i].workers.serviceAccount.name=bi-files")

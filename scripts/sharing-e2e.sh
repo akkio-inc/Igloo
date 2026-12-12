@@ -40,8 +40,7 @@ cleanup() {
   fi
   if [ "${KEEP_E2E:-}" != 1 ]; then
     docker rm -f "$project-reference" >/dev/null 2>&1 || true
-    compose --profile local-storage --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
-    docker rmi "$project:dev" >/dev/null 2>&1 || true
+    e2e_down compose --profile local-storage --profile tools
     rm -rf "$work"
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
@@ -49,7 +48,7 @@ cleanup() {
   e2e_release
   exit "$status"
 }
-e2e_start_project
+e2e_start_project base reference
 trap cleanup EXIT
 e2e_ports
 
@@ -57,15 +56,14 @@ failures=0
 pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
-"$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s/^IGLOO_IMAGE=.*/IGLOO_IMAGE=$project:dev/" "$env_file"
+e2e_init_env
 admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 s3_key="$(grep '^S3_ACCESS_KEY_ID=' "$env_file" | cut -d= -f2)"
 s3_secret="$(grep '^S3_SECRET_ACCESS_KEY=' "$env_file" | cut -d= -f2)"
 bucket="$(grep '^S3_BUCKET=' "$env_file" | cut -d= -f2)"
 
 echo "starting the stack"
-compose up -d --build --wait --wait-timeout 300 >/dev/null
+e2e_up
 network="${project}_default"
 
 psql_admin() {

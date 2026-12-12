@@ -157,6 +157,18 @@ class Meter:
                        f"on each resume and {self.idle:g} s idle before each suspension"}
 
 
+def comparison_timeout(source, shape, budget: float | None, cap: int) -> tuple[int, str | None]:
+    """Apply the budget both at selection and just before warehouse work."""
+    if budget is None:
+        return cap, None
+    allowed = source.meter.seconds_within(budget, cap) if budget > 0 else 0
+    if allowed is None:
+        return 0, f"the cost of {source.name}'s warehouse ({source.warehouse.get('size')}) is not in the pricing file"
+    if int(allowed) < max(1, (shape.elapsed_ms_median or 1000) / 1000):
+        return 0, f"would pass --source-budget {budget:g} {source.unit}"
+    return int(allowed), None
+
+
 def iso(v) -> str | None:
     if v is None:
         return None

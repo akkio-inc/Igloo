@@ -13,6 +13,26 @@ import overmemory
 
 
 class FingerprintTest(unittest.TestCase):
+    def test_generated_reference_records_fingerprint_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d, "ref.json")
+            args = types.SimpleNamespace(suite="tpcds", scale=1, data=d, out=path)
+            duckdb = mock.Mock(__version__="test")
+            duckdb.connect.return_value.execute.return_value.fetchall.return_value = []
+            with mock.patch.dict("sys.modules", duckdb=duckdb):
+                overmemory.cmd_reference(args)
+            self.assertEqual(overmemory.read_reference(path)["fingerprint_version"], 2)
+
+    def test_old_reference_rejected_before_database_work(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(overmemory, "igloo") as connect:
+            path = pathlib.Path(d, "ref.json")
+            for ref in ({}, {"fingerprint_version": 1}, {"fingerprint_version": 3}):
+                path.write_text(json.dumps(ref))
+                for command in (overmemory.cmd_load, overmemory.cmd_run):
+                    with self.assertRaisesRegex(SystemExit, "Regenerate.*overmemory.py reference"):
+                        command(types.SimpleNamespace(reference=path))
+            connect.assert_not_called()
+
     def test_order_and_number_types_do_not_matter(self):
         a = [(1, decimal.Decimal("2.50"), "x", datetime.date(1998, 9, 2)), (2, None, "y", None)]
         b = [(2, None, "y", None), (1.0, 2.5, "x", datetime.date(1998, 9, 2))]

@@ -36,7 +36,6 @@ source "$root/scripts/e2e-common.sh"
 project="${E2E_PROJECT:-igloo-e2e-dist-$(e2e_id)}"
 workers="${E2E_WORKERS:-3}"
 sf="${E2E_TPCH_SF:-0.1}"
-image="${E2E_IMAGE:-$project:dev}"
 work="$(mktemp -d)"
 env_file="$work/e2e.env"
 
@@ -55,7 +54,7 @@ cleanup() {
     compose logs --no-color --tail 30 worker || true
   fi
   if [ "${KEEP_E2E:-}" != 1 ]; then
-    compose --profile local-storage --profile workers --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
+    e2e_down compose --profile local-storage --profile workers --profile tools
     rm -rf "$work"
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
@@ -63,7 +62,7 @@ cleanup() {
   e2e_release
   exit "$status"
 }
-e2e_start_project
+e2e_start_project base gone-client
 trap cleanup EXIT
 e2e_ports
 
@@ -71,9 +70,9 @@ failures=0
 pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
-"$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" \
-  -e "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=local-storage,workers/" -e "s/^IGLOO_WORKERS=.*/IGLOO_WORKERS=worker/" \
+e2e_init_env
+sed -i.bak -e "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=local-storage,workers/" \
+  -e "s/^IGLOO_WORKERS=.*/IGLOO_WORKERS=worker/" \
   -e "s/^IGLOO_WORKER_REPLICAS=.*/IGLOO_WORKER_REPLICAS=$workers/" -e "s/^IGLOO_WORKER_THREADS=.*/IGLOO_WORKER_THREADS=2/" \
   -e "s/^IGLOO_WORKER_MEMORY_LIMIT=.*/IGLOO_WORKER_MEMORY_LIMIT=1GB/" -e "s/^IGLOO_CACHE_SIZE=.*/IGLOO_CACHE_SIZE=0/" \
   -e "s/^IGLOO_EXCHANGES=.*/IGLOO_EXCHANGES=object/" "$env_file"
@@ -84,9 +83,7 @@ echo "IGLOO_RESULT_CACHE_SIZE=0" >>"$env_file"
 admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 
 echo "starting the stack with $workers workers"
-build=--build
-[ -n "${E2E_IMAGE:-}" ] && build=--no-build
-compose up -d "$build" --wait --wait-timeout 300 >/dev/null
+e2e_up
 http_port=$(compose port igloo 8080 | sed 's/.*://')
 
 network="${project}_default"

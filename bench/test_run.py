@@ -72,6 +72,11 @@ class IglooTest(unittest.TestCase):
         cursor.fetchall.return_value = [("BI1WH", "2")]
         self.assertIsNone(run.snowflake_generation(conn))
         self.assertEqual(cursor.close.call_count, 2)
+        cursor.fetchall.return_value = [("BI_WH", None)]
+        self.assertIsNone(run.snowflake_generation(conn))
+        cursor.description.append(("RESOURCE_CONSTRAINT",))
+        cursor.fetchall.return_value = [("BI_WH", None, "STANDARD_GEN_2")]
+        self.assertEqual(run.snowflake_generation(conn), 2)
 
     def test_result_cache_off(self):
         log, out = self.run_igloo("off")

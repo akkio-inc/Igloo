@@ -27,23 +27,31 @@ def size_rate(pricing: dict, source: str, size: str | None) -> float | None:
     return dbu_rate(pricing, {"size": size})[0]
 
 
-def _estimate(shape, pricing, source):
+def _estimate(shape, pricing, source) -> tuple[float | None, bool]:
     """Only the busy time without credits. Do not average distinct rates."""
     total = 0.0
+    priced = partial = False
     for wh in shape.warehouse_usage:
+        ms = wh.get("execution_ms") or 0
+        if ms <= 0:
+            continue
         rate = (dbu_rate(pricing, wh)[0] if source == "databricks"
                 else size_rate(pricing, source, wh.get("size")))
         if rate is None:
-            return None
-        total += wh["execution_ms"] / 3_600_000 * rate
-    return total
+            partial = True
+            continue
+        priced = True
+        total += ms / 3_600_000 * rate
+    return (None if partial and not priced else total), partial
 
 
 def shape_source_cost(shape, pricing: dict, source: str) -> tuple[float | None, str]:
     measured = shape.credits
-    estimate = _estimate(shape, pricing, source)
-    if shape.attributed_executions is None or estimate is None:
-        return measured, "partial" if measured is not None else "unknown"
+    estimate, partial = _estimate(shape, pricing, source)
+    if shape.attributed_executions is None or partial:
+        if measured is None and estimate is None:
+            return None, "unknown"
+        return (measured or 0.0) + (estimate or 0.0), "partial"
     if measured is None:
         return estimate, "estimated"
     if shape.attributed_executions == shape.executions:

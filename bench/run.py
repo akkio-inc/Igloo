@@ -151,8 +151,7 @@ def igloo_result_cache(conn) -> str:
 
 def snowflake_generation(conn) -> int | None:
     """The hardware generation of the session's warehouse (1 or 2), which
-    sets its credits per hour. Warehouses made before Gen2 existed report
-    neither field and are Gen1."""
+    sets its credits per hour. Keep an unknown generation unpriced."""
     cur = conn.cursor()
     name = os.environ["SNOWFLAKE_WAREHOUSE"]
     try:
@@ -167,7 +166,8 @@ def snowflake_generation(conn) -> int | None:
         return None
     if str(info.get("generation") or "").isdigit():
         return int(info["generation"])
-    return 2 if str(info.get("resource_constraint") or "").endswith("GEN_2") else 1
+    constraint = str(info.get("resource_constraint") or "")
+    return next((gen for gen in (1, 2) if constraint.endswith(f"GEN_{gen}")), None)
 
 
 def databricks_seconds(query_ids: list[str]) -> dict[str, float]:
@@ -225,7 +225,8 @@ def main() -> None:
     variant = {}
     if args.platform == "snowflake":
         variant["generation"] = snowflake_generation(conn)
-        print(f"snowflake: Gen{variant['generation']} warehouse", flush=True)
+        gen = variant["generation"]
+        print(f"snowflake: Gen{gen} warehouse" if gen else "snowflake: unknown warehouse generation", flush=True)
     if args.platform == "igloo" and args.disk:
         variant["disk"] = args.disk
     # Not for pricing, but to show that the times are the engine's.

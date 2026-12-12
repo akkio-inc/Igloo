@@ -111,6 +111,22 @@ names and differ from "default", the release's own pool.
 {{- end -}}
 {{- end -}}
 
+{{/* Reserve release ServiceAccounts before rendering any worker accounts. */}}
+{{- define "igloo.reserveAccounts" -}}
+{{- $accounts := index . 1 -}}
+{{- with index . 0 -}}
+{{- if .Values.serviceAccount.create -}}
+{{- $_ := set $accounts (include "igloo.serviceAccountName" .) true -}}
+{{- end -}}
+{{- if .Values.catalog.serviceAccount.create -}}
+{{- $_ := set $accounts (include "igloo.catalogServiceAccountName" .) true -}}
+{{- end -}}
+{{- if .Values.scaleToZero.enabled -}}
+{{- $_ := set $accounts (include "igloo.gatewayName" .) true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Register final names, after suffixes and truncation, in the same
 context the templates render. Deployments also name their policies and
 scaling roles. Component labels are a separate namespace for selectors. */}}

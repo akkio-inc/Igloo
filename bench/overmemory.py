@@ -78,6 +78,7 @@ SKEW_QUERIES = {
                      "FROM skew_orders GROUP BY b",
 }
 ANSWER_ROWS = 1000   # answers up to this many rows are kept whole, to show a mismatch's rows
+FINGERPRINT_VERSION = 2
 
 
 def norm(v):
@@ -150,8 +151,15 @@ def cmd_reference(a):
         counts[tb] = con.execute(f"SELECT count(*) FROM {tb}").fetchone()[0]
         con.execute(f"COPY {tb} TO '{data / tb}' (FORMAT parquet, FILE_SIZE_BYTES '256MB', OVERWRITE_OR_IGNORE true)")
         print(f"{tb}: {counts[tb]} rows written", flush=True)
-    ref = {"suite": a.suite, "scale": a.scale, "duckdb": duckdb.__version__, "generated_seconds": round(generated, 1),
-           "tables": counts, "queries": {}}
+    ref = {
+        "suite": a.suite,
+        "scale": a.scale,
+        "duckdb": duckdb.__version__,
+        "generated_seconds": round(generated, 1),
+        "fingerprint_version": FINGERPRINT_VERSION,
+        "tables": counts,
+        "queries": {},
+    }
     for name, sql in suite_queries(con, a.suite).items():
         t = time.perf_counter()
         rows = con.execute(sql).fetchall()
@@ -174,8 +182,18 @@ def igloo(mode: str | None = None, schema: str | None = None):
     return conn
 
 
+def read_reference(path):
+    ref = json.loads(pathlib.Path(path).read_text())
+    if ref.get("fingerprint_version") != FINGERPRINT_VERSION:
+        raise SystemExit(
+            f"{path} has a missing or incompatible fingerprint version. "
+            "Regenerate the file with 'overmemory.py reference'."
+        )
+    return ref
+
+
 def cmd_load(a):
-    ref = json.loads(pathlib.Path(a.reference).read_text())
+    ref = read_reference(a.reference)
     conn = igloo(a.mode)
     conn.execute(f"CREATE SCHEMA IF NOT EXISTS {a.schema}")
     for tb, n in ref["tables"].items():
@@ -339,7 +357,7 @@ def write_checks(a, conn, meta, table: str, key: str) -> list[dict]:
 
 
 def cmd_run(a):
-    ref = json.loads(pathlib.Path(a.reference).read_text())
+    ref = read_reference(a.reference)
     a.hosts = [h for h in a.workers.split(",") if h]
     conn, meta = igloo(a.mode, a.schema), igloo("off", a.schema)
     limit = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]

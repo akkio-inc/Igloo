@@ -132,6 +132,12 @@ class RenameTest(unittest.TestCase):
             "FROM lake.s.date JOIN lake.s.usage ON 1 = 1, lake.s.stage",
         )
 
+    def test_nested_alias_does_not_shadow_outer_table_without_with(self):
+        inner = "WHERE EXISTS (SELECT 1 FROM customers AS orders WHERE orders.id = 1)"
+        query = "SELECT orders.id FROM orders " + inner
+        mapped = sqltext.rename_tables(query, "snowflake", {("orders",): "lake.sales.mapped"})
+        self.assertEqual(mapped, "SELECT lake.sales.mapped.id FROM lake.sales.mapped " + inner)
+
     def test_aliases_ctes_and_alias_col_qualifiers_are_not_renamed(self):
         # Explicit and implicit aliases must not be renamed, nor their alias.col qualifiers turned into 4-part refs.
         sql = "SELECT orders.id, a AS orders FROM orders AS orders"

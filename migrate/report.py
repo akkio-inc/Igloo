@@ -46,12 +46,18 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
         return sqltext.first_line(m, 500) if show_literals else sqltext.first_line(sqltext.redact_message(m), 500)
 
     def comparison(checks):
-        if not checks or show_literals:
+        if not checks:
             return checks
-        # Drivers can use a literal expression as the generated column
-        # heading. A column diagnostic may therefore contain SQL too.
-        return {part: {**check, "notes": [red_msg(note) for note in check.get("notes", [])]} if check else check
-                for part, check in checks.items()}
+        out = checks.copy()
+        for part, check in checks.items():
+            if not check:
+                continue
+            out[part] = check.copy()
+            positions = out[part].pop("_position_notes", {})
+            if not show_literals:
+                notes = check.get("notes", [])
+                out[part]["notes"] = [red_msg(positions.get(i, note)) for i, note in enumerate(notes)]
+        return out
 
     outcomes = []
     for o in replay.OUTCOMES:

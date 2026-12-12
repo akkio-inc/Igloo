@@ -19,7 +19,7 @@ import re
 import time
 
 from .. import compare, statements, workload
-from . import MARKER, Extract, Filters, Meter, Rerun, Spend, TableInfo, iso, json_list, num, timed
+from . import MARKER, Extract, Filters, Meter, Rerun, Spend, TableInfo, comparison_timeout, iso, json_list, num, timed
 
 DIALECT = "databricks"
 UNIT = "DBUs"
@@ -388,11 +388,15 @@ class Databricks:
         by = {r["warehouse"]: float(r["dbus"] or 0) for r in rows}
         return Spend(unit=UNIT, by_warehouse=by, total=sum(by.values()), source="system.billing.usage")
 
-    def rerun(self, shape, timeout: int, max_rows: int) -> Rerun:
+    def rerun(self, shape, timeout: int, max_rows: int, *, budget: float | None = None) -> Rerun:
         problem = statements.read_only_problem(shape.text, DIALECT)
         if problem:
             return Rerun(ok=False, skipped=f"not run on the source: {problem}")
         cur = self.conn.cursor()
+        timeout, why = comparison_timeout(self, shape, budget, timeout)
+        if why:
+            cur.close()
+            return Rerun(ok=False, skipped=why)
         start = time.perf_counter()
         try:
             ns = (shape.database, shape.schema)

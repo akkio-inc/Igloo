@@ -4,6 +4,7 @@ its translation into DuckDB's dialect with sqlglot."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -258,7 +259,10 @@ def tables(tree: exp.Expression, dialect: str, db: str | None = None, schema: st
                                kind="stage")
             else:
                 fn = _function_name(t.this)
-                ref = TableRef(written=(), key=("", "", fn.lower()), name=fn, kind="function")
+                # Keep different inputs distinct in the workload without
+                # exposing function arguments in the inventory.
+                digest = hashlib.sha256(t.this.sql(dialect=dialect, comments=False).encode()).hexdigest()
+                ref = TableRef(written=(), key=("", "", f"{fn.lower()}:{digest}"), name=fn, kind="function")
         elif not t.args.get("db") and sqltext.cte_bound(t, t.name):
             continue
         else:

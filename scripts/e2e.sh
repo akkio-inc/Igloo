@@ -21,9 +21,6 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=/dev/null
 source "$root/scripts/e2e-common.sh"
 project="${E2E_PROJECT:-igloo-e2e-$(e2e_id)}"
-image="${E2E_IMAGE:-$project:dev}"
-build=--build
-[ -z "${E2E_IMAGE:-}" ] || build=--no-build
 pool_port="${E2E_POOL_PORT:-0}"
 work="$(mktemp -d)"
 env_file="$work/e2e.env"
@@ -46,7 +43,7 @@ cleanup() {
   if [ "${KEEP_E2E:-}" != 1 ]; then
     # The receivers are on the stack's network, which cannot go while they are.
     docker rm -f -v "$project-crm" "$project-ops" "$project-hooks" "$project-lineage" >/dev/null 2>&1 || true
-    compose_pools --profile local-storage --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
+    e2e_down compose_pools --profile local-storage --profile tools
     rm -rf "$work"
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..." >&3
@@ -54,7 +51,7 @@ cleanup() {
   e2e_release
   exit "$status"
 }
-e2e_start_project
+e2e_start_project pools crm ops hooks lineage
 trap cleanup EXIT
 e2e_ports
 # A command outside the checks that fails ends the run; say which. A
@@ -68,8 +65,7 @@ failures=0
 pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
-"$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
+e2e_init_env
 # Maintain tables every few seconds, so the maintenance checks need not wait
 # an hour.
 echo "IGLOO_MAINTENANCE_INTERVAL=5s" >>"$env_file"
@@ -95,7 +91,7 @@ admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 bucket="$(grep '^S3_BUCKET=' "$env_file" | cut -d= -f2)"
 
 echo "starting the stack"
-compose up -d "$build" --wait --wait-timeout 300 >/dev/null
+e2e_up
 
 network="${project}_default"
 published_port() { compose port igloo "$1" | sed 's/.*://'; }

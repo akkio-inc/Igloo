@@ -272,30 +272,46 @@ def _unmatched(left, right):
         return tuple((_field(v), str(v)) for v in row)
 
     left, right = sorted(left, key=key), sorted(right, key=key)
+    # Identical rows have the same neighbors. Include types so a float
+    # and a decimal printed alike never share a precision decision.
+    keys = [(tuple(map(type, row)), key(row)) for row in left]
     taken = {}
-    for first in range(len(left)):
+    next_candidate = {}
+    saturated = set()
+
+    def augment(first):
         queue = deque([first])
-        parent = {first: None}
+        parent = {keys[first]: None}
         while queue:
             i = queue.popleft()
-            # Try the sorted counterpart first for the common one-to-one case.
+            # Start at the sorted counterpart, or after the last match
+            # for a duplicate. Wrap around so reassignment stays possible.
+            start = next_candidate.get(keys[i], i)
             for offset in range(len(right)):
-                j = (i + offset) % len(right)
-                if j in taken and taken[j] in parent:
-                    continue
+                j = (start + offset) % len(right)
+                if j in taken:
+                    other = keys[taken[j]]
+                    if other in parent or other in saturated:
+                        continue
                 if not all(close(x, y) for x, y in zip(left[i], right[j])):
                     continue
                 if j in taken:
-                    parent[taken[j]] = (i, j)
+                    parent[other] = (i, j)
                     queue.append(taken[j])
                     continue
                 while True:
                     taken[j] = i
-                    if parent[i] is None:
-                        break
-                    i, j = parent[i]
-                queue.clear()
-                break
+                    next_candidate[keys[i]] = j + 1
+                    if parent[keys[i]] is None:
+                        return
+                    i, j = parent[keys[i]]
+        # Every neighbor of this set is matched back into the set.
+        # No later augmenting path can leave it for a free candidate.
+        saturated.update(parent)
+
+    for first, k in enumerate(keys):
+        if k not in saturated:
+            augment(first)
     used = set(taken.values())
     return ([row for i, row in enumerate(left) if i not in used],
             [row for j, row in enumerate(right) if j not in taken])

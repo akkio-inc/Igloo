@@ -247,6 +247,7 @@ class Igloo:
                         attempt.columns = [c.lower() for c in cols]
                         attempt.checksum = None
                         if not write:
+                            start = time.perf_counter()
                             cur.execute(f"SELECT count(*) FROM {source}")
                             attempt.rows = cur.fetchone()[0]
                             attempt.counted = True

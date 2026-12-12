@@ -394,7 +394,11 @@ def rename_tables(sql: str, dialect: str, renames: dict[tuple[str, ...], str],
     tokens = tokenize(sql, dialect)
     table_pos, col_list_pos, alias_defs, table_aliases, aliased_tables, unaliased_tables = _analyze_tokens(tokens)
     protected, physical, edits = set(), set(), []
-    if destination is not None or any(t.token_type == TokenType.WITH for t in tokens):
+    if (
+        destination is not None
+        or table_aliases & unaliased_tables
+        or any(t.token_type == TokenType.WITH for t in tokens)
+    ):
         tree = sqlglot.parse_one(sql, read=dialect)
         protected, physical = _scoped_positions(tree)
         if destination is not None:

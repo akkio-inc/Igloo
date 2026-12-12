@@ -319,6 +319,15 @@ def rerun_check(shape, attempt: Attempt, rerun, uses_by_key: dict) -> dict:
     out = {"method": "re-run on the source", "source_rows": rerun.rows, "igloo_rows": attempt.rows,
            "source_seconds": rerun.seconds, "cost": rerun.cost, "explained_by": explanations(shape, uses_by_key),
            "notes": []}
+
+    def column_note(prefix, positions, headings):
+        # A generated heading can itself be a literal. Keep the positions
+        # alongside the diagnostic until the report chooses what to show.
+        numbers = ", ".join(str(i + 1) for i in positions)
+        label = "column" if len(positions) == 1 else "columns"
+        out.setdefault("_position_notes", {})[len(out["notes"])] = f"{prefix}{label} {numbers}"
+        out["notes"].append(prefix + headings)
+
     if not rerun.ok:
         out["verdict"] = "not compared"
         out["notes"].append(rerun.skipped or f"the source failed: {sqltext.redact_message(rerun.error)}")
@@ -336,14 +345,18 @@ def rerun_check(shape, attempt: Attempt, rerun, uses_by_key: dict) -> dict:
             out["verdict"] = "match within precision"
             out["notes"].append("numbers agree to the precision of the less precise side")
         else:
-            cols = [(rerun.columns or [])[i] if i < len(rerun.columns or []) else str(i) for i in t.differing_columns]
-            out["notes"].append(f"{t.differing_rows} of {rerun.rows} rows differ"
-                                + (f", in {', '.join(cols)}" if cols else ""))
+            text = f"{t.differing_rows} of {rerun.rows} rows differ"
+            if t.differing_columns:
+                names = rerun.columns or []
+                cols = [names[i] if i < len(names) else str(i + 1) for i in t.differing_columns]
+                column_note(text + ", in ", t.differing_columns, ", ".join(cols))
+            else:
+                out["notes"].append(text)
     if out["verdict"] == "columns differ":
         out["notes"].append(f"column count differs: source {len(rerun.columns)}, Igloo {len(attempt.columns)}")
     elif attempt.columns and rerun.columns and attempt.columns != rerun.columns:
-        out["notes"].append("column names differ: " + ", ".join(
-            f"{a} / {b}" for a, b in zip(rerun.columns, attempt.columns) if a != b)[:200])
+        pairs = [(i, f"{a} / {b}") for i, (a, b) in enumerate(zip(rerun.columns, attempt.columns)) if a != b]
+        column_note("column names differ: ", [i for i, _ in pairs], ", ".join(s for _, s in pairs)[:200])
     if out["verdict"] == "values differ" and shape.reads and re.search(r"\b(LIMIT|TOP|FETCH)\b", shape.normalized):
         out["notes"].append("A row limit can select different rows if the ordering leaves ties.")
     return out

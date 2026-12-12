@@ -354,6 +354,30 @@ class SnowflakeTest(unittest.TestCase):
 
 
 class DatabricksTest(unittest.TestCase):
+    def test_unknown_warehouse_preserves_priced_busy_time(self):
+        pricing = {"databricks": {"dbu_per_hour": {"S": 12}}}
+        known = {
+            "key": "k",
+            "text": "SELECT 1",
+            "status": "success",
+            "warehouse": "a",
+            "warehouse_size": "S",
+            "execution_ms": 3600000,
+        }
+        for ms, label in [(0, "estimated"), (1000, "partial")]:
+            other = dict(known, warehouse="b", warehouse_size=None, execution_ms=ms, status="failed")
+            [s] = workload.build_shapes(workload.aggregate_rows([other, known]), "databricks")
+            self.assertEqual(cost.shape_source_cost(s, pricing, "databricks"), (12, label))
+            result = replay.Result(s.id, "unchanged", attempts=[Attempt("as written", s.text, ok=True, seconds=1)])
+            c = cost.section([s], {s.id: result}, None, pricing, "databricks", "DBUs", 1, None, None, None)
+            self.assertEqual(c["replayed"]["source_units_estimated"], 12)
+            self.assertEqual(c["replayed"]["source_units_label"], label)
+            # A saved extract can still contain an entry with no busy time.
+            s.warehouse_usage.append({"size": None, "execution_ms": 0})
+            self.assertEqual(cost.shape_source_cost(s, pricing, "databricks"), (12, label))
+        [unknown] = workload.build_shapes(workload.aggregate_rows([dict(known, warehouse_size=None)]), "databricks")
+        self.assertEqual(cost.shape_source_cost(unknown, pricing, "databricks"), (None, "unknown"))
+
     def test_historical_cost_uses_busy_time_by_compute_type_on_both_paths(self):
         wh = {"a": {"size": "S", "serverless": False, "warehouse_type": "PRO"},
               "b": {"size": "S", "serverless": True, "warehouse_type": "PRO"},

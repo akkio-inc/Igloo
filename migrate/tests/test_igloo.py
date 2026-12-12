@@ -129,8 +129,10 @@ class IglooTest(unittest.TestCase):
         ig.conns[None] = conn
 
         # Exceeds max_rows=5: reads at most 6 rows, never calls fetchall(), aborts checksum.
-        att = ig.run("SELECT x FROM big", "as written", search_path="lake.s", max_rows=5)
+        with mock.patch("migrate.igloo.time.perf_counter", side_effect=[0, 10, 12]):
+            att = ig.run("SELECT x FROM big", "as written", search_path="lake.s", max_rows=5)
         self.assertTrue(att.ok)
+        self.assertEqual(att.seconds, 2, "only the fallback count should be timed")
         self.assertIsNone(att.checksum)
         self.assertEqual(att.rows, len(rows))
         self.assertTrue(att.counted)

@@ -18,9 +18,6 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=/dev/null
 source "$root/scripts/e2e-common.sh"
 project="${BI_E2E_PROJECT:-igloo-bi-e2e-$(e2e_id)}"
-image="${E2E_IMAGE:-$project:dev}"
-build=--build
-[ -z "${E2E_IMAGE:-}" ] || build=--no-build
 metabase_image=metabase/metabase:v0.64.2.7
 superset_image=apache/superset:6.1.0
 dotnet_image=mcr.microsoft.com/dotnet/sdk:10.0
@@ -49,7 +46,7 @@ cleanup() {
   fi
   if [ "${KEEP_BI_E2E:-}" != 1 ]; then
     docker rm -f "$project-metabase" "$project-superset" >/dev/null 2>&1 || true
-    compose --profile local-storage --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
+    e2e_down compose --profile local-storage --profile tools
     rm -rf "$work"
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
@@ -57,18 +54,16 @@ cleanup() {
   e2e_release
   exit "$status"
 }
-e2e_start_project
+e2e_start_project base metabase superset
 trap cleanup EXIT
 e2e_ports
 
 wants() { [[ " ${tools[*]} " == *" $1 "* ]]; }
 
-"$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-# The ports the stack publishes (not, say, IGLOO_SMTP_PORT, which Igloo reads).
-sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
+e2e_init_env
 
 echo "starting the stack"
-compose up -d "$build" --wait --wait-timeout 300 >/dev/null
+e2e_up
 # Start the BI tools while the data loads: they take a minute or two.
 if wants metabase; then
   docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-metabase" --network "$network" --network-alias metabase -e MB_CHECK_FOR_UPDATES=false \

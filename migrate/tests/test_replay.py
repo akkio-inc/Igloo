@@ -5,7 +5,7 @@ from unittest import mock
 
 from migrate import cli, compare, inventory, replay, statements, workload
 from migrate.igloo import Attempt, IglooTable
-from migrate.sources import Rerun
+from migrate.sources import Meter, Rerun, databricks, snowflake
 
 TABLES = [IglooTable("lake", "sales", "orders", "mirrored", rows=3), IglooTable("lake", "sales", "regions", "mirrored")]
 MAPPER = inventory.Mapper(TABLES, "lake", [])
@@ -284,6 +284,38 @@ class ReplayTest(unittest.TestCase):
 
 
 class CompareTest(unittest.TestCase):
+    def test_budget_rechecked_after_cursor_acquisition_crosses_suspension(self):
+        for adapter in (snowflake.Snowflake, databricks.Databricks):
+            with self.subTest(source=adapter.name):
+                self.check_suspension(adapter)
+
+    def check_suspension(self, adapter):
+        s = shape("SELECT 1")
+        s.elapsed_ms_median = 5000
+        src = adapter.__new__(adapter)
+        now = 0.0
+        src.meter = Meter(1, True, 60, 60, src.unit, clock=lambda: now)
+        now = 59.9
+        self.assertGreaterEqual(src.meter.seconds_within(0.02, 60), 5)
+        cur = mock.Mock()
+
+        def acquire():
+            nonlocal now
+            now += 0.2
+            return cur
+
+        src.conn = mock.Mock()
+        src.conn.cursor.side_effect = acquire
+        args = SimpleNamespace(compare=1, source=src.name, source_budget=0.02, timeout=60, max_compare_rows=10)
+        attempt = Attempt("as written", s.text, ok=True, rows=1, checksum="one")
+        result = replay.Result(s.id, "unchanged", attempts=[attempt], comparison={})
+        cli._compare_on_source(args, src, [s], {s.id: result}, {})
+        self.assertIn("source-budget", result.comparison["rerun"]["notes"][0])
+        cur.execute.assert_not_called()
+        cur.close.assert_called_once()
+        self.assertEqual(src.meter.statements["comparison"], 0)
+        self.assertEqual(src.meter.comparison_cost(), 0)
+
     def test_source_budget_below_minimum_statement_timeout(self):
         s = shape("SELECT * FROM orders")
         attempt = Attempt("as written", s.text, ok=True, rows=1, checksum="checksum")

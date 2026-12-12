@@ -61,6 +61,17 @@ class MergeTest(unittest.TestCase):
         s = report.summarize(merged)
         self.assertEqual((s["failed"], s["incomplete"]), (["q01"], {}))
 
+    def test_row_disagreement_keeps_partial_failures_visible(self):
+        first, failed, other = burst(), burst("timeout"), burst()
+        first["queries"][0]["rows"] = 46
+        other["platform"] = "igloo"
+        other["queries"][0]["rows"] = 45
+        merged = report.merge([first, failed, other])
+        s = report.summarize(next(r for r in merged if r["platform"] == "snowflake"))
+        self.assertEqual(s["incomplete"], {"q01": (1, 2)})
+        self.assertIn("q01", s["excluded"])
+        self.assertEqual((s["cold"], s["warm"], s["per_query"]), (1, 0.5, {"q02": 0.5}))
+
     def test_incomplete_runs_are_shown(self):
         with tempfile.TemporaryDirectory() as d:
             paths = []
@@ -89,6 +100,18 @@ class BurstTest(unittest.TestCase):
 
 
 class PricingAndScaleToZeroTest(unittest.TestCase):
+    def test_only_legacy_results_default_to_gen1(self):
+        pricing = report.load_pricing(PRICING, [])
+        legacy = burst()
+        del legacy["generation"]
+        unknown = dict(legacy, generation=None)
+        self.assertEqual(report.credits_per_hour(pricing, legacy), 1)
+        self.assertEqual(report.credits_per_hour(pricing, burst()), 1.35)
+        self.assertEqual(len(report.merge([legacy, unknown])), 2)
+        self.assertIsNone(report.generation(unknown))
+        with self.assertRaisesRegex(ValueError, "generation is unknown"):
+            report.hourly_rate(pricing, unknown)
+
     def test_pricing_supports_5xl_6xl_and_nested_dotted_overrides(self):
         p = report.load_pricing(PRICING, [])
         self.assertEqual(p["snowflake"]["credits_per_hour"]["5XL"], 256)

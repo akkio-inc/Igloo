@@ -243,7 +243,7 @@ def build_shapes(groups: list[Group], dialect: str) -> list[Shape]:
                 usage.extend(x.warehouse_usage)
             elif x.credits is None or x.attributed_ms is not None:
                 missing = x.execution_ms_total - (x.attributed_ms or 0)
-                if missing or x.credits is None:
+                if missing > 0:
                     usage.append({"size": x.warehouse_sizes[0] if len(x.warehouse_sizes) == 1 else None,
                                   "execution_ms": missing})
         shapes.append(Shape(
@@ -289,12 +289,13 @@ def aggregate_rows(rows: list[dict]) -> list[Group]:
         scanned = [r["bytes_scanned"] for r in rs if r.get("bytes_scanned") is not None]
         usage = {}
         for row in rs:
-            if row.get("credits") is not None:
+            ms = row.get("execution_ms") or 0
+            if row.get("credits") is not None or ms <= 0:
                 continue
             wh = row.get("warehouse_info") or {"size": row.get("warehouse_size")}
             wid = row.get("warehouse")
             entry = usage.setdefault((wid, wh.get("size")), {**wh, "id": wid, "execution_ms": 0})
-            entry["execution_ms"] += row.get("execution_ms") or 0
+            entry["execution_ms"] += ms
         groups.append(Group(
             key=key, text=rep["text"], query_id=rep.get("query_id"), source_type=source_type, database=database,
             schema=schema, executions=len(rs), succeeded=len(ok), failed=len(rs) - len(ok),

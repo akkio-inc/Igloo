@@ -113,6 +113,37 @@ class ReportTest(unittest.TestCase):
             self.assertNotIn(secret, text)
         self.assertNotIn('"users": ["ANA"', json.dumps(rep), "user names appear only as counts")
 
+    def test_numeric_headings_in_name_and_value_diagnostics(self):
+        sql = "SELECT 1, 123456789"
+        [s] = workload.build_shapes([workload.Group("g", sql, "q", "SELECT", "d", "s", 1, 1, 0)], "snowflake")
+        ours = Attempt("as written", sql, ok=True, rows=1, checksum="x", columns=["x", "987654321"], values=[(1, 2)])
+        theirs = Rerun(ok=True, rows=1, checksum="y", columns=["x", "123456789"], values=[(1, 3)])
+        result = replay.Result(
+            s.id, "unchanged", attempts=[ours], comparison={"rerun": replay.rerun_check(s, ours, theirs, {})}
+        )
+        for show in (False, True):
+            rep = report.build(
+                shapes=[s],
+                results={s.id: result},
+                uses=[],
+                meta={"source": "snowflake"},
+                igloo_info={},
+                settings={},
+                cost={},
+                dialect="snowflake",
+                show_literals=show,
+            )
+            for text in (json.dumps(rep), report.render_html(rep)):
+                self.assertNotIn("_position_notes", text)
+                if show:
+                    self.assertIn("in 123456789", text)
+                    self.assertIn("123456789 / 987654321", text)
+                else:
+                    self.assertNotIn("123456789", text)
+                    self.assertNotIn("987654321", text)
+                    self.assertIn("in column 2", text)
+                    self.assertIn("column names differ: column 2", text)
+
     def test_redaction_covers_every_serialized_field(self):
         for dialect, sql, secret in [
             ("databricks", "SELECT * FROM read_files('file_canary_183')", "file_canary_183"),

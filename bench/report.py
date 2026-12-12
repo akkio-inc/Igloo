@@ -97,14 +97,17 @@ def load_pricing(path: pathlib.Path, overrides: list[str]) -> dict:
 def generation(result: dict) -> int | None:
     """A Snowflake warehouse's generation; results from before run.py
     recorded it were Gen1."""
-    return (result.get("generation") or 1) if result["platform"] == "snowflake" else None
+    return result.get("generation", 1) if result["platform"] == "snowflake" else None
 
 
 def credits_per_hour(pricing: dict, result: dict) -> float:
+    gen = generation(result)
+    if gen is None:
+        raise ValueError("Cannot price this Snowflake run because its warehouse generation is unknown")
     p = pricing["snowflake"]
     factor = p["generation_factor"]
     if isinstance(factor, dict):
-        factor = factor[str(generation(result))]
+        factor = factor[str(gen)]
     return p["credits_per_hour"][result["size"]] * factor
 
 
@@ -203,7 +206,8 @@ def merge(results: list[dict], pricing: dict | None = None) -> list[dict]:
 
 
 def summarize(result: dict) -> dict:
-    ok = [q for q in result["queries"] if not q["error"] and not q.get("row_disagreement")]
+    succeeded = [q for q in result["queries"] if not q["error"]]
+    ok = [q for q in succeeded if not q.get("row_disagreement")]
     warm_times = [statistics.median(q["warm"]) for q in ok if q["warm"]]
     return {
         "cold": sum(q["cold"] for q in ok),
@@ -211,7 +215,7 @@ def summarize(result: dict) -> dict:
         "excluded": {q["query"]: q["row_disagreement"] for q in result["queries"] if q.get("row_disagreement")},
         "failed": [q["query"] for q in result["queries"] if q["error"]],
         # Queries that failed in some of the merged results: (failed, of).
-        "incomplete": {q["query"]: (q["failed_attempts"], q["attempts"]) for q in ok if q["failed_attempts"]},
+        "incomplete": {q["query"]: (q["failed_attempts"], q["attempts"]) for q in succeeded if q["failed_attempts"]},
         "per_query": {q["query"]: (statistics.median(q["warm"]) if q["warm"] else None) for q in ok},
     }
 
@@ -239,7 +243,10 @@ def main() -> None:
     for result in merge([json.loads(path.read_text()) for path in args.results], pricing):
         s = summarize(result)
         platform = result["platform"]
-        rate = hourly_rate(pricing, result)
+        try:
+            rate = hourly_rate(pricing, result)
+        except ValueError as exc:
+            p.error(str(exc))
         resume = None
         disk = disk_name(pricing, result) if platform == "igloo" else None
         if platform == "igloo" and result.get("scale_to_zero"):

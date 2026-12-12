@@ -1,6 +1,7 @@
 import datetime as dt
 import decimal
 import itertools
+import time
 import unittest
 
 from migrate import compare
@@ -123,6 +124,22 @@ class DigestTest(unittest.TestCase):
 
 
 class TolerantTest(unittest.TestCase):
+    def test_duplicate_mismatch_at_retained_row_limit(self):
+        n = compare.KEEP_ROWS
+        right = [(1.0,)] * (n // 2) + [(2.0,)] * (n // 2)
+        for duplicate in (1.0, 2.0):
+            left = [(duplicate,)] * n
+            start = time.perf_counter()
+            result = compare.tolerant(left, right)
+            self.assertLess(time.perf_counter() - start, 1.0)
+            self.assertEqual(result, compare.Tolerant(False, n // 2, [0]))
+
+    def test_failed_search_does_not_block_reassignment_or_distinct_precision(self):
+        # The two 1.0s print alike, but only the decimal matches 1.09.
+        left = [(1.0,), (D("1.0"),), (D("1.1"),)]
+        right = [(D("1.09"),), (D("1.11"),), (4.0,)]
+        self.assertEqual(compare.tolerant(left, right).differing_rows, 1)
+
     def test_permutations_and_ambiguous_duplicates(self):
         for left, right in [
             ([(1001, D("1.00")), (1002, D("1.00"))], [(1002, 1.001), (1001, 1.001)]),

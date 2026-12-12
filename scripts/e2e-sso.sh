@@ -17,9 +17,6 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=/dev/null
 source "$root/scripts/e2e-common.sh"
 project="${E2E_PROJECT:-igloo-e2e-sso-$(e2e_id)}"
-image="${E2E_IMAGE:-$project:dev}"
-build=--build
-[ -z "${E2E_IMAGE:-}" ] || build=--no-build
 keycloak_image="${E2E_KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.7.3}"
 go_image="${GO_IMAGE:-golang:1.27-bookworm}"
 work="$(mktemp -d)"
@@ -42,8 +39,7 @@ cleanup() {
     compose logs --no-color --tail 40 keycloak || true
   fi
   if [ "${KEEP_E2E:-}" != 1 ]; then
-    compose --profile local-storage --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
-    [ -n "${E2E_IMAGE:-}" ] || docker image rm "$image" >/dev/null 2>&1 || true
+    e2e_down compose --profile local-storage --profile tools
     rm -rf "$work"
   else
     echo "kept the stack: docker compose -p $project -f ... --env-file $env_file ..."
@@ -51,7 +47,7 @@ cleanup() {
   e2e_release
   exit "$status"
 }
-e2e_start_project
+e2e_start_project base keycloak-1
 trap cleanup EXIT
 e2e_ports
 
@@ -67,8 +63,7 @@ docker run --rm -v "$work/tls:/out" -v igloo-go-build:/root/.cache/go-build -w /
 printf 'e2e-only-client-secret\n' >"$work/tls/client-secret"
 chmod 644 "$work/tls/client-secret"
 
-"$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
+e2e_init_env
 admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 
 cat >"$work/sso.yml" <<EOF
@@ -102,7 +97,7 @@ services:
 EOF
 
 echo "starting the stack and Keycloak"
-compose up -d "$build" --wait --wait-timeout 300 igloo >/dev/null
+e2e_up igloo
 compose up -d keycloak >/dev/null
 network="${project}_default"
 
