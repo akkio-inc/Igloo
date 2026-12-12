@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -416,5 +418,95 @@ func TestBigQueryPollCapHeadersAndNonFiniteValues(t *testing.T) {
 	}
 	if got := int(pagePolls.Load()); got != bigQueryMaxPolls {
 		t.Errorf("paged %d times, want %d", got, bigQueryMaxPolls)
+	}
+}
+
+func TestBigQueryHistoryBudget(t *testing.T) {
+	// Every series has a different identifying prefix. Inspect each
+	// observation as received, including the position within the series.
+	const size = 4096
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	series := make([]ForecastSeries, 32)
+	for i := range series {
+		series[i] = ForecastSeries{Values: steps(size, float64(i*size)), Start: start}
+	}
+	f := newFake(t, func(r fakeRequest) (int, any) {
+		if r.Path == "/token" {
+			return 200, tokenAnswer
+		}
+		param := r.Body["queryParameters"].([]any)[0].(map[string]any)
+		points := param["parameterValue"].(map[string]any)["arrayValues"].([]any)
+		if len(points) > bigQueryPoints || len(points)%size != 0 {
+			t.Errorf("sent %d observations", len(points))
+		}
+		var rows []any
+		var base int
+		for i, raw := range points {
+			fields := raw.(map[string]any)["structValues"].(map[string]any)
+			get := func(k string) string { return fields[k].(map[string]any)["value"].(string) }
+			if i%size == 0 {
+				base, _ = strconv.Atoi(get("y"))
+				cell := func(v string) any { return map[string]string{"v": v} }
+				rows = append(rows, map[string]any{"f": []any{cell(get("id")), cell("1"), cell(get("y")), cell("0"), cell("200000"), cell("")}})
+			}
+			if get("id") != strconv.Itoa(i/size) || get("y") != strconv.Itoa(base+i%size) ||
+				get("t") != day.At(start, i%size).Format("2006-01-02 15:04:05.999999+00:00") {
+				t.Errorf("point %d: %+v", i, fields)
+				break
+			}
+		}
+		return 200, map[string]any{"jobComplete": true, "rows": rows}
+	})
+	rt := testRuntime(t, f, func(in *Integration) {
+		in.Provider, in.ServiceAccount, in.Project = ProviderBigQuery, serviceAccount(t, f), "project"
+		in.APIKey, in.DefaultModel, in.Prices = "", "", nil
+		in.Models = map[string]string{"timesfm": "TimesFM 3.0"}
+	})
+	rt.client.timeout = 30 * time.Second
+	s := begin(t, rt)
+	fs, errs, err := s.Forecast("timesfm", series, 1, day, nil, 0.9, false)
+	if err != nil || s.End().Calls != 2 {
+		t.Fatalf("usage %+v, error %v", s.End(), err)
+	}
+	individual := begin(t, rt)
+	for i, sr := range series {
+		one, rowErrs, err := individual.Forecast("timesfm", []ForecastSeries{sr}, 1, day, nil, 0.9, true)
+		if err != nil || rowErrs[0] != nil || errs[i] != nil || fs[i].Point[0] != sr.Values[0] ||
+			!slices.Equal(one[0].Point, fs[i].Point) {
+			t.Fatalf("series %d: batch %v (%v), individual %v (%v, %v)", i, fs[i], errs[i], one, rowErrs, err)
+		}
+	}
+	if got := individual.End().Calls; got != int64(len(series)) {
+		t.Fatalf("individual requests: got %d, want %d", got, len(series))
+	}
+	// A short neighbor does not need to join a new request when the
+	// previous request already holds 19 full histories.
+	mixed := append(slices.Clone(series[:19]), twoSeries()...)
+	if got := len(bigQueryBatches(mixed, day)); got != 1 {
+		t.Fatalf("unequal histories fit one budget, got %d requests", got)
+	}
+	// Identical effective histories reuse the same cache entry even when
+	// the caller provided more observations than one request permits.
+	long := ForecastSeries{Start: start, Values: steps(bigQueryPoints+1, 0)}
+	trimmed := ForecastSeries{Start: day.At(start, 1), Values: long.Values[1:]}
+	dry := begin(t, rt)
+	dry.opts.DryRun = true
+	if _, _, err := dry.Forecast("timesfm", []ForecastSeries{long, trimmed}, 1, day, nil, 0.9, false); err != nil ||
+		dry.End().Calls != 1 || dry.End().InputTokens != bigQueryPoints {
+		t.Fatalf("effective cache key: %+v, err %v", dry.End(), err)
+	}
+}
+
+func TestStepAtMonthEnd(t *testing.T) {
+	step := Step{Months: 1}
+	for _, start := range []time.Time{
+		time.Date(2024, 1, 31, 7, 0, 0, 0, time.UTC), time.Date(2026, 2, 28, 7, 0, 0, 0, time.UTC),
+	} {
+		for k := range 14 {
+			want := time.Date(start.Year(), start.Month()+time.Month(k)+1, 0, 7, 0, 0, 0, time.UTC)
+			if got := step.At(start, k); !got.Equal(want) {
+				t.Fatalf("%v + %d months = %v, want %v", start, k, got, want)
+			}
+		}
 	}
 }

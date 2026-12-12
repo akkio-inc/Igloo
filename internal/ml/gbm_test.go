@@ -536,6 +536,11 @@ func TestMetrics(t *testing.T) {
 	if got := AUC([]float64{0.5, 0.5}, []bool{false, true}); got != 0.5 {
 		t.Errorf("AUC of a tie %v, want 0.5", got)
 	}
+	for _, score := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if got := AUC([]float64{0.5, score}, []bool{false, true}); !math.IsNaN(got) {
+			t.Errorf("AUC with score %v = %v, want NaN", score, got)
+		}
+	}
 	if got := MDA(1, []float64{2, 1, 3}, []float64{1.5, 2.5, 4}); math.Abs(got-2.0/3) > 1e-12 {
 		t.Errorf("MDA %v", got)
 	}

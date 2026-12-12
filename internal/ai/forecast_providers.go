@@ -18,6 +18,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+
+	"github.com/akkio-inc/igloo/internal/tsforecast/calendar"
 )
 
 // The providers' time series APIs. Each forecasts a batch of series in
@@ -360,9 +362,9 @@ func (p *bigQuery) CountTokens(context.Context, CompletionRequest) (int64, error
 	return 0, unsupported("BigQuery", "token counting")
 }
 
-// forecastBatch: 32 series of 2,048 points keep a request under
-// bigQueryPoints.
-func (p *bigQuery) forecastBatch() int { return 32 }
+const bigQuerySeries = 32
+
+func (p *bigQuery) forecastBatch() int { return bigQuerySeries }
 
 // bigQueryModel is a model's name as AI.FORECAST takes it: 'TimesFM 3.0'.
 var bigQueryModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
@@ -378,6 +380,33 @@ const bigQueryMaxPolls = 100
 // as a query parameter, under BigQuery's 10 MB a request.
 const bigQueryPoints = 80_000
 
+// bigQueryBatches packs whole histories in order. Only a series that
+// exceeds the budget on its own loses any observations.
+func bigQueryBatches(series []ForecastSeries, step Step) [][]ForecastSeries {
+	var batches [][]ForecastSeries
+	var batch []ForecastSeries
+	points := 0
+	for _, s := range series {
+		if step.Months > 0 && s.MonthDay == 0 {
+			s.MonthDay = calendar.MonthDay(s.Start)
+		}
+		if skip := len(s.Values) - bigQueryPoints; skip > 0 {
+			s.Start = s.At(step, skip)
+			s.Values = s.Values[skip:]
+		}
+		if len(batch) == bigQuerySeries || points+len(s.Values) > bigQueryPoints {
+			batches = append(batches, batch)
+			batch, points = nil, 0
+		}
+		batch = append(batch, s)
+		points += len(s.Values)
+	}
+	if len(batch) > 0 {
+		batches = append(batches, batch)
+	}
+	return batches
+}
+
 // Forecast runs AI.FORECAST over the series, passed as a query parameter
 // (an array of id, timestamp and value), with the interval at r.Interval:
 // the forecast is its median and the interval's bounds its quantiles.
@@ -385,6 +414,20 @@ func (p *bigQuery) Forecast(ctx context.Context, r ForecastRequest) (Forecasts, 
 	if !bigQueryModel.MatchString(r.Model) {
 		return Forecasts{}, fmt.Errorf("%w: %s is not a model's name AI.FORECAST takes, such as 'TimesFM 3.0'", ErrInvalid, quote(r.Model))
 	}
+	var out Forecasts
+	for _, batch := range bigQueryBatches(r.Series, r.Step) {
+		r.Series = batch
+		res, err := p.queryForecast(ctx, r)
+		out.Usage.add(res.Usage)
+		if err != nil {
+			return out, err
+		}
+		out.Series = append(out.Series, res.Series...)
+	}
+	return out, nil
+}
+
+func (p *bigQuery) queryForecast(ctx context.Context, r ForecastRequest) (Forecasts, error) {
 	conf := r.Interval
 	if conf <= 0 || conf >= 1 {
 		conf = 0.95
@@ -393,17 +436,30 @@ func (p *bigQuery) Forecast(ctx context.Context, r ForecastRequest) (Forecasts, 
 		"prediction_interval_upper_bound, ai_forecast_status FROM AI.FORECAST((SELECT id, t, y FROM UNNEST(@series)), "+
 		"data_col => 'y', timestamp_col => 't', id_cols => ['id'], model => '%s', horizon => %d, confidence_level => %s) "+
 		"ORDER BY id, t", r.Model, r.Horizon, strconv.FormatFloat(conf, 'f', -1, 64))
-	// Each series' last points, as many as keep the request under 10 MB.
-	per := bigQueryPoints / max(len(r.Series), 1)
-	var values []any
+	// Keep the wire format typed: a full request has 80,000 observations.
+	type cell struct {
+		Value string `json:"value"`
+	}
+	type fields struct {
+		ID    cell `json:"id"`
+		Time  cell `json:"t"`
+		Value cell `json:"y"`
+	}
+	type observation struct {
+		Fields fields `json:"structValues"`
+	}
+	n := 0
+	for _, s := range r.Series {
+		n += len(s.Values)
+	}
+	values := make([]observation, 0, n)
 	for i, s := range r.Series {
-		from := max(0, len(s.Values)-per)
-		for k := from; k < len(s.Values); k++ {
-			v := s.Values[k]
-			values = append(values, map[string]any{"structValues": map[string]any{
-				"id": map[string]string{"value": strconv.Itoa(i)},
-				"t":  map[string]string{"value": r.Step.At(s.Start, k).UTC().Format("2006-01-02 15:04:05.999999+00:00")},
-				"y":  map[string]string{"value": strconv.FormatFloat(v, 'g', -1, 64)},
+		id := cell{strconv.Itoa(i)}
+		for k, v := range s.Values {
+			values = append(values, observation{fields{
+				ID:    id,
+				Time:  cell{s.At(r.Step, k).UTC().Format("2006-01-02 15:04:05.999999+00:00")},
+				Value: cell{strconv.FormatFloat(v, 'g', -1, 64)},
 			}})
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -490,6 +491,62 @@ func TestIcebergProxyAuth(t *testing.T) {
 	start := time.Now()
 	if err := sp.check(context.Background()); err == nil || time.Since(start) > time.Second {
 		t.Errorf("slow catalog: %v after %s", err, time.Since(start))
+	}
+}
+
+func TestIcebergTokenRotationDuringRenewal(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var exchanges atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exchanges.Add(1)
+		id := r.FormValue("client_id")
+		if id == "old" {
+			close(started)
+			<-release
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": id + "-access-token"})
+	}))
+	defer server.Close()
+	defer unblock()
+	c := New("rotating", Iceberg)
+	c.TLS, c.Iceberg.Endpoint, c.Iceberg.Credential = TLSDisable, server.URL, "old:first"
+	p, err := newIcebergProxy(c, "", newLocationRules(nil, false), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	old := p.snapshot()
+	renewed := make(chan error, 1)
+	go func() {
+		_, err := p.authorization(ctx, old, true)
+		renewed <- err
+	}()
+	select {
+	case <-started:
+	case err := <-renewed:
+		t.Fatalf("renewal returned before reaching the token endpoint: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	c.Iceberg.Credential = "new:second"
+	p.update(c)
+	check := func() {
+		t.Helper()
+		auth, err := p.authorization(ctx, p.snapshot(), false)
+		if err != nil || auth != "Bearer new-access-token" {
+			t.Fatalf("authorization after rotation: %q, %v", auth, err)
+		}
+	}
+	check()
+	unblock()
+	if err := <-renewed; err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if n := exchanges.Load(); n != 2 {
+		t.Errorf("got %d exchanges, want one per credential", n)
 	}
 }
 

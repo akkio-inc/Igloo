@@ -423,6 +423,20 @@ func LoadBooster(model []byte) (*Booster, error) {
 	return newBooster(h), nil
 }
 
+// LoadConfiguredBooster loads an independent booster, including the
+// evaluation metrics and other settings that Save leaves out.
+func LoadConfiguredBooster(model []byte, config string) (*Booster, error) {
+	b, err := LoadBooster(model)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.LoadConfig(config); err != nil {
+		b.Free()
+		return nil, err
+	}
+	return b, nil
+}
+
 // SetFeatureNames names the model's features, as XGBoost's Python package
 // names them after its training matrix's.
 func (b *Booster) SetFeatureNames(names []string) error {
@@ -588,6 +602,7 @@ func (b *Booster) SetAttr(key, value string) error {
 }
 
 // Slice returns a new booster of the trees of rounds [begin, end).
+// Linear boosters update their coefficients in place and cannot be sliced.
 func (b *Booster) Slice(begin, end int) (*Booster, error) {
 	var h C.BoosterHandle
 	var cerr *C.char

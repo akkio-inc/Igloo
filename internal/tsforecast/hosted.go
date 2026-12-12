@@ -13,6 +13,7 @@ import (
 
 	"github.com/akkio-inc/igloo/internal/ai"
 	"github.com/akkio-inc/igloo/internal/tsfm"
+	"github.com/akkio-inc/igloo/internal/tsforecast/calendar"
 )
 
 // Hosted models: the functions of Register as ai_ts_forecast and
@@ -145,7 +146,11 @@ func hostedSeries(j *job) (ai.ForecastSeries, error) {
 	if slices.ContainsFunc(out, func(v float64) bool { return math.IsInf(v, 0) || math.IsNaN(v) }) {
 		return ai.ForecastSeries{}, fmt.Errorf("%w: the series has infinite values", ErrInput)
 	}
-	return ai.ForecastSeries{Values: out, Start: time.UnixMicro(j.grid.At(offset)).UTC()}, nil
+	series := ai.ForecastSeries{Values: out, Start: time.UnixMicro(j.grid.At(offset)).UTC()}
+	if j.grid.Freq.Months > 0 {
+		series.MonthDay = calendar.MonthDay(time.UnixMicro(j.grid.Start).UTC())
+	}
+	return series, nil
 }
 
 // hostedKey carries, in a call's bind context, how it finds its statement.

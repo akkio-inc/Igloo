@@ -215,12 +215,10 @@ func TestIcebergFetchTokenRememberedByScrub(t *testing.T) {
 			OAuth2ServerURI: srv.URL + "/oauth/token",
 		},
 	}
-	p := &icebergProxy{
-		name:   c.Name,
-		client: srv.Client(),
-	}
+	p := &icebergProxy{name: c.Name}
+	settings := catalogSettings{Connection: c, client: srv.Client()}
 
-	tok1, err := p.fetchToken(context.Background(), c, "id:secret-cred-12345")
+	tok1, err := p.fetchToken(context.Background(), settings, "id:secret-cred-12345")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,10 +230,10 @@ func TestIcebergFetchTokenRememberedByScrub(t *testing.T) {
 	}
 
 	// Renew twice more: newest two tokens stay scrubbed and the oldest is evicted.
-	if _, err := p.fetchToken(context.Background(), c, "id:secret-cred-12345"); err != nil {
+	if _, err := p.fetchToken(context.Background(), settings, "id:secret-cred-12345"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.fetchToken(context.Background(), c, "id:secret-cred-12345"); err != nil {
+	if _, err := p.fetchToken(context.Background(), settings, "id:secret-cred-12345"); err != nil {
 		t.Fatal(err)
 	}
 	if scrubbed := Scrub("x " + tokValues[1] + " " + tokValues[2]); strings.Contains(scrubbed, tokValues[1]) || strings.Contains(scrubbed, tokValues[2]) {

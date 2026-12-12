@@ -3,6 +3,7 @@ package snowflake
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -1803,9 +1804,7 @@ func regexpInstr(c *call) (*node, error) {
 	return c.out("sf_regexp_instr(", c.arg(0), ", ", p, ", ", pos, ", ", occ, ", ", opt, ")"), nil
 }
 
-// search translates SEARCH(columns, terms [, SEARCH_MODE => mode]), with
-// the default analyzer's tokens: runs of Unicode letters and numbers, in lower
-// case.
+// search evaluates the complete predicate on each column independently.
 func search(c *call) (*node, error) {
 	if err := c.argc(2, 2); err != nil {
 		return nil, err
@@ -1821,238 +1820,152 @@ func search(c *call) (*node, error) {
 		}
 		mode = strings.ToUpper(s)
 	}
-	// The searched text: one column, or several in parentheses.
+	if mode != "OR" && mode != "AND" && mode != "PHRASE" {
+		return nil, unsupported("SEARCH_MODE "+quoteString(mode), "use 'OR', 'AND' or 'PHRASE'")
+	}
 	target := c.args[0]
-	var text *node
+	columns := [][]*node{target}
 	if len(target) == 1 && target[0].isGroup('(') {
-		var parts []any
-		for k, a := range splitArgs(target[0].kids) {
-			if k > 0 {
-				parts = append(parts, " || ' ' || ")
+		columns = splitArgs(target[0].kids)
+	}
+	var texts []*node
+	for _, col := range columns {
+		if idx := sig(col); len(idx) == 0 || col[idx[len(idx)-1]].isOp("*") {
+			return nil, unsupported("SEARCH of every column (*)", "name the columns to search")
+		}
+		texts = append(texts, c.out("CAST(", operand(col), " AS VARCHAR)"))
+	}
+	if len(texts) == 0 {
+		return nil, &Error{Code: CodeSyntax, Message: "SEARCH needs a column"}
+	}
+	anyColumn := func(match func(*node) *node) *node {
+		if len(texts) == 1 {
+			return match(texts[0])
+		}
+		parts := []any{"("}
+		for i, text := range texts {
+			if i > 0 {
+				parts = append(parts, " OR ")
 			}
-			parts = append(parts, "coalesce(CAST(", operand(a), " AS VARCHAR), '')")
+			parts = append(parts, match(text))
 		}
-		text = c.out(parts...)
-	} else if idx := sig(target); len(idx) > 0 && target[idx[len(idx)-1]].isOp("*") {
-		return nil, unsupported("SEARCH of every column (*)", "name the columns to search")
-	} else {
-		text = c.out("CAST(", c.arg(0), " AS VARCHAR)")
+		return c.out(append(parts, ")")...)
 	}
-	if literal, ok := c.literal(1); ok && (mode == "OR" || mode == "PHRASE" || mode == "AND") {
-		return searchLiteral(c, text, literal, mode), nil
-	}
-	terms := c.arg(1)
-	switch mode {
-	case "OR":
-		return c.out("list_has_any(sf_search_tokens(", text, "), sf_search_tokens(", terms, "))"), nil
-	case "AND":
-		return c.out("list_has_all(sf_search_tokens(", text, "), sf_search_tokens(", terms, "))"), nil
-	case "PHRASE":
-		return c.out("contains(' ' || array_to_string(sf_search_tokens(", text, "), ' ') || ' ', ' ' || array_to_string(sf_search_tokens(",
-			terms, "), ' ') || ' ')"), nil
-	}
-	return nil, unsupported("SEARCH_MODE "+quoteString(mode), "use 'OR', 'AND' or 'PHRASE'")
-}
-
-const (
-	searchCategories     = `\p{L}\p{N}`
-	searchDelimiter      = "[^" + searchCategories + "]"
-	searchWords          = "[" + searchCategories + "]+"
-	searchASCIIDelimiter = "[^a-z0-9]"
-	// After non-ASCII separators become spaces, all remaining boundaries
-	// are ASCII punctuation, whitespace or controls. Unicode words stay intact.
-	searchNormalizedDelimiter = "[[:punct:][:space:][:cntrl:]]"
-	// Each copy expands to a large RE2 character class. A longer phrase
-	// can exhaust the DFA cache even when its regex compiles successfully.
-	maxSearchUnicodeClasses = 4
-	// Short literal patterns fit RE2's separate compiled-program limit.
-	// For longer inputs DuckDB checks the actual pattern during binding.
-	shortSearchBytes = 256
-	// No token can contain a caret, and this regex cannot match any text.
-	noTokenAlternative = "a^"
-)
-
-// searchLiteral matches whole tokens in the original text. Its patterns
-// depend only on literals, so DuckDB can compile each regex once.
-func searchLiteral(c *call, text *node, literal, mode string) *node {
-	hay := c.out("lower(", text, ")")
-	build := func(alts []string) *node { return searchMatches(c, hay, alts, false) }
-	nonASCII := strings.ContainsFunc(literal, func(r rune) bool { return r > unicode.MaxASCII })
-	if nonASCII && mode != "AND" {
-		// RE2's letter/number tables and DuckDB's lower() can both differ
-		// from Go's Unicode version. Fold the pattern with the same tokenizer
-		// as computed terms. A tokenless phrase matches only tokenless text.
-		tokens := "sf_search_tokens(" + quoteString(literal) + ")"
-		sep := " "
-		if mode == "OR" {
-			tokens = "list_distinct(" + tokens + ")"
-			sep = "|"
-		}
-		alternative := "array_to_string(" + tokens + ", " + quoteString(sep) + ")"
-		if mode == "OR" {
-			alternative = "coalesce(nullif(" + alternative + ", ''), " + quoteString(noTokenAlternative) + ")"
-		}
-		alts := []string{alternative}
-		return markDisjunction(build(alts), c.args[0], "search", alts, build)
-	}
-
-	tokens := strings.FieldsFunc(strings.ToLower(literal), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
-	if mode == "PHRASE" && len(tokens) > 0 {
-		tokens = []string{strings.Join(tokens, " ")}
-	}
-	seen := make(map[string]bool, len(tokens))
-	var alts []string
-	for _, token := range tokens {
-		if !seen[token] {
-			seen[token] = true
-			alts = append(alts, quoteString(token))
-		}
-	}
-	var predicate *node
-	switch {
-	case len(alts) == 0:
+	if literal, ok := c.literal(1); ok {
+		tokens := searchTokens(literal)
 		if mode == "PHRASE" {
-			alts := []string{quoteString("")}
-			return markDisjunction(build(alts), c.args[0], "search", alts, build)
+			tokens = []string{strings.Join(tokens, " ")}
 		}
-		predicate = c.out("constant_or_null(", strconv.FormatBool(mode == "AND"), ", ", text, ")")
-		if mode == "OR" {
-			return markDisjunction(predicate, c.args[0], "search", []string{quoteString(noTokenAlternative)}, build)
+		all := mode == "AND" && len(tokens) != 1
+		build := func(alts []string) *node {
+			return anyColumn(func(text *node) *node {
+				return searchMatches(c, text, alts, all)
+			})
 		}
-	case mode != "AND" || len(alts) == 1:
-		predicate = build(alts)
-		if !nonASCII {
-			return markDisjunction(predicate, c.args[0], "search", alts, build)
+		predicate := build(tokens)
+		if !all {
+			predicate = markDisjunction(predicate, target, "search", tokens, build)
 		}
-	default:
-		predicate = searchMatches(c, hay, alts, true)
+		return predicate, nil
 	}
-	if nonASCII {
-		// AND needs one predicate per distinct token. Check Go's proposed
-		// tokens at bind time; when the tables disagree, extract the actual
-		// token runs and test set inclusion. Both branches evaluate text once
-		// when it is an expression.
-		exact := "sf_search_tokens(" + quoteString(literal) + ")"
-		return c.out("CASE WHEN list_sort(list_distinct(", exact, ")) = list_sort([", strings.Join(alts, ", "), "]::VARCHAR[]) THEN ",
-			predicate, " ELSE list_has_all(regexp_extract_all(", hay, ", ", quoteString(searchWords), "), ", exact, ") END")
+	// Tokenize a computed search string once, even when it is volatile.
+	needle := c.out("sf_search_tokens(", c.arg(1), ")")
+	terms := needle
+	if len(texts) > 1 {
+		terms = raw("_sf_terms")
 	}
-	return predicate
+	predicate := anyColumn(func(text *node) *node {
+		hay := c.out("sf_search_tokens(", text, ")")
+		switch mode {
+		case "OR":
+			return c.out("list_has_any(", hay, ", ", terms, ")")
+		case "AND":
+			return c.out("list_has_all(", hay, ", ", terms, ")")
+		default:
+			return c.out("contains(' ' || array_to_string(", hay, ", ' ') || ' ', ' ' || array_to_string(", terms, ", ' ') || ' ')")
+		}
+	})
+	if terms != needle {
+		predicate = c.out("list_transform([", needle, "], lambda _sf_terms: ", predicate, ")[1]")
+	}
+	return predicate, nil
 }
 
-// Test the alphabet after lower(): some Unicode letters fold to ASCII. Only
-// a computed target needs a binding to keep volatile expressions single-use.
-// Leaving a column in the predicate lets DuckDB push it into the table scan.
-func searchMatches(c *call, hay *node, alts []string, all bool) *node {
+// Snowflake's DEFAULT_ANALYZER lists exactly these delimiters. The hyphen
+// comes last so it is literal in the RE2 character class as well.
+const searchDelimiters = " [];<>(){}|!,'\"*&?+/:=@.$%\\_\n\r\t-"
+
+var searchDelimiter = "[" + strings.NewReplacer("\n", "\\n", "\r", "\\r", "\t", "\\t").Replace(regexp.QuoteMeta(searchDelimiters)) + "]"
+
+func searchTokens(literal string) []string {
+	// Leave Unicode case folding to DuckDB: lower() can use different
+	// tables from Go. No non-ASCII character is a delimiter.
+	if !strings.ContainsFunc(literal, func(r rune) bool { return r > unicode.MaxASCII }) {
+		literal = strings.ToLower(literal)
+	}
+	return strings.FieldsFunc(literal, func(r rune) bool { return strings.ContainsRune(searchDelimiters, r) })
+}
+
+func searchMatches(c *call, text *node, tokens []string, all bool) *node {
+	if len(tokens) == 0 {
+		return c.out("constant_or_null(", strconv.FormatBool(all), ", ", text, ")")
+	}
+	hay := c.out("lower(", text, ")")
+	if !all {
+		return searchAlternatives(c, hay, tokens)
+	}
+	// AND needs one match per distinct term. Keep plain column filters
+	// available for pushdown and bind computed targets only once.
 	h := hay
-	// A scan filter can inline lower(CAST(...)) separately for each length.
-	// Bind just the matching rows' text while comparing byte and character counts.
-	isASCII := c.out("list_transform([", hay, "], lambda s: strlen(s) = length(s))[1]")
 	if !isColumnRef(c.args[0]) {
 		h = raw("_sf_hay")
-		isASCII = c.out("strlen(", h, ") = length(", h, ")")
 	}
-	var ascii, other *node
-	if all {
-		var a, u []any
-		for i := range alts {
-			if i > 0 {
-				a, u = append(a, " AND "), append(u, " AND ")
-			}
-			x, y := searchAlternatives(c, h, alts[i:i+1])
-			a, u = append(a, x), append(u, y)
+	seen := make(map[string]bool, len(tokens))
+	var parts []any
+	for _, token := range tokens {
+		if seen[token] {
+			continue
 		}
-		ascii, other = c.out(a...), c.out(u...)
-	} else {
-		ascii, other = searchAlternatives(c, h, alts)
+		seen[token] = true
+		if len(parts) > 0 {
+			parts = append(parts, " AND ")
+		}
+		parts = append(parts, searchAlternatives(c, h, []string{token}))
 	}
-	// Every Unicode delimiter is also an ASCII-pattern delimiter on lowered
-	// text. A miss is definitive on any row. A hit needs a Unicode boundary
-	// check only if the lowered text contains a multibyte character.
-	out := c.out("CASE WHEN NOT (", ascii, ") THEN false WHEN ", isASCII, " THEN true ELSE ", other, " END")
+	out := c.out(parts...)
 	if h != hay {
-		out = c.out("list_transform([", hay, "], lambda _sf_hay: ", out, ")[1]")
+		return c.out("list_transform([", hay, "], lambda _sf_hay: ", out, ")[1]")
 	}
-	return out
+	// A leading NOT or a following comparison applies to the entire call.
+	return c.out("(", out, ")")
 }
 
 // Spaces separate words and pipes separate alternatives. Neither occurs in
-// a token. Non-ASCII needles are constant SQL expressions so DuckDB can
-// tokenize them with its own Unicode tables at bind time.
-func searchAlternatives(c *call, h *node, alts []string) (ascii, other *node) {
-	phrases := alts[0]
-	if len(alts) > 1 {
-		phrases = "concat_ws('|', " + strings.Join(alts, ", ") + ")"
-	}
-	var words []string
-	for _, alt := range alts {
-		if alt[0] != '\'' {
-			words = nil
-			break
+// a token. The same small delimiter class works on ASCII and Unicode rows.
+func searchAlternatives(c *call, hay *node, tokens []string) *node {
+	seen := make(map[string]bool, len(tokens))
+	var alternatives []string
+	for _, phrase := range tokens {
+		if seen[phrase] {
+			continue
 		}
-		words = append(words, alt[1:len(alt)-1])
-	}
-	if words != nil {
-		phrases = quoteString(strings.Join(words, "|"))
-	}
-	large := len(phrases) > shortSearchBytes
-	var fallback *node
-	if large {
-		fallback = c.out("sf_search_contains(sf_search_normalize(", h, "), ", phrases, ")")
-	} else {
-		// Leave ordinary ASCII separators alone. Most are already present
-		// in list casts, and replacing each one costs a match and a copy.
-		const nonASCIISeparators = `[^\x00-\x7f` + searchCategories + `]+`
-		normalized := c.out("regexp_replace(", h, ", ", quoteString(nonASCIISeparators), ", ' ', 'g')")
-		fallback = c.out("regexp_matches(", normalized, ", ", searchPattern(words, phrases, searchNormalizedDelimiter), ")")
-	}
-	match := func(pattern string, nullable bool) *node {
-		if large {
-			pattern = "sf_search_checked(" + pattern + ")"
-			nullable = true
-		}
-		re := c.out("regexp_matches(", h, ", ", pattern, ")")
-		if nullable {
-			return c.out("CASE WHEN ", pattern, " IS NULL THEN ", fallback, " ELSE ", re, " END")
-		}
-		return re
-	}
-	ascii = match(searchPattern(words, phrases, searchASCIIDelimiter), false)
-	classes := 2 // the outer token boundaries
-	for _, phrase := range words {
+		seen[phrase] = true
 		if phrase == "" {
-			classes++ // tokenless text
-		}
-		classes += strings.Count(phrase, " ")
-	}
-	switch {
-	case words == nil:
-		// Guard the pattern itself: DuckDB binds constant regex arguments
-		// even inside an unused CASE branch.
-		u := "sf_search_bounded(" + searchPattern(nil, phrases, searchDelimiter) + ", " + strconv.Itoa(maxSearchUnicodeClasses) + ")"
-		other = match(u, true)
-	case classes > maxSearchUnicodeClasses:
-		other = fallback
-	default:
-		other = match(searchPattern(words, phrases, searchDelimiter), false)
-	}
-	return ascii, other
-}
-
-func searchPattern(words []string, phrases, delim string) string {
-	prefix, suffix := "(^|"+delim+")(", ")($|"+delim+")"
-	empty := "^" + delim + "*$"
-	if words == nil {
-		return "sf_search_pattern(" + phrases + ", " + quoteString(delim) + ")"
-	}
-	alternatives := make([]string, len(words))
-	for i, phrase := range words {
-		if phrase == "" {
-			alternatives[i] = empty
+			alternatives = append(alternatives, "^"+searchDelimiter+"*$")
 		} else {
-			alternatives[i] = strings.ReplaceAll(phrase, " ", delim+"+")
+			alternatives = append(alternatives, strings.ReplaceAll(regexp.QuoteMeta(phrase), " ", searchDelimiter+"+"))
 		}
 	}
-	return quoteString(prefix + strings.Join(alternatives, "|") + suffix)
+	re := "(^|" + searchDelimiter + ")(" + strings.Join(alternatives, "|") + ")($|" + searchDelimiter + ")"
+	pattern := "lower(" + quoteString(re) + ")"
+	// Very long phrases can exceed RE2's program limit. Check those
+	// patterns at bind time, falling back to literal normalized strings.
+	if len(re) > 4096 {
+		pattern = "sf_search_checked(" + pattern + ")"
+		return c.out("CASE WHEN ", pattern, " IS NULL THEN sf_search_contains(sf_search_normalize(", hay,
+			"), lower(", quoteString(strings.Join(tokens, "|")), ")) ELSE regexp_matches(", hay, ", ", pattern, ") END")
+	}
+	return c.out("regexp_matches(", hay, ", ", pattern, ")")
 }
 
 // randomFn translates RANDOM(), a random signed 64-bit integer.
@@ -2615,7 +2528,7 @@ func arrayConstructCompact(c *call) (*node, error) {
 		}
 		parts = append(parts, "to_json(", jsonArg(a), ")")
 	}
-	n := c.out(append(parts, "], lambda e: e IS NOT NULL AND CAST(e AS VARCHAR) <> 'null'))")...)
+	n := c.out(append(parts, "], lambda e: e IS NOT NULL))")...)
 	n.json = true
 	return n, nil
 }
@@ -2657,7 +2570,25 @@ func arrayContains(c *call) (*node, error) {
 			}), nil
 		}
 	}
-	return c.out("list_contains(", c.jsonList(1), ", to_json(", jsonArg(c.args[0]), "))"), nil
+	// A JSON serialization would collapse SQL NULL and JSON null. Use
+	// the constructor's elements directly while their validity is intact.
+	arr := readArg(c.args[1])
+	var values *node
+	if arr.elems != nil {
+		parts := []any{"["}
+		for i, e := range arr.elems {
+			if i > 0 {
+				parts = append(parts, ", ")
+			}
+			parts = append(parts, "to_json(", e, ")")
+		}
+		values = c.out(append(parts, "]")...)
+	} else if isColumnRef(c.args[1]) {
+		values = c.out("sf_array_elements(", c.arg(1), ")")
+	} else {
+		values = c.out("CAST(json_extract(CAST(", arr, " AS JSON), '$[*]') AS JSON[])")
+	}
+	return c.out("sf_array_contains(to_json(", jsonArg(c.args[0]), "), ", values, ")"), nil
 }
 
 // arrayPosition translates ARRAY_POSITION(value, array), counting from 0.
@@ -2759,12 +2690,17 @@ func arrayGenerateRange(c *call) (*node, error) {
 	return n, nil
 }
 
-// objectInsert translates OBJECT_INSERT(object, key, value).
+// objectInsert translates OBJECT_INSERT(object, key, value [, updateFlag]).
 func objectInsert(c *call) (*node, error) {
 	if err := c.argc(3, 4); err != nil {
 		return nil, err
 	}
-	n := c.out("json_merge_patch(CAST(", readArg(c.args[0]), " AS JSON), json_object(", c.arg(1), ", ", jsonArg(c.args[2]), "))")
+	update := raw("false")
+	if len(c.args) == 4 {
+		update = c.arg(3)
+	}
+	n := c.out("sf_object_insert(CAST(", readArg(c.args[0]), " AS JSON), CAST(", c.arg(1),
+		" AS VARCHAR), to_json(", jsonArg(c.args[2]), "), ", update, ")")
 	n.json = true
 	return n, nil
 }

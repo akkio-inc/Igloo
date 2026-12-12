@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -731,5 +732,51 @@ func TestStatementFlightsBounded(t *testing.T) {
 	s2.mu.Unlock()
 	if remaining != 0 || remainingBytes != 0 {
 		t.Errorf("oversized flight retained: %d entries, %d bytes", remaining, remainingBytes)
+	}
+}
+
+func TestRefreshWithinStatement(t *testing.T) {
+	for _, refreshAt := range []int{0, 1} {
+		t.Run(fmt.Sprintf("refresh row %d", refreshAt), func(t *testing.T) {
+			var calls atomic.Int64
+			f := newFake(t, func(fakeRequest) (int, any) {
+				return 200, openAIAnswer(fmt.Sprint(calls.Add(1)))
+			})
+			rt := testRuntime(t, f)
+			rows := completeRows("m", "same", "same")
+			if _, err := begin(t, rt).Complete(rows[:1], false); err != nil {
+				t.Fatal(err)
+			}
+			rows[refreshAt][2] = `{"refresh":true}`
+			s := begin(t, rt)
+			out, err := s.Complete(append(rows, rows[refreshAt]), false)
+			if err != nil || out[refreshAt] != "2" || out[2] != "2" || out[1-refreshAt] != "1" {
+				t.Fatalf("responses %v, error %v", out, err)
+			}
+			if sp := s.End(); sp.Calls != 1 || sp.CacheHits != 1 {
+				t.Fatalf("usage %+v", sp)
+			}
+			got, err := begin(t, rt).Complete(completeRows("m", "same"), false)
+			if err != nil || got[0] != "2" || calls.Load() != 2 {
+				t.Fatalf("persistent result %v, calls %d, error %v", got, calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestEmbeddingRefreshWithinStatement(t *testing.T) {
+	var requests atomic.Int64
+	f := embedFake(t, &requests)
+	rt := testRuntime(t, f, func(in *Integration) {
+		in.Models["embed"] = "fake-embed"
+		in.EmbeddingModel = "fake-embed"
+	})
+	rows := []row{{"embed", "x", "{}"}, {"embed", "x", `{"refresh":true}`}}
+	if _, err := begin(t, rt).Embed(rows[:1]); err != nil {
+		t.Fatal(err)
+	}
+	s := begin(t, rt)
+	if _, err := s.Embed(rows); err != nil || requests.Load() != 2 || s.End().CacheHits != 1 {
+		t.Fatalf("requests %d, usage %+v, error %v", requests.Load(), s.End(), err)
 	}
 }

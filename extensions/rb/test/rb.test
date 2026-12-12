@@ -408,3 +408,17 @@ Out of Memory Error
 
 statement ok
 RESET memory_limit
+
+# Wide zero-scale decimals use both halves of the HUGEINT in the fallback.
+query III
+WITH t AS (SELECT 1267650600228229401496703205376::DECIMAL(38,0) AS x)
+SELECT igloo_sf_div(x,x) = 1, igloo_sf_div(x,1) = power(2,100), igloo_sf_div(-x,1) = -power(2,100) FROM t
+----
+true	true	true
+
+query III
+WITH t AS (SELECT 1000000000000000000000000000000::DECIMAL(31,0) AS x,
+                  10000000000000000000000000000000000000::DECIMAL(38,0) AS y)
+SELECT igloo_sf_div(-x,x) = -1, igloo_sf_div(y,-y) = -1, igloo_sf_div(y, x) = 10000000 FROM t
+----
+true	true	true

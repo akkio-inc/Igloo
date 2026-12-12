@@ -215,6 +215,31 @@ func TestRegressionAlgorithms(t *testing.T) {
 	}
 }
 
+func TestClassifierRejectsNonFinitePredictions(t *testing.T) {
+	tbl := &Table{N: 2, Cols: []*TableCol{
+		{Name: "x", Type: TypeNumber, Num: []float64{1, math.Inf(1)}, Null: make([]bool, 2)},
+		{Name: "y", Type: TypeString, Str: []string{"a", "b"}, Null: make([]bool, 2)},
+	}}
+	// A zero coefficient times the infinite feature gives a NaN score.
+	l := &ml.Linear{Logistic: true, Terms: []ml.Term{{Feature: "x"}}, Coef: []float64{0}}
+	for _, classes := range [][]string{{"a", "b"}, {"a", "b", "c"}} {
+		s := &Supervised{Task: "classification", Target: "y", Features: []Feature{{Name: "x", Type: "number"}},
+			Classes: classes, Linear: []*ml.Linear{l}}
+		if len(classes) > 2 {
+			s.Linear = []*ml.Linear{l, l, l}
+		}
+		a := &Artifact{Class: ClassIglooClassifier, Supervised: s}
+		if _, err := a.EvaluateOn(tbl); !InputError(err) || !strings.Contains(err.Error(), "non-finite prediction") {
+			t.Errorf("%d classes: expected a non-finite prediction error, got %v", len(classes), err)
+		}
+	}
+
+	m := &ml.GBM{Objective: ml.Binary, Init: []float64{math.NaN()}}
+	if _, err := evaluateClassifier(m, &ml.Frame{N: 2}, []float64{0, 1}, 2); !InputError(err) || !strings.Contains(err.Error(), "non-finite prediction") {
+		t.Errorf("CLASSIFICATION: expected a non-finite prediction error, got %v", err)
+	}
+}
+
 func TestClassifierAlgorithms(t *testing.T) {
 	base := campaignTable(3000, 2)
 	for _, target := range []string{"converted", "tier"} {

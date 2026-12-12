@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/akkio-inc/igloo/internal/tsforecast/calendar"
 )
 
 // Frequency is a time series' step: a fixed duration, or a number of
@@ -158,7 +160,8 @@ func (f Frequency) index(start, t int64) int {
 // at is the timestamp of grid step k from start.
 func (f Frequency) at(start int64, k int) int64 {
 	if f.Months > 0 {
-		return time.UnixMicro(start).UTC().AddDate(0, k*f.Months, 0).UnixMicro()
+		a := time.UnixMicro(start).UTC()
+		return calendar.AddMonths(a, k*f.Months, calendar.MonthDay(a)).UnixMicro()
 	}
 	return start + int64(k)*f.Micros
 }

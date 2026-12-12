@@ -25,37 +25,44 @@ type linear struct {
 type weights struct {
 	t      *modelpack.Tensors
 	prefix string
-	err    error
+	err    *error // shared by the whole tree of block readers
 }
 
 func (w *weights) sub(prefix string) *weights {
-	return &weights{t: w.t, prefix: w.prefix + prefix}
+	return &weights{t: w.t, prefix: w.prefix + prefix, err: w.err}
 }
 
-func (w *weights) fail(err error) {
-	if w.err == nil {
-		w.err = err
+// fitsFloat32 checks both the element count and the allocation size.
+func fitsFloat32(dims ...int) bool {
+	size := 4
+	for _, d := range dims {
+		if d <= 0 || d > math.MaxInt/size {
+			return false
+		}
+		size *= d
 	}
+	return true
+}
+
+func (w *weights) read(name string, shape ...int) []float32 {
+	if *w.err != nil {
+		return nil
+	}
+	if !fitsFloat32(shape...) {
+		*w.err = fmt.Errorf("tensor %s%s has invalid dimensions %v", w.prefix, name, shape)
+		return nil
+	}
+	t, err := w.t.Get(w.prefix+name, shape...)
+	*w.err = err
+	return t.Data
 }
 
 // vec reads a vector of n values.
-func (w *weights) vec(name string, n int) []float32 {
-	t, err := w.t.Get(w.prefix+name, n)
-	if err != nil {
-		w.fail(err)
-		return make([]float32, n)
-	}
-	return t.Data
-}
+func (w *weights) vec(name string, n int) []float32 { return w.read(name, n) }
 
 // mat reads a matrix of rows×cols values.
 func (w *weights) mat(name string, rows, cols int) []float32 {
-	t, err := w.t.Get(w.prefix+name, rows, cols)
-	if err != nil {
-		w.fail(err)
-		return make([]float32, rows*cols)
-	}
-	return t.Data
+	return w.read(name, rows, cols)
 }
 
 // shape returns tensor name's shape, or nil.

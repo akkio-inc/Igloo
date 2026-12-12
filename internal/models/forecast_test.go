@@ -407,3 +407,34 @@ func TestDropOutliersKeepsObservations(t *testing.T) {
 		t.Errorf("normalize on empty observations: %+v", empty.st)
 	}
 }
+
+func TestMonthlyGridAnchors(t *testing.T) {
+	for _, year := range []int{2024, 2026} {
+		for _, day := range []int{29, 30, 31} {
+			start := time.Date(year, 1, day, 13, 45, 0, 6000, time.UTC).UnixMicro()
+			for _, months := range []int{1, 3, 12} {
+				f := Frequency{Months: months}
+				for k := -14; k <= 14; k++ {
+					m := time.January + time.Month(months*k)
+					want := time.Date(year, m, min(day, time.Date(year, m+1, 0, 0, 0, 0, 0, time.UTC).Day()), 13, 45, 0, 6000, time.UTC)
+					ts := f.at(start, k)
+					if ts != want.UnixMicro() || f.index(start, ts) != k || f.index(start, ts-1) != k-1 {
+						t.Fatalf("%d Jan %d step %d x %d months: got %v (index %d), want %v", year, day, k, months, time.UnixMicro(ts), f.index(start, ts), want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestMonthEndTrainingValues(t *testing.T) {
+	tbl := seriesTable([]seriesRow{{y: 1}, {y: 2}, {y: 3}, {y: 4}}, false, false)
+	g := gridInput{ts: tbl.Cols[0], target: tbl.Cols[1]}
+	for k, d := range []int{31, 28, 31, 30} {
+		g.ts.Micros[k] = time.Date(2026, time.January+time.Month(k), d, 0, 0, 0, 0, time.UTC).UnixMicro()
+	}
+	s, err := g.layout("", []int{0, 1, 2, 3}, Frequency{Months: 1}, g.ts.Micros[0], "MEAN", nil)
+	if err != nil || !slices.Equal(s.y, []float64{1, 2, 3, 4}) {
+		t.Fatalf("month-end training input %+v, err %v", s, err)
+	}
+}

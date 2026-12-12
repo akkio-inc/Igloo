@@ -902,11 +902,14 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 		}
 		return out, nil
 	}
-	parent := "json_extract(_sf_flatten_input._sf_this, _sf_flatten.path)"
-	cond := "json_type(_sf_flatten_input._sf_this) IN ('ARRAY', 'OBJECT') AND _sf_flatten.fullkey <> '$'"
+	// A displayed JSON path need not be unique (e.g. "a.b" and a.b).
+	// Join nodes within this document by ID, using fullkey only for display.
+	elements := "(WITH _sf_tree AS MATERIALIZED (SELECT * FROM json_tree(_sf_flatten_input._sf_this)) " +
+		"SELECT c.*, p.value AS _sf_parent, p.type AS _sf_kind FROM _sf_tree c JOIN _sf_tree p ON c.parent = p.id"
 	if mode != "BOTH" {
-		cond += " AND json_type(" + parent + ") = '" + mode + "'"
+		elements += " WHERE p.type = " + quoteString(mode)
 	}
+	elements += ") AS _sf_flatten"
 	rel := "regexp_replace(substring(_sf_flatten.fullkey, 2), '^\\.', '')"
 	path := rel
 	if prefix != "" {
@@ -914,17 +917,16 @@ func (t *translator) flattenTable(g *node, alias string, cols *node, wantThis, o
 	}
 	// The elements, in their order in the document; with OUTER, a row of
 	// NULLs when there are none.
-	elements := "(SELECT * FROM json_tree(_sf_flatten_input._sf_this) AS _sf_flatten WHERE " + cond + ") AS _sf_flatten"
 	if outer {
 		elements = " LEFT JOIN LATERAL " + elements + " ON true"
 	} else {
 		elements = ", LATERAL " + elements
 	}
 	sql := "LATERAL (SELECT CAST(NULL AS BIGINT) AS \"SEQ\", " +
-		"CASE WHEN json_type(" + parent + ") = 'OBJECT' THEN _sf_flatten.key END AS \"KEY\", " +
+		"CASE WHEN _sf_flatten._sf_kind = 'OBJECT' THEN _sf_flatten.key END AS \"KEY\", " +
 		"coalesce(" + path + ", '') AS \"PATH\", " +
-		"CASE WHEN json_type(" + parent + ") = 'ARRAY' THEN CAST(_sf_flatten.key AS BIGINT) END AS \"INDEX\", " +
-		"_sf_flatten.value AS \"VALUE\", " + parent + " AS \"THIS\" FROM (SELECT sf_json("
+		"CASE WHEN _sf_flatten._sf_kind = 'ARRAY' THEN CAST(_sf_flatten.key AS BIGINT) END AS \"INDEX\", " +
+		"_sf_flatten.value AS \"VALUE\", _sf_flatten._sf_parent AS \"THIS\" FROM (SELECT sf_json("
 	tail := ") AS _sf_this) AS _sf_flatten_input" + elements + " ORDER BY _sf_flatten.id)"
 	return seq(nil, raw(sql), in, raw(tail+aliasClause(alias, cols))), nil
 }
@@ -998,7 +1000,9 @@ func flattenUnnest(in *node, prefix, mode, alias string, cols *node, wantThis, o
 		list := seq(nil, in)
 		fold = &structFold{values: list, column: true}
 		lists = append(lists, raw("unnest("), list, raw(") AS _sf_value, CAST(NULL AS VARCHAR) AS _sf_key, CAST(NULL AS BIGINT) AS _sf_index"))
-	case in.elems != nil && prefix == "" && mode != "OBJECT":
+	case in.elems != nil && !wantThis && prefix == "" && mode != "OBJECT":
+		// With THIS the regular inputLists binding supplies both the
+		// elements and the original array without re-evaluating either.
 		key, path = "CAST(NULL AS VARCHAR)", "'[' || _sf_flatten._sf_index || ']'"
 		lists = append(lists, raw("unnest(["))
 		for k, e := range in.elems {
@@ -1009,10 +1013,6 @@ func flattenUnnest(in *node, prefix, mode, alias string, cols *node, wantThis, o
 		}
 		n := itoa(len(in.elems))
 		lists = append(lists, raw("]) AS _sf_value, unnest(range("+n+")) AS _sf_index"))
-		if wantThis {
-			this = "_sf_flatten._sf_this"
-			lists = append(lists, raw(", unnest(repeat(["), in, raw("], "+n+")) AS _sf_this"))
-		}
 	case field && prefix == "" && onlyValues:
 		// A key of objects flattened as structs (see flattenStructs), of
 		// which the statement reads only the elements.

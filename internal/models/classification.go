@@ -2,6 +2,7 @@ package models
 
 import (
 	"math"
+	"math/big"
 	"slices"
 	"sort"
 	"strconv"
@@ -112,6 +113,7 @@ func classLabels(t *Table, target string) (rows []int, y []float64, classes []st
 	type cls struct {
 		label string
 		num   float64
+		exact *big.Rat
 	}
 	seen := map[string]cls{}
 	for i := range t.N {
@@ -130,25 +132,33 @@ func classLabels(t *Table, target string) (rows []int, y []float64, classes []st
 			seen[l] = c
 		}
 	}
+	if len(seen) < 2 {
+		return nil, nil, nil, inputErr("the target %s needs at least two classes; it has %d", tc.Name, len(seen))
+	}
+	if len(seen) > MaxClasses {
+		return nil, nil, nil, inputErr("the target %s has %d classes; a classifier may have at most %d", tc.Name, len(seen), MaxClasses)
+	}
+	if len(seen) >= len(rows) {
+		return nil, nil, nil, inputErr("the target %s has as many classes as rows", tc.Name)
+	}
 	all := make([]cls, 0, len(seen))
 	for _, c := range seen {
+		// Distinct labels can compare equal as float64. Sort their exact
+		// values once per class, independent of map iteration order.
+		if tc.Type == TypeNumber && tc.Str != nil {
+			c.exact, _ = new(big.Rat).SetString(c.label)
+		}
 		all = append(all, c)
 	}
 	sort.Slice(all, func(i, j int) bool {
+		if all[i].exact != nil && all[j].exact != nil {
+			return all[i].exact.Cmp(all[j].exact) < 0
+		}
 		if tc.Type == TypeNumber || tc.Type == TypeTime {
 			return all[i].num < all[j].num
 		}
 		return all[i].label < all[j].label
 	})
-	if len(all) < 2 {
-		return nil, nil, nil, inputErr("the target %s needs at least two classes; it has %d", tc.Name, len(all))
-	}
-	if len(all) > MaxClasses {
-		return nil, nil, nil, inputErr("the target %s has %d classes; a classifier may have at most %d", tc.Name, len(all), MaxClasses)
-	}
-	if len(all) >= len(rows) {
-		return nil, nil, nil, inputErr("the target %s has as many classes as rows", tc.Name)
-	}
 	index := map[string]int{}
 	for k, c := range all {
 		index[c.label] = k
@@ -342,6 +352,17 @@ func importance(m *ml.GBM, f *ml.Frame) ([]float64, error) {
 	return imp, nil
 }
 
+// checkPredictions rejects invalid scores before they can affect the
+// predicted class, normalization or evaluation metrics.
+func checkPredictions(scores []float64) error {
+	for _, score := range scores {
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			return inputErr("the model produced a non-finite prediction; check the input features")
+		}
+	}
+	return nil
+}
+
 // probabilities returns each row's class probabilities, row i's of class
 // k at k*n+i.
 func probabilities(m *ml.GBM, f *ml.Frame, K int) ([]float64, error) {
@@ -349,15 +370,22 @@ func probabilities(m *ml.GBM, f *ml.Frame, K int) ([]float64, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkPredictions(p); err != nil {
+		return nil, err
+	}
 	if K > 2 {
 		return p, nil
 	}
-	n := f.N
+	return binaryProbabilities(p), nil
+}
+
+func binaryProbabilities(p []float64) []float64 {
+	n := len(p)
 	out := make([]float64, 2*n)
 	for i := range n {
 		out[i], out[n+i] = 1-p[i], p[i]
 	}
-	return out, nil
+	return out
 }
 
 func evaluateClassifier(m *ml.GBM, f *ml.Frame, y []float64, K int) (*ClassEval, error) {

@@ -367,6 +367,8 @@ func (d driverBatch) fetch(ctx context.Context) ([]arrow.Record, error) {
 	return *recs, nil
 }
 
+var errSFQueryTimeout = errors.New("Snowflake query timeout")
+
 // query runs q, which must be one SELECT, and returns its result once
 // Snowflake has computed it. Canceling ctx, or the query running longer
 // than timeout (zero for no limit), makes the driver abort the query on
@@ -378,9 +380,9 @@ func (cl *sfClient) query(ctx context.Context, q string, timeout time.Duration) 
 	if err != nil {
 		return nil, err
 	}
-	qctx, cancel := context.WithCancel(ctx)
+	qctx, cancel := context.WithCancelCause(ctx)
 	if timeout > 0 {
-		t := time.AfterFunc(timeout, cancel)
+		t := time.AfterFunc(timeout, func() { cancel(errSFQueryTimeout) })
 		defer t.Stop()
 	}
 	qctx = arrowbatches.WithTimestampOption(sf.WithHigherPrecision(arrowbatches.WithArrowBatches(qctx)), arrowbatches.UseOriginalTimestamp)
@@ -391,9 +393,10 @@ func (cl *sfClient) query(ctx context.Context, q string, timeout time.Duration) 
 		return err
 	})
 	if err != nil {
-		cancel()
+		timedOut := context.Cause(qctx) == errSFQueryTimeout
+		cancel(nil)
 		_ = conn.Close()
-		if ctx.Err() == nil && qctx.Err() != nil {
+		if timedOut {
 			return nil, fmt.Errorf("the query ran longer than query_timeout (%s) on Snowflake and was canceled there", timeout)
 		}
 		return nil, snowflakeError("query", err)
@@ -401,7 +404,7 @@ func (cl *sfClient) query(ctx context.Context, q string, timeout time.Duration) 
 	sfRows := rows.(sf.SnowflakeRows)
 	batches, err := arrowbatches.GetArrowBatches(sfRows)
 	if err != nil {
-		cancel()
+		cancel(nil)
 		_ = rows.Close()
 		_ = conn.Close()
 		return nil, snowflakeError("read the result", err)
@@ -411,7 +414,7 @@ func (cl *sfClient) query(ctx context.Context, q string, timeout time.Duration) 
 	res := &sfResult{queryID: sfRows.GetQueryID(), done: func() {
 		_ = rows.Close()
 		_ = conn.Close()
-		cancel()
+		cancel(nil)
 	}}
 	for _, b := range batches {
 		res.batches = append(res.batches, driverBatch{b})

@@ -36,7 +36,16 @@ type runCase struct {
 // session opens a DuckDB connection with the macros defined.
 func session(t testing.TB) *sql.Conn {
 	t.Helper()
-	db, err := sql.Open("duckdb", "")
+	return sessionFor(t, false)
+}
+
+func sessionFor(t testing.TB, native bool) *sql.Conn {
+	t.Helper()
+	dsn := ""
+	if native {
+		dsn = "?allow_unsigned_extensions=true"
+	}
+	db, err := sql.Open("duckdb", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +59,16 @@ func session(t testing.TB) *sql.Conn {
 	if _, err := conn.ExecContext(ctx, "SET TimeZone = 'UTC'"); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range Macros() {
+	if native {
+		rb := os.Getenv("IGLOO_TEST_RB_EXTENSION")
+		if rb == "" {
+			t.Skip("IGLOO_TEST_RB_EXTENSION is not set")
+		}
+		if _, err := conn.ExecContext(ctx, "LOAD "+quoteString(rb)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range MacrosFor(native) {
 		if _, err := conn.ExecContext(ctx, m); err != nil {
 			t.Fatalf("%v\n%s", err, m)
 		}
@@ -236,9 +254,19 @@ func TestSearchMatchesTokens(t *testing.T) {
 		}
 		return q
 	}
-	targets := []struct{ arg, text string }{
-		{"s", "CAST(s AS VARCHAR)"}, {"words", "CAST(words AS VARCHAR)"}, {"doc", "CAST(doc AS VARCHAR)"},
-		{"(s, tail)", "coalesce(CAST(s AS VARCHAR), '') || ' ' || coalesce(CAST(tail AS VARCHAR), '')"},
+	targets := []struct {
+		arg     string
+		columns []string
+	}{
+		{"s", []string{"s"}}, {"words", []string{"words"}}, {"doc", []string{"doc"}},
+		{"(s, tail)", []string{"s", "tail"}},
+	}
+	reference := func(columns []string, terms, mode string) string {
+		var predicates []string
+		for _, column := range columns {
+			predicates = append(predicates, tokenSearch("CAST("+column+" AS VARCHAR)", terms, mode))
+		}
+		return "(" + strings.Join(predicates, " OR ") + ")"
 	}
 	for _, target := range targets {
 		for _, mode := range []string{"OR", "AND", "PHRASE"} {
@@ -248,7 +276,7 @@ func TestSearchMatchesTokens(t *testing.T) {
 					"CAFÉ 東京", "東京", "café", "Ⅸ ½² ٣", "Σςσ", "İ ẞ", "𑼂 𞓰", "aꟋb", "Ɤ", "Ᲊ", "🫠", "l'été", "null"} {
 					lit := quoteString(term)
 					calls = append(calls, "SEARCH("+target.arg+", "+lit+", SEARCH_MODE => '"+mode+"')")
-					references = append(references, tokenSearch(target.text, lit, mode))
+					references = append(references, reference(target.columns, lit, mode))
 				}
 				const from = " FROM search_inputs ORDER BY id"
 				got := nativeRows(t, conn, "SELECT "+strings.Join(calls, ", ")+from)
@@ -259,8 +287,8 @@ func TestSearchMatchesTokens(t *testing.T) {
 						check(t, call, references[i])
 					}
 				}
-				q := check(t, "SEARCH("+target.arg+", tail, SEARCH_MODE => '"+mode+"')", tokenSearch(target.text, "tail", mode))
-				if strings.Count(q, "sf_search_tokens(") != 2 {
+				q := check(t, "SEARCH("+target.arg+", tail, SEARCH_MODE => '"+mode+"')", reference(target.columns, "tail", mode))
+				if strings.Count(q, "sf_search_tokens(") != 1+len(target.columns) {
 					t.Errorf("computed terms should still tokenize both arguments: %s", q)
 				}
 			})
@@ -269,7 +297,7 @@ func TestSearchMatchesTokens(t *testing.T) {
 	t.Run("disjunctions", func(t *testing.T) {
 		for _, target := range targets {
 			a, b, d := "SEARCH("+target.arg+", 'one two', SEARCH_MODE => 'PHRASE')", "SEARCH("+target.arg+", 'aꟋb')", "SEARCH("+target.arg+", 'one2')"
-			x, y, z := tokenSearch(target.text, "'one two'", "PHRASE"), tokenSearch(target.text, "'aꟋb'", "OR"), tokenSearch(target.text, "'one2'", "OR")
+			x, y, z := reference(target.columns, "'one two'", "PHRASE"), reference(target.columns, "'aꟋb'", "OR"), reference(target.columns, "'one2'", "OR")
 			for _, c := range []struct{ predicate, reference string }{
 				{a + " OR " + b + " OR " + d, x + " OR " + y + " OR " + z},
 				{"NOT (" + a + " OR (" + b + " OR " + d + "))", "NOT (" + x + " OR (" + y + " OR " + z + "))"},
@@ -302,15 +330,15 @@ func TestSearchMatchesTokens(t *testing.T) {
 	})
 }
 
-// Each sequence counts evaluations of one target expression. Both target
-// parts contribute to the PHRASE match across their column boundary.
+// Each sequence counts evaluations of one target expression. Terms split
+// between columns can satisfy OR alone.
 func TestSearchEvaluatesTargetOnce(t *testing.T) {
 	conn := session(t)
 	const tail = "amber clay fern moss oak pine reed sage elm ash birch cedar maple willow"
 	for _, mode := range []string{"OR", "AND", "PHRASE"} {
 		for _, c := range []struct{ name, head, needle string }{
 			{"ASCII", "iris kite", "iris kite"},
-			{"Unicode target", "—İris/Kite", "iris kite"},
+			{"Unicode target", "!İris/Kite", "iris kite"},
 			{"Unicode literal", "iris kite", "İris Kite"},
 			{"Unicode token tables", "aꟋb", "aꟋb"},
 		} {
@@ -325,7 +353,7 @@ func TestSearchEvaluatesTargetOnce(t *testing.T) {
 				scalar := once("scalar_reads", c.head+" "+tail)
 				tuple := "(" + once("left_reads", c.head) + ", " + once("right_reads", tail) + ")"
 				args := ", " + quoteString(c.needle+" "+tail) + ", SEARCH_MODE => '" + mode + "')"
-				run(t, conn, runCase{sql: "SELECT SEARCH(" + scalar + args + ", SEARCH(" + tuple + args, want: []string{"true|true"}})
+				run(t, conn, runCase{sql: "SELECT SEARCH(" + scalar + args + ", SEARCH(" + tuple + args, want: []string{fmt.Sprintf("true|%t", mode == "OR")}})
 				run(t, conn, runCase{sql: "SELECT currval('scalar_reads'), currval('left_reads'), currval('right_reads')", want: []string{"1|1|1"}})
 			})
 		}
@@ -464,20 +492,19 @@ func TestSearchScanFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		name      string
-		terms     []string
-		normalize bool
-		joined    []string
-		wantIDs   string
+		name    string
+		terms   []string
+		joined  []string
+		wantIDs string
 	}{
 		// In addition to the two outer word boundaries, each inter-word
 		// separator contributes one delimiter class to the combined regex.
-		{"four classes", []string{"iris kite amber"}, false, nil, "1\n2\n6"},
-		{"five classes", []string{"iris kite amber clay"}, true, nil, "1\n2"},
-		{"four folded classes", []string{"İris Kite amber"}, false, nil, "1\n2\n6"},
-		{"five folded classes", []string{"İris Kite amber clay"}, true, nil, "1\n2"},
-		{"three alternatives", []string{"iris kite amber clay fern moss", "reed sage elm ash willow", "blue boats near the stone bridge"}, true, []string{"moss|reed", "willow|blue"}, "1\n2\n3\n5"},
-		{"mixed alternatives", []string{"iris kite amber clay fern moss", "東京 sage elm ash willow", "blue boats near the stone bridge"}, true, []string{"moss|東京", "willow|blue"}, "1\n2\n4\n5"},
+		{"four classes", []string{"iris kite amber"}, nil, "1\n2\n6"},
+		{"five classes", []string{"iris kite amber clay"}, nil, "1\n2"},
+		{"four folded classes", []string{"İris Kite amber"}, nil, "1\n2\n6"},
+		{"five folded classes", []string{"İris Kite amber clay"}, nil, "1\n2"},
+		{"three alternatives", []string{"iris kite amber clay fern moss", "reed sage elm ash willow", "blue boats near the stone bridge"}, []string{"moss|reed", "willow|blue"}, "1\n2\n3\n5"},
+		{"mixed alternatives", []string{"iris kite amber clay fern moss", "東京 sage elm ash willow", "blue boats near the stone bridge"}, []string{"moss|東京", "willow|blue"}, "1\n2\n4\n5"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			predicate, _ := searchPhraseDisjunction(c.terms)
@@ -508,11 +535,8 @@ func TestSearchScanFilter(t *testing.T) {
 					filters = string(op.Extra.Filters)
 				}
 			}
-			if !strings.Contains(filters, "[^a-z0-9]") || !strings.Contains(filters, "CASE") {
-				t.Fatalf("missing guarded ASCII match on the table scan:\n%s", plan)
-			}
-			if normalized := strings.Contains(filters, "regexp_replace"); normalized != c.normalize {
-				t.Errorf("scan normalizes Unicode delimiters = %t, want %t:\n%s", normalized, c.normalize, filters)
+			if !strings.Contains(filters, "regexp_matches") || strings.Contains(filters, "regexp_replace") {
+				t.Fatalf("expected a single delimiter pattern on the table scan:\n%s", plan)
 			}
 			for _, joined := range c.joined {
 				if !strings.Contains(filters, joined) {
@@ -913,7 +937,20 @@ func TestArrayContainsMatchesJSON(t *testing.T) {
 			{"parse_json('null')", "'null'::JSON", 0}, {`parse_json('{"k":1}')`, `'{"k":1}'::JSON`, 0},
 			{"array_construct(1,2)", "json_array(1, 2)", 0},
 		} {
-			check(call(tc.needle), old(tc.duck), tc.singles, 0)
+			reference := old(tc.duck)
+			switch tc.needle {
+			case "NULL::VARIANT":
+				reference = "NULL"
+				if col == "items" {
+					reference = "CASE WHEN id IN (1, 5) THEN true END"
+				}
+			case "parse_json('null')":
+				reference = "CASE WHEN id <> 3 THEN id IN (1, 5) END"
+				if col == "items" {
+					reference = "CASE WHEN id <> 3 THEN false END"
+				}
+			}
+			check(call(tc.needle), reference, tc.singles, 0)
 		}
 		// Each alternative in the reference is an independent lookup. These
 		// include NULL results, tighter-binding operators and nested ORs.
@@ -953,7 +990,7 @@ func TestArrayContainsMatchesJSON(t *testing.T) {
 		sql: `SELECT array_contains('red'::variant, array_construct(1, true, 'red', null)),
 			array_contains('3', array_construct(3)), array_contains('true', array_construct(true)),
 			array_contains('missing', NULL), array_contains(NULL::variant, array_construct('x', NULL))`,
-		want: []string{"true|false|false|NULL|NULL"},
+		want: []string{"true|false|false|NULL|true"},
 	})
 	for _, expr := range []string{
 		"array_contains('red', items) OR array_contains('blue', doc)",
@@ -1003,5 +1040,64 @@ func TestAssignedColumnsLoseTheirTable(t *testing.T) {
 	}
 	if ver != 20 || size != 6 {
 		t.Errorf("got ver %d size %d, want 20 and 6", ver, size)
+	}
+}
+
+func TestArrayContainsNullKinds(t *testing.T) {
+	conn := session(t)
+	for _, tc := range []struct{ array, want string }{
+		{"array_construct('x', NULL)", "true|false"},
+		{"array_construct('x', parse_json('null'))", "NULL|true"},
+		{"array_construct_compact(NULL, parse_json('null'))", "NULL|true"},
+		{"array_construct(NULL, parse_json('null'))", "true|true"},
+		{"[NULL, parse_json('null')]", "true|true"},
+		{"array_construct('x')", "NULL|false"},
+		{"array_construct()", "NULL|false"},
+		{"parse_json('[null]')", "NULL|true"},
+		{"NULL", "NULL|NULL"},
+	} {
+		run(t, conn, runCase{sql: "SELECT array_contains(NULL::variant, " + tc.array +
+			"), array_contains(parse_json('null'), " + tc.array + ")", want: []string{tc.want}})
+	}
+}
+
+func TestSearchColumnBoundaries(t *testing.T) {
+	conn := session(t)
+	run(t, conn, runCase{sql: `SELECT SEARCH((a,b), 'red blue', SEARCH_MODE => 'AND'),
+		SEARCH((a,b), 'red blue', SEARCH_MODE => 'PHRASE'),
+		SEARCH((a,b), 'red blue', SEARCH_MODE => 'OR'),
+		SEARCH((a,b), q, SEARCH_MODE => 'AND'), SEARCH((a,b), q, SEARCH_MODE => 'PHRASE')
+		FROM (VALUES (1,'red','blue','red blue'), (2,'x','red-blue','red blue')) t(i,a,b,q) ORDER BY i`,
+		want: []string{"false|false|true|false|false", "true|true|true|true|true"}})
+	run(t, conn, runCase{sql: `SELECT NOT SEARCH(a, 'red blue', SEARCH_MODE => 'AND')
+		FROM (SELECT 'red' AS a)`, want: []string{"true"}})
+	if _, err := conn.ExecContext(t.Context(), "CREATE SEQUENCE term_reads"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, conn, runCase{sql: `SELECT SEARCH(('red','1'), nextval('term_reads')::string)`, want: []string{"true"}})
+	run(t, conn, runCase{sql: "SELECT currval('term_reads')", want: []string{"1"}})
+}
+
+func TestSearchDefaultAnalyzer(t *testing.T) {
+	// Independent code points from Snowflake's DEFAULT_ANALYZER table.
+	conn := session(t)
+	run(t, conn, runCase{sql: `SELECT i FROM (
+		SELECT i, SEARCH(s, 'red') AS lit, SEARCH(s, needle) AS computed,
+			i IN (9,10,13,32,33,34,36,37,38,39,40,41,42,43,44,45,46,47,58,59,60,61,62,63,64,91,92,93,95,123,124,125) AS expected
+		FROM (SELECT i, 'red' || chr(i::int) || 'blue' AS s, 'red' AS needle FROM range(128) t(i)))
+		WHERE lit IS DISTINCT FROM expected OR computed IS DISTINCT FROM expected`})
+	run(t, conn, runCase{sql: `SELECT SEARCH('red~blue','red'), SEARCH('red#blue','red'),
+		SEARCH('red—blue','red'), SEARCH('red　blue','red'), SEARCH('red^blue','red^blue'),
+		SEARCH('紅—藍','紅'), SEARCH('紅/藍','紅'), SEARCH('a^','a^') OR SEARCH('a^', '---')`,
+		want: []string{"false|false|false|false|true|false|true|true"}})
+}
+
+func TestWideNumberDivision(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+			conn := sessionFor(t, native)
+			run(t, conn, runCase{sql: `WITH t AS (SELECT 1267650600228229401496703205376::NUMBER(38,0) AS x)
+				SELECT x / x = 1, x / 1 = power(2,100), -x / x = -1 FROM t`, want: []string{"true|true|true"}})
+		})
 	}
 }

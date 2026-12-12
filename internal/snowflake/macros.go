@@ -116,14 +116,8 @@ var macros = []string{
 		ELSE pos + length(array_to_string(list_slice(regexp_split_to_array(substring(s, pos), p), 1, occ), ''))
 			+ length(array_to_string(list_slice(regexp_extract_all(substring(s, pos), p), 1, occ - 1), ''))
 			+ CASE WHEN opt = 1 THEN length(regexp_extract_all(substring(s, pos), p)[occ]) ELSE 0 END END`,
-	// SEARCH's tokens: runs of letters and digits, in lower case.
-	`CREATE OR REPLACE TEMP MACRO sf_search_tokens(s) AS list_filter(regexp_split_to_array(lower(s), '` + searchDelimiter + `+'), lambda t: t <> '')`,
-	// Patterns for non-ASCII needles are folded after DuckDB tokenizes the literal.
-	`CREATE OR REPLACE TEMP MACRO sf_search_pattern(phrases, d) AS '(^|' || d || ')(' ||
-		array_to_string(list_transform(string_split(phrases, '|'), lambda p: CASE WHEN p = '' THEN '^' || d || '*$'
-			ELSE replace(p, ' ', d || '+') END), '|') || ')($|' || d || ')'`,
-	`CREATE OR REPLACE TEMP MACRO sf_search_bounded(p, class_limit) AS
-		CASE WHEN len(string_split(p, '` + searchDelimiter + `')) - 1 <= class_limit THEN p END`,
+	// Use the literal SEARCH translator's delimiter class for computed terms.
+	`CREATE OR REPLACE TEMP MACRO sf_search_tokens(s) AS list_filter(regexp_split_to_array(lower(s), ` + quoteString(searchDelimiter+"+") + `), lambda t: t <> '')`,
 	// TRY on a lambda parameter can catch a compilation failure. With a
 	// constant regexp argument, DuckDB would report the error during binding.
 	`CREATE OR REPLACE TEMP MACRO sf_search_checked(pattern) AS
@@ -131,7 +125,7 @@ var macros = []string{
 	// Collapse delimiters once, padding both ends for whole-token matching.
 	// Only tokenless input has two adjacent spaces.
 	`CREATE OR REPLACE TEMP MACRO sf_search_normalize(hay) AS
-		' ' || trim(regexp_replace(hay, '` + searchDelimiter + `+', ' ', 'g'), ' ') || ' '`,
+		' ' || trim(regexp_replace(hay, ` + quoteString(searchDelimiter+"+") + `, ' ', 'g'), ' ') || ' '`,
 	`CREATE OR REPLACE TEMP MACRO sf_search_contains(hay, phrases) AS list_transform([hay],
 		lambda h: CASE WHEN h IS NOT NULL THEN len(list_filter(string_split(phrases, '|'),
 			lambda p: contains(h, ' ' || p || ' '))) > 0 END)[1]`,
@@ -187,6 +181,22 @@ var macros = []string{
 		WHEN typeof(x) = 'VARCHAR[]' THEN sf_strings_json(CAST(x AS VARCHAR[]))
 		WHEN typeof(x) = 'MAP(VARCHAR, VARCHAR)' THEN sf_map_json(CAST(x AS MAP(VARCHAR, VARCHAR)))
 		ELSE CAST(x AS JSON) END`,
+	// map_concat overrides a whole entry, including a nested object or
+	// JSON null. Bind arguments once before checking the key or updating.
+	`CREATE OR REPLACE TEMP MACRO sf_object_insert(obj, k, v, upd) AS list_transform(
+		[{'m': CAST(obj AS MAP(VARCHAR, JSON)), 'k': k, 'v': v, 'upd': upd}], lambda e: CASE
+			WHEN e.m IS NULL OR e.k IS NULL OR e.v IS NULL THEN to_json(e.m)
+			WHEN NOT coalesce(e.upd, false) AND map_contains(e.m, e.k) THEN error('Duplicate field key: ' || e.k)
+			ELSE to_json(map_concat(e.m, map([e.k], [e.v]))) END)[1]`,
+	// json_extract preserves JSON null where casting JSON to a list makes
+	// SQL NULL. Native lists already carry SQL nulls in their validity mask.
+	`CREATE OR REPLACE TEMP MACRO sf_array_elements(x) AS CASE
+		WHEN typeof(x) = 'VARCHAR[]' THEN list_transform(CAST(x AS VARCHAR[]), lambda e: sf_text_json(e))
+		WHEN ends_with(typeof(x), '[]') THEN CAST(x AS JSON[])
+		ELSE json_extract(CAST(x AS JSON), '$[*]') END`,
+	`CREATE OR REPLACE TEMP MACRO sf_array_contains(v, a) AS list_transform([{'v': v, 'a': a}],
+		lambda e: CASE WHEN e.v IS NULL AND list_position(e.a, NULL) IS NOT NULL THEN true
+		ELSE list_contains(e.a, e.v) END)[1]`,
 	// A string literal that cannot encode an object or array (see sf_semi_text)
 	// matches a VARCHAR[] element exactly as stored. DuckDB folds the type
 	// check at bind time. Other arrays compare JSON values as in ARRAY_POSITION.
@@ -347,6 +357,7 @@ var macros = []string{
 			((2 * abs(CAST(a AS BIGINT)) * 1000000 + abs(CAST(b AS BIGINT))) // (2 * abs(CAST(b AS BIGINT)))) AS DOUBLE) / 1000000
 		WHEN abs(a) < 1000000000000000000000000000000 AND abs(b) < 10000000000000000000000000000000000000 THEN CAST(sign(a) * sign(b) *
 			((2 * abs(CAST(a AS HUGEINT)) * 1000000 + abs(CAST(b AS HUGEINT))) // (2 * abs(CAST(b AS HUGEINT)))) AS DOUBLE) / 1000000
+		WHEN abs(b) = 1 THEN q
 		ELSE round(q * (1 + 1e-15), 6) END`,
 	// A decimal side: the DOUBLE quotient, moved away from zero by more
 	// than its own error (a few units in the last place) and rounded, which

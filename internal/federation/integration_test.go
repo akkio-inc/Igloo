@@ -274,6 +274,52 @@ func (f *forwarder) restart(t *testing.T) {
 	go f.serve()
 }
 
+func TestRefreshDuringSync(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	if err := store.Create(ctx, New("remote", Iceberg)); err != nil {
+		t.Fatal(err)
+	}
+	conns, err := store.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := conns[0]
+	log := slog.New(slog.DiscardHandler)
+	m := NewManager(store, Options{}, log)
+	p, err := newIcebergProxy(c, "", m.locs, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.attached[c.Name] = &attachment{conn: c, ep: p}
+
+	// Refresh can decide that Iceberg needs a restart using only the
+	// attachment, even as Sync replaces the connection's settings.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			var invalid *InvalidError
+			if err := m.Refresh(ctx, "remote"); !errors.As(err, &invalid) {
+				t.Errorf("refresh: got %v, want restart required", err)
+				return
+			}
+		}
+	})
+	defer wg.Wait()
+	for range 100 {
+		c.QueryTimeout += time.Second
+		if err := store.Update(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.settings().QueryTimeout != c.QueryTimeout {
+		t.Error("the proxy did not receive the last update")
+	}
+}
+
 func TestPostgresConnection(t *testing.T) {
 	installExtensions(t)
 	pg := parseRemote(t, "IGLOO_TEST_DATABASE_URL")

@@ -43,7 +43,7 @@ enum class DivideMode : uint8_t {
 struct DivideData : public FunctionData {
 	DivideMode mode = DivideMode::PLAIN_DOUBLE;
 	int32_t digits = 0;
-	//! whether each operand was a HUGEINT, which converts to DOUBLE as DuckDB converts a HUGEINT
+	//! HUGEINT and wide DECIMAL both store the full 128 bits.
 	bool huge_left = false, huge_right = false;
 
 	unique_ptr<FunctionData> Copy() const override {
@@ -113,8 +113,8 @@ static unique_ptr<FunctionData> BindDivide(ClientContext &, ScalarFunction &boun
 		operand = single ? LogicalType::FLOAT : LogicalType::DOUBLE;
 	} else if (s1 == 0 && s2 == 0) {
 		data->mode = DivideMode::INTEGERS;
-		data->huge_left = a.id() == LogicalTypeId::HUGEINT;
-		data->huge_right = b.id() == LogicalTypeId::HUGEINT;
+		data->huge_left = a.InternalType() == PhysicalType::INT128;
+		data->huge_right = b.InternalType() == PhysicalType::INT128;
 		operand = LogicalType::HUGEINT;
 	} else {
 		data->mode = DivideMode::SCALED;
@@ -181,7 +181,8 @@ static double DivideIntegers(hugeint_t a_p, hugeint_t b_p, const DivideData &dat
 	// DuckDB's / casts each operand to DOUBLE from its own type; a narrower one fits in a BIGINT
 	const double x = data.huge_left ? HugeToDouble(a_p) : double(static_cast<int64_t>(a));
 	const double y = data.huge_right ? HugeToDouble(b_p) : double(static_cast<int64_t>(b));
-	return Round(x / y * NUDGE, 6);
+	// Division by a unit needs no rounding. Nudging a large exact quotient costs several ULPs.
+	return abs_b == 1 ? x / y : Round(x / y * NUDGE, 6);
 }
 
 static void Divide(DataChunk &args, ExpressionState &state, Vector &result) {

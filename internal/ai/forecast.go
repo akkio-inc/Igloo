@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/akkio-inc/igloo/internal/tsforecast/calendar"
 )
 
 // Hosted time series models: forecasts from a provider's model, with an
@@ -39,7 +41,7 @@ type Step struct {
 // At is the time k steps after start.
 func (s Step) At(start time.Time, k int) time.Time {
 	if s.Months > 0 {
-		return start.AddDate(0, s.Months*k, 0)
+		return calendar.AddMonths(start, s.Months*k, calendar.MonthDay(start))
 	}
 	return start.Add(time.Duration(s.Micros*int64(k)) * time.Microsecond)
 }
@@ -85,6 +87,18 @@ func (s Step) Pandas(start time.Time) string {
 type ForecastSeries struct {
 	Values []float64 `json:"values"`
 	Start  time.Time `json:"start"`
+	// MonthDay keeps the original day when a window starts in a short
+	// month. Zero derives it from Start.
+	MonthDay int `json:"month_day,omitempty"`
+}
+
+// At preserves the original calendar anchor after a context window has
+// moved Start into a shorter month.
+func (s ForecastSeries) At(step Step, k int) time.Time {
+	if step.Months > 0 && s.MonthDay != 0 {
+		return calendar.AddMonths(s.Start, k*step.Months, s.MonthDay)
+	}
+	return step.At(s.Start, k)
 }
 
 // ForecastRequest asks a hosted model for forecasts of several series.
@@ -226,15 +240,28 @@ func (s *Statement) Forecast(model string, series []ForecastSeries, horizon int,
 	}
 	slices.Sort(levels)
 	levels = slices.Compact(levels)
-	calls := make([]*call, len(series))
-	for i, sr := range series {
-		calls[i] = &call{
-			key: cacheKey(ForecastFunction, b.in.cacheScope(), provider, strconv.Itoa(horizon), canonical(step), canonical(levels),
-				strconv.FormatFloat(interval, 'g', -1, 64), sr.Start.UTC().Format(time.RFC3339Nano), valuesKey(sr.Values)),
-			fn: ForecastFunction, b: b, model: provider, refresh: refresh,
-			// Tokens, as Nixtla counts them: a value each.
-			estimate: Usage{InputTokens: int64(len(sr.Values)), OutputTokens: int64(horizon * max(len(levels), 1))},
-			payload:  sr,
+	// Partition before reserving provider calls, so caps and usage count
+	// each BigQuery request and the key describes exactly what gets sent.
+	batches := [][]ForecastSeries{series}
+	if b.in.Provider == ProviderBigQuery {
+		batches = bigQueryBatches(series, step)
+	}
+	calls := make([]*call, 0, len(series))
+	for group, inputs := range batches {
+		for _, sr := range inputs {
+			start := sr.Start.UTC().Format(time.RFC3339Nano)
+			if b.in.Provider == ProviderBigQuery {
+				// Older cache entries could contain batch-dependent histories.
+				start = "bq2/" + strconv.Itoa(sr.MonthDay) + "/" + start
+			}
+			calls = append(calls, &call{
+				key: cacheKey(ForecastFunction, b.in.cacheScope(), provider, strconv.Itoa(horizon), canonical(step), canonical(levels),
+					strconv.FormatFloat(interval, 'g', -1, 64), start, valuesKey(sr.Values)),
+				fn: ForecastFunction, b: b, model: provider, refresh: refresh, group: strconv.Itoa(group),
+				// Tokens, as Nixtla counts them: a value each.
+				estimate: Usage{InputTokens: int64(len(sr.Values)), OutputTokens: int64(horizon * max(len(levels), 1))},
+				payload:  sr,
+			})
 		}
 	}
 	batch := func(ctx context.Context, cs []*call) ([][]byte, Usage, error) {

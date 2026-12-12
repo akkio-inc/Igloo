@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -451,6 +453,110 @@ func TestPostgresCancelRequestNamesItsSession(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Error("the statement whose scan was canceled did not return")
+	}
+}
+
+// copyGate splits the gateway's buffered reply to a one-row COPY so the
+// extension has to wait for a final result, even after receiving CopyDone.
+type copyGate struct {
+	net.Listener
+	through       []byte
+	sent, release chan struct{}
+}
+
+func (g *copyGate) Accept() (net.Conn, error) {
+	conn, err := g.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &copyGateConn{conn, g}, nil
+}
+
+type copyGateConn struct {
+	net.Conn
+	gate *copyGate
+}
+
+func (c *copyGateConn) Write(b []byte) (int, error) {
+	g := c.gate
+	i := bytes.Index(b, g.through)
+	if i < 0 {
+		return c.Conn.Write(b)
+	}
+	n, err := c.Conn.Write(b[:i+len(g.through)])
+	if err != nil {
+		return n, err
+	}
+	select {
+	case g.sent <- struct{}{}:
+		<-g.release
+	case <-g.release:
+	}
+	m, err := c.Conn.Write(b[n:])
+	return n + m, err
+}
+
+func TestPostgresCancelAfterCopyDone(t *testing.T) {
+	ownPostgres(t)
+	done, _ := (&pgproto3.CopyDone{}).Encode(nil)
+	complete, _ := (&pgproto3.CommandComplete{CommandTag: []byte("COPY 1")}).Encode(done)
+	for _, tc := range []struct {
+		waitingFor string
+		through    []byte
+	}{
+		{"CommandComplete", done},
+		{"ReadyForQuery", complete},
+	} {
+		t.Run(tc.waitingFor, func(t *testing.T) {
+			listen := listenAny
+			t.Cleanup(func() { listenAny = listen })
+			sent, release := make(chan struct{}), make(chan struct{})
+			listenAny = func() (net.Listener, error) {
+				ln, err := listen()
+				if err != nil {
+					return nil, err
+				}
+				return &copyGate{ln, tc.through, sent, release}, nil
+			}
+			fake := &fakeSnowflake{cat: testCatalog(t)}
+			fake.batches = func(context.Context, string) ([]sfBatch, error) {
+				return []sfBatch{fakeBatch{countRecord(1)}}, nil
+			}
+			conn := connect(t, startSnowflake(t, fake))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const sql = "SELECT count(*) FROM sf.tpch.t1"
+			result := startOn(t, ctx, conn, sql)
+			// Release the gate before startOn waits for the query on failure.
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			select {
+			case <-sent:
+			case r := <-result:
+				t.Fatalf("query returned before the gate: %q, %v", r.got, r.err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the server did not reach CopyDone")
+			}
+			// Give libpq time to consume the bytes already sent.
+			select {
+			case r := <-result:
+				t.Fatalf("query returned before %s: %q, %v", tc.waitingFor, r.got, r.err)
+			case <-time.After(150 * time.Millisecond):
+			}
+			cancel()
+			select {
+			case r := <-result:
+				if !errors.Is(r.err, context.Canceled) {
+					t.Fatalf("canceled query returned %q, %v, want context cancellation", r.got, r.err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("cancellation stalled waiting for %s", tc.waitingFor)
+			}
+			unblock()
+			if got, err := queryOn(t.Context(), conn, sql); err != nil || got != "1" {
+				t.Fatalf("next query returned %q, %v, want 1", got, err)
+			}
+		})
 	}
 }
 
