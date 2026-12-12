@@ -47,7 +47,6 @@ import (
 	"github.com/akkio-inc/igloo/internal/distributed"
 	"github.com/akkio-inc/igloo/internal/engine"
 	"github.com/akkio-inc/igloo/internal/erasure"
-	"github.com/akkio-inc/igloo/internal/flightsql"
 	"github.com/akkio-inc/igloo/internal/iddomain"
 	"github.com/akkio-inc/igloo/internal/logwriter"
 	"github.com/akkio-inc/igloo/internal/maintenance"
@@ -129,7 +128,7 @@ func main() {
 	}
 }
 
-func serve() error {
+func serve() (result error) {
 	cfg, err := config.Load(os.LookupEnv)
 	if err != nil {
 		return err
@@ -181,14 +180,14 @@ func serve() error {
 			"catalog", cfg.Catalog.URI)
 	}
 
-	// One for each server and the sharing proxy.
-	errc := make(chan error, 8)
+	frontends := newServers()
 	var proxy *sharing.Proxy
 	if sharingPossible(cfg) {
-		if proxy, err = startSharingProxy(&cfg, errc, log); err != nil {
+		var stopProxy func()
+		if proxy, stopProxy, err = frontends.startSharingProxy(&cfg, log); err != nil {
 			return err
 		}
-		defer proxy.Close() //nolint:errcheck
+		defer stopProxy()
 	}
 
 	fed, closeFederation, err := openFederation(startCtx, cfg, users, log)
@@ -211,7 +210,8 @@ func serve() error {
 	memory := limitMemory(eng.MemoryLimit(startCtx), log)
 	if fed != nil {
 		fed.SetConnect(eng.Connect)
-		go fed.Run(ctx)
+		// Active queries still need the attached connections while draining.
+		defer runBackground(context.WithoutCancel(ctx), fed.Run)()
 	}
 
 	var (
@@ -229,7 +229,7 @@ func serve() error {
 			return err
 		}
 		defer objects.Close() //nolint:errcheck
-		go objects.Run(ctx)
+		defer runBackground(ctx, objects.Run)()
 		if cloneStore, err = openCloneStore(startCtx, cfg); err != nil {
 			return err
 		}
@@ -290,23 +290,12 @@ func serve() error {
 	// The history is written in the background until the server has shut
 	// down, then flushed.
 	var history *audit.Log
-	historyDone := make(chan struct{})
-	historyCtx, stopHistory := context.WithCancel(context.Background())
 	if historyStore != nil {
 		history = audit.New(historyStore, audit.Options{Retention: cfg.Audit.Retention, Metrics: audit.NewMetrics(reg),
 			Pool: cfg.Pool, PricePerHour: cfg.PricePerHour}, log)
 		eng.SetHistory(history, pgwire.HistoryViewer)
-		go func() {
-			defer close(historyDone)
-			history.Run(historyCtx)
-		}()
-	} else {
-		close(historyDone)
+		defer runBackground(context.Background(), history.Run)()
 	}
-	defer func() {
-		stopHistory()
-		<-historyDone
-	}()
 
 	var lineage pgwire.LineageSink
 	if cfg.OpenLineage.URL != "" {
@@ -320,9 +309,7 @@ func serve() error {
 			log.Warn("IGLOO_OPENLINEAGE_URL has no effect without the query history (IGLOO_AUDIT=false)")
 		}
 		// Events are sent until the server has shut down.
-		lineageCtx, stopLineage := context.WithCancel(context.Background())
-		defer stopLineage()
-		go ol.Run(lineageCtx)
+		defer runBackground(context.Background(), ol.Run)()
 		lineage = ol
 	}
 
@@ -334,17 +321,8 @@ func serve() error {
 		if err != nil {
 			return err
 		}
-		runCtx, stopRun := context.WithCancel(ctx)
-		runDone := make(chan struct{})
-		go func() {
-			defer close(runDone)
-			shares.Run(runCtx)
-		}()
-		defer func() {
-			stopRun()
-			<-runDone
-			_ = shares.Close()
-		}()
+		defer shares.Close() //nolint:errcheck
+		defer runBackground(ctx, shares.Run)()
 	}
 	// Clean rooms need what Delta Sharing needs; partners are recipients.
 	var rooms *cleanroom.Service
@@ -368,7 +346,7 @@ func serve() error {
 		tables.SetVersions(eng.TableVersion)
 		// A table written here or elsewhere loads again as it changes, not
 		// as the next statement looks it up.
-		go tables.WatchChanges(ctx, eng.DataVersion)
+		defer runBackground(ctx, func(ctx context.Context) { tables.WatchChanges(ctx, eng.DataVersion) })()
 	}
 
 	// Reading ahead for statements lists their scans as distributed
@@ -407,6 +385,7 @@ func serve() error {
 		Metrics:    notify.NewMetrics(reg),
 		Log:        log,
 	})
+	defer notifier.Close()
 	eng.SetAlertHistory(notifyStore, pgwire.HistoryViewer)
 	jobs := tasks.NewScheduler(taskStore, tasks.Options{Retention: cfg.Audit.Retention, Ended: notifier.RunEnded, Log: log})
 	eng.SetJobHistory(taskStore, pgwire.HistoryViewer)
@@ -443,16 +422,7 @@ func serve() error {
 		}
 		// Every replica drops what requests delete from its read cache,
 		// until shutdown, before the engine closes.
-		purgeCtx, stopPurging := context.WithCancel(ctx)
-		purged := make(chan struct{})
-		go func() {
-			defer close(purged)
-			purger.Run(purgeCtx)
-		}()
-		defer func() {
-			stopPurging()
-			<-purged
-		}()
+		defer runBackground(ctx, purger.Run)()
 		// Workers keep up with requests through the coordinator, which
 		// records them in the requests' ledger (see distributed's
 		// erasure.go).
@@ -460,16 +430,7 @@ func serve() error {
 			// A worker purged has requests blocked for it run at once.
 			ledger := erasure.NewWorkerLedger(erasureStore)
 			ledger.Purged = func() { eraser.WakeBlocked(context.WithoutCancel(ctx)) }
-			watchCtx, stopWatching := context.WithCancel(ctx)
-			watched := make(chan struct{})
-			go func() {
-				defer close(watched)
-				dist.WatchErasures(watchCtx, ledger)
-			}()
-			defer func() {
-				stopWatching()
-				<-watched
-			}()
+			defer runBackground(ctx, func(ctx context.Context) { dist.WatchErasures(ctx, ledger) })()
 		}
 	}
 
@@ -495,14 +456,16 @@ func serve() error {
 		log.Warn("statements' peak memory is not sampled; reservations come from what they allocated", "err", err)
 	} else {
 		defer closeRead() //nolint:errcheck
-		go limits.SampleMemory(ctx, peakSampleEvery, read)
+		defer runBackground(ctx, func(ctx context.Context) { limits.SampleMemory(ctx, peakSampleEvery, read) })()
 	}
 	if historyStore != nil {
 		var seed func([]distributed.Run)
 		if dist != nil {
 			seed = dist.Seed
 		}
-		go seedHistory(ctx, seed, limits, eng.MemoryLimit(ctx), historyStore, log)
+		defer runBackground(ctx, func(ctx context.Context) {
+			seedHistory(ctx, seed, limits, eng.MemoryLimit(ctx), historyStore, log)
+		})()
 	}
 
 	opts := pgwire.Options{
@@ -570,24 +533,34 @@ func serve() error {
 	if srv, err = pgwire.New(eng, opts, log); err != nil {
 		return err
 	}
+	frontends.sql = srv
+	defer func() {
+		// A failed startup or listener must stop scheduling new work just
+		// as a signal does, before waiting for the running jobs.
+		stop()
+		log.Info("shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		result = errors.Join(result, frontends.shutdown(shutdownCtx))
+	}()
 	bitmapIDs.Bind(srv)
 	retrainer.Bind(srv)
 	views.Bind(srv)
 	// The AI functions run in this server's sessions; workers have none.
 	eng.SetAI(srv.AIHook())
 	// The AI cache's expired entries go, every hour, until shutdown.
-	aiCtx, stopAI := context.WithCancel(ctx)
-	defer stopAI()
-	go aiRuntime.Run(aiCtx, time.Hour)
+	frontends.background.Go(func() { aiRuntime.Run(ctx, time.Hour) })
 	// Some of DuckDB's work ignores its memory limit; rather than let the
 	// kernel kill the process, cancel the statement that has run longest
 	// when memory runs low (see memlimit.Watch).
 	// Before that, DuckDB's memory limit gives way to the memory DuckDB
 	// uses besides (see memlimit.Adapt).
 	if memory.Total > 0 {
-		go memlimit.Watch(ctx, memory.Total, srv.ShedMemory)
-		go memlimit.Adapt(ctx, memory.Total, memory.DuckDB, func(n int64) error { return eng.SetMemoryLimit(ctx, n) },
-			func() (int64, bool) { return eng.HeldMemory(ctx) }, log)
+		frontends.background.Go(func() { memlimit.Watch(ctx, memory.Total, srv.ShedMemory) })
+		frontends.background.Go(func() {
+			memlimit.Adapt(ctx, memory.Total, memory.DuckDB, func(n int64) error { return eng.SetMemoryLimit(ctx, n) },
+				func() (int64, bool) { return eng.HeldMemory(ctx) }, log)
+		})
 		log.Info("memory watch is on", "cancels_below", memlimit.Format(memlimit.Low(memory.Total)),
 			"spills_more_below", memlimit.Format(memlimit.High(memory.Total)))
 	}
@@ -622,50 +595,18 @@ func serve() error {
 	var scimHandler http.Handler
 	if provisioning != nil {
 		scimHandler = provisioning
-		scimCtx, stopSCIM := context.WithCancel(ctx)
-		scimDone := make(chan struct{})
-		go func() {
-			defer close(scimDone)
-			provisioning.Run(scimCtx, time.Minute)
-		}()
-		defer func() {
-			stopSCIM()
-			<-scimDone
-		}()
+		frontends.background.Go(func() { provisioning.Run(ctx, time.Minute) })
 	}
 
-	// Built-in alerts go out until shutdown begins.
-	notifyCtx, stopNotify := context.WithCancel(ctx)
-	notifyDone := make(chan struct{})
-	go func() {
-		defer close(notifyDone)
-		notifier.Run(notifyCtx)
-	}()
-	// Notifications still waiting once scheduled work has stopped are
-	// given up.
-	defer func() {
-		stopNotify()
-		<-notifyDone
-		notifier.Close()
-	}()
+	frontends.background.Go(func() { notifier.Run(ctx) })
 
-	// Tasks, pipes, materialized views and alerts start until shutdown
-	// begins.
-	// Runs under way then get the time running queries get; any left when
-	// the server returns are canceled before the engine closes.
-	jobsCtx, stopJobs := context.WithCancel(ctx)
-	jobsDone := make(chan struct{})
-	go func() {
-		defer close(jobsDone)
-		jobs.Run(jobsCtx, srv)
-	}()
-	defer func() {
+	// Stop adding jobs before waiting for the runs already in progress.
+	stopJobs := runBackground(ctx, func(ctx context.Context) { jobs.Run(ctx, srv) })
+	frontends.drains = append(frontends.drains, func(ctx context.Context) error {
 		stopJobs()
-		<-jobsDone
-		canceled, cancel := context.WithCancel(context.Background())
-		cancel()
-		jobs.Wait(canceled)
-	}()
+		jobs.Wait(ctx)
+		return nil
+	})
 
 	maintains := cat != nil && cfg.Maintenance.Enabled
 	var schedule maintenance.Schedule
@@ -682,106 +623,67 @@ func serve() error {
 		if err != nil {
 			return err
 		}
-		defer stopMaintenance()
+		frontends.drains = append(frontends.drains, func(context.Context) error {
+			stopMaintenance()
+			return nil
+		})
 		if lock != nil {
 			schedule = lock
 		}
 	}
 
 	health := &health{engine: eng, users: users, catalog: cfg.Catalog, client: httpClient, activity: work, jobs: jobs}
-	var consoleSrv *http.Server
 	if cfg.ConsoleAddr != "" {
-		consoleLn, err := listenConsole(cfg.ConsoleAddr)
-		if err != nil {
-			return err
-		}
 		status := consoleStatus(cfg, started, work, health, schedule, maintains)
-		if consoleSrv, err = serveConsole(ctx, consoleLn, srv, users, single, scimHandler, tlsConfig, status, errc, log); err != nil {
-			_ = consoleLn.Close()
+		if err := frontends.addConsole(ctx, cfg.ConsoleAddr, srv, users, single, scimHandler, tlsConfig, status, log); err != nil {
 			return err
 		}
 	}
-	var flightSrv *flightsql.Server
 	if cfg.FlightAddr != "" {
-		flightLn, err := listenFlight(cfg.FlightAddr)
-		if err != nil {
-			return err
-		}
-		if flightSrv, err = serveFlight(flightLn, srv, tlsConfig, errc, log); err != nil {
-			_ = flightLn.Close()
+		if err := frontends.addFlight(cfg.FlightAddr, srv, tlsConfig, log); err != nil {
 			return err
 		}
 	}
-	// Like the console, the Iceberg REST endpoint listens before the SQL
-	// port, which the scale-to-zero gateway waits for.
-	var icebergSrv *http.Server
 	icebergAddr := cfg.IcebergAddr
 	if cat == nil {
 		icebergAddr = ""
 	}
 	if icebergAddr != "" {
-		icebergLn, err := net.Listen("tcp", icebergAddr)
-		if err != nil {
-			return fmt.Errorf("iceberg: %w", err)
-		}
 		deps := icebergDeps{sql: srv, users: users, grants: grants, history: history, work: work, reg: reg, tls: tlsConfig, clones: guard,
 			changed: eng.CatalogChanged}
-		if icebergSrv, err = serveIceberg(ctx, icebergLn, cfg, deps, errc, log); err != nil {
-			_ = icebergLn.Close()
+		if err := frontends.addIceberg(ctx, cfg, deps, log); err != nil {
 			return err
 		}
 	}
-
-	// Like the console, the sharing endpoint listens before the SQL port.
-	var sharingSrv *http.Server
 	if shares != nil && cfg.SharingAddr != "" {
-		sharingLn, err := net.Listen("tcp", cfg.SharingAddr)
-		if err != nil {
-			return fmt.Errorf("delta sharing: %w", err)
-		}
-		sharingSrv = serveSharing(sharingLn, sharingHandler(shares, rooms, cfg, history, log), tlsConfig, errc, log)
+		frontends.addSharing(cfg.SharingAddr, sharingHandler(shares, rooms, cfg, history, log), tlsConfig, log)
 	}
-
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
+	if cfg.HTTPAddr != "" {
+		frontends.addHTTP("http", newHealthHTTPServer(cfg.HTTPAddr, health.handler(reg)))
+	}
+	// Bind SQL last. The scale-to-zero gateway uses it as a readiness signal.
+	sql := frontends.add("sql", cfg.ListenAddr, srv.Serve)
+	if err := frontends.start(); err != nil {
 		return err
 	}
-	go func() { errc <- srv.Serve(ln) }()
-
-	var httpSrv *http.Server
-	if cfg.HTTPAddr != "" {
-		httpSrv = newHealthHTTPServer(cfg.HTTPAddr, health.handler(reg))
-		go func() {
-			if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-				errc <- fmt.Errorf("http: %w", err)
-			}
-		}()
-	}
-	log.Info("igloo is ready", "sql", ln.Addr().String(), "http", cfg.HTTPAddr, "console", cfg.ConsoleAddr,
+	log.Info("igloo is ready", "sql", sql.addr, "http", cfg.HTTPAddr, "console", cfg.ConsoleAddr,
 		"flight_sql", cfg.FlightAddr, "iceberg", icebergAddr, "sharing", sharingAddr(shares, cfg), "pool", cfg.Pool)
 
 	// The first statement that lists columns would load every Iceberg
 	// table's schema, seconds with hundreds of tables; begin now, in the
 	// background (see engine.Engine.WarmSchemas). It stops before DuckDB
 	// does.
-	warmCtx, stopWarm := context.WithCancel(ctx)
-	warmDone := make(chan struct{})
-	go func() {
-		defer close(warmDone)
+	frontends.background.Go(func() {
 		start := time.Now()
-		if err := eng.WarmSchemas(warmCtx); err != nil && warmCtx.Err() == nil {
+		if err := eng.WarmSchemas(ctx); err != nil && ctx.Err() == nil {
 			log.Warn("could not load every table's schema in the background", "err", err)
 			return
 		}
 		log.Info("table schemas loaded", "took", time.Since(start).Round(time.Millisecond))
-	}()
-	defer func() {
-		stopWarm()
-		<-warmDone
-	}()
+	})
 
 	select {
-	case err := <-errc:
+	case err := <-frontends.errc:
 		return err
 	case <-ctx.Done():
 	}
@@ -793,31 +695,11 @@ func serve() error {
 		log.Info("draining before shutdown", "delay", cfg.ShutdownDelay)
 		select {
 		case <-time.After(cfg.ShutdownDelay):
-		case err := <-errc:
+		case err := <-frontends.errc:
 			return err
 		}
 	}
-	log.Info("shutting down")
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancelShutdown()
-	if httpSrv != nil {
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}
-	if consoleSrv != nil {
-		_ = consoleSrv.Shutdown(shutdownCtx)
-	}
-	if flightSrv != nil {
-		_ = flightSrv.Shutdown(shutdownCtx)
-	}
-	if icebergSrv != nil {
-		_ = icebergSrv.Shutdown(shutdownCtx)
-	}
-	if sharingSrv != nil {
-		_ = sharingSrv.Shutdown(shutdownCtx)
-	}
-	err = srv.Shutdown(shutdownCtx)
-	jobs.Wait(shutdownCtx)
-	return err
+	return nil
 }
 
 // openUsers connects the user store and makes sure the bootstrap admin

@@ -14,6 +14,8 @@ import (
 type rows struct {
 	// stmt is a pointer to the stmt of which we are scanning the result.
 	stmt *Stmt
+	// Detached portal results still need the connection's native call guard.
+	conn *Conn
 	// res is the result of stmt.
 	res mapping.Result
 	// chunk holds the currently active data chunk.
@@ -34,6 +36,7 @@ func newRowsWithStmt(res mapping.Result, stmt *Stmt) *rows {
 	r := rows{
 		res:         res,
 		stmt:        stmt,
+		conn:        stmt.conn,
 		chunk:       DataChunk{},
 		rowCount:    0,
 		scanTypes:   make([]reflect.Type, columnCount),

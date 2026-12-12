@@ -93,6 +93,7 @@ func NewServer(parse ParseFn, options ...OptionFn) (*Server, error) {
 		parse:           parse,
 		logger:          slog.Default(),
 		closer:          make(chan struct{}),
+		connections:     make(map[*serverConn]struct{}),
 		ClientAuth:      tls.NoClientCert,
 		Statements:      DefaultStatementCacheFn,
 		Portals:         DefaultPortalCacheFn,
@@ -112,21 +113,13 @@ func NewServer(parse ParseFn, options ...OptionFn) (*Server, error) {
 
 // Server contains options for listening to an address.
 type Server struct {
-	closing atomic.Bool
-	// Used to make reading closing and calling wg.Add be a single atomic operation.
-	closingMu sync.RWMutex
-	// This WaitGroup tracks the number of connections that are actively
-	// serving a request. Idle connections are not counted. This is used during
-	// Shutdown and Close to wait for outstanding requests to finish.
-	//
-	// Additionally it also waits for the Serve loop to stop listening for new
-	// connections.
-	wg sync.WaitGroup
-	// Tracks total number of connection-serving goroutines, so tests can wait
-	// for them to exit before the test's `t` becomes invalid.
-	//
-	// Additionally it also waits for the Go routine
-	connWg           sync.WaitGroup
+	// Serialize shutdown with admission of listeners and connections.
+	// Commands check closing without contending on a server-wide lock.
+	closingMu        sync.Mutex
+	closing          atomic.Bool
+	connections      map[*serverConn]struct{}
+	wg               sync.WaitGroup // Serve loops and listener closers
+	connWg           sync.WaitGroup // through session cleanup and socket close
 	logger           *slog.Logger
 	Auth             AuthStrategy
 	BackendKeyData   BackendKeyDataFunc
@@ -143,6 +136,7 @@ type Server struct {
 	TerminateConn    CloseFn
 	FlushConn        FlushFn
 	SyncConn         SyncFn
+	CommandError     func(context.Context, error)
 	ParallelPipeline ParallelPipelineConfig
 	ErrorSanitizer   func(error) error
 	TxStatus         TxStatusFn
@@ -167,14 +161,15 @@ func (srv *Server) ListenAndServe(address string) error {
 // preconfigured configurations. The given listener will be closed once the
 // server is gracefully closed.
 func (srv *Server) Serve(listener net.Listener) error {
-	srv.closingMu.RLock()
+	srv.closingMu.Lock()
 	if srv.closing.Load() {
 		// Don't start serving if we're already shutting down or shut down.
-		srv.closingMu.RUnlock()
+		srv.closingMu.Unlock()
+		_ = listener.Close()
 		return nil
 	}
 	srv.wg.Add(1)
-	srv.closingMu.RUnlock()
+	srv.closingMu.Unlock()
 
 	defer srv.wg.Done()
 
@@ -200,15 +195,23 @@ func (srv *Server) Serve(listener net.Listener) error {
 			return err
 		}
 
-		// If shutdown has started, close the connection immediately
+		srv.closingMu.Lock()
 		if srv.closing.Load() {
+			srv.closingMu.Unlock()
 			_ = conn.Close()
-			continue
+			return nil
 		}
-
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &serverConn{conn: conn, cancel: cancel}
+		srv.connections[c] = struct{}{}
 		srv.connWg.Go(func() {
-			ctx := context.Background()
-			err := srv.serve(ctx, conn)
+			defer func() {
+				cancel()
+				srv.closingMu.Lock()
+				delete(srv.connections, c)
+				srv.closingMu.Unlock()
+			}()
+			err := srv.serve(ctx, c)
 			if err != nil {
 				if srv.isNormalConnectionClosure(err) {
 					srv.logger.Debug("client connection closed", "err", err)
@@ -217,6 +220,7 @@ func (srv *Server) Serve(listener net.Listener) error {
 				}
 			}
 		})
+		srv.closingMu.Unlock()
 	}
 }
 
@@ -229,13 +233,30 @@ func (srv *Server) newTypeMap() *pgtype.Map {
 	return m
 }
 
-func (srv *Server) serve(ctx context.Context, conn net.Conn) (err error) {
+type serverConn struct {
+	conn   net.Conn // raw socket, even after TLS negotiation
+	cancel context.CancelFunc
+	active atomic.Bool // executing a command
+}
+
+// setActive fences both sides of the blocking read. Once shutdown starts,
+// never accept a buffered command or go back to waiting for another one.
+func (srv *Server) setActive(c *serverConn, active bool) bool {
+	// Publish before checking closing so Drain either observes an active
+	// command or prevents the command from starting.
+	c.active.Store(active)
+	return !srv.closing.Load()
+}
+
+func (srv *Server) serve(ctx context.Context, c *serverConn) (err error) {
+	conn := c.conn
 	defer func() {
 		if r := recover(); r != nil {
 			srv.logger.Error("panic while serving client connection", "panic", r, "stack", string(debug.Stack()))
 			err = fmt.Errorf("panic while serving client connection: %v", r)
 		}
 	}()
+	defer conn.Close() //nolint:errcheck
 
 	// Create a per-connection pgx Map to avoid concurrent map writes
 	// Each connection gets its own type map instance to prevent race conditions
@@ -243,7 +264,6 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) (err error) {
 	ctx = setTypeInfo(ctx, srv.newTypeMap())
 	ctx = setRemoteAddress(ctx, conn.RemoteAddr())
 	ctx = context.WithValue(ctx, ctxConn{}, conn)
-	defer conn.Close() //nolint:errcheck
 
 	srv.logger.Debug("serving a new client connection")
 
@@ -334,73 +354,63 @@ func (srv *Server) serve(ctx context.Context, conn net.Conn) (err error) {
 
 	ctx = context.WithValue(ctx, sessionKey, session)
 
-	return session.consumeCommands(ctx, conn, reader, writer)
+	return session.consumeCommands(ctx, conn, reader, writer, c)
 }
 
-// Close gracefully closes the underlaying Postgres server.
+// Close lets outstanding commands finish and waits for all sessions to close.
 func (srv *Server) Close() error {
-	srv.closingMu.Lock()
-	if !srv.closing.CompareAndSwap(false, true) {
-		srv.closingMu.Unlock()
-		srv.wg.Wait()
-		return nil
-	}
-	srv.closingMu.Unlock()
-
-	close(srv.closer)
-	srv.wg.Wait()
-	return nil
+	return srv.Drain(context.Background())
 }
 
-// Shutdown gracefully shuts down the server with context and timeout support.
-// It stops accepting new connections and waits for active connections to finish
-// within the shorter of the context deadline or the server's configured ShutdownTimeout.
-// If the context has no deadline, the server's ShutdownTimeout is used.
+// Shutdown limits the grace period to the shorter of the caller's deadline
+// and ShutdownTimeout. A zero ShutdownTimeout leaves it up to the caller.
 func (srv *Server) Shutdown(ctx context.Context) error {
-	// Check if already shutting down or shut down
+	if srv.ShutdownTimeout != 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, srv.ShutdownTimeout)
+		defer cancel()
+	}
+	return srv.Drain(ctx)
+}
+
+// Drain uses the caller's grace period. Expiry interrupts running commands
+// and blocked I/O, but never lets the caller tear down resources still in use.
+func (srv *Server) Drain(ctx context.Context) error {
 	srv.closingMu.Lock()
-	if !srv.closing.CompareAndSwap(false, true) {
-		// If already closing, just wait for existing shutdown to complete
-		srv.closingMu.Unlock()
-		srv.wg.Wait()
-		return nil
+	if !srv.closing.Swap(true) {
+		close(srv.closer)
 	}
 	srv.closingMu.Unlock()
+	srv.closeConnections(false)
 
-	// Use the shorter of context deadline or server timeout
-	var shutdownCtx context.Context
-	var cancel context.CancelFunc
-
-	timeout := srv.ShutdownTimeout
-	// Add our own timeout on top of the provided context. The earliest
-	// deadline will win.
-	if timeout == 0 {
-		// Zero timeout means wait indefinitely
-		shutdownCtx, cancel = context.WithCancel(ctx)
-	} else {
-		shutdownCtx, cancel = context.WithTimeout(ctx, timeout)
-	}
-	defer cancel()
-
-	srv.logger.Info("starting graceful shutdown")
-
-	// Close the closer channel (we're the first/only one to get here)
-	close(srv.closer)
-
-	// Wait for active connections to finish or timeout
 	done := make(chan struct{})
 	go func() {
 		srv.wg.Wait()
+		srv.connWg.Wait()
 		close(done)
 	}()
-
 	select {
 	case <-done:
-		srv.logger.Info("graceful shutdown completed")
 		return nil
-	case <-shutdownCtx.Done():
-		srv.logger.Warn("graceful shutdown timed out, some connections may be forcefully closed")
-		return shutdownCtx.Err()
+	case <-ctx.Done():
+		srv.closeConnections(true)
+		<-done
+		return ctx.Err()
+	}
+}
+
+func (srv *Server) closeConnections(force bool) {
+	srv.closingMu.Lock()
+	var closing []*serverConn
+	for c := range srv.connections {
+		if force || !c.active.Load() {
+			closing = append(closing, c)
+		}
+	}
+	srv.closingMu.Unlock()
+	for _, c := range closing {
+		c.cancel()
+		_ = c.conn.Close()
 	}
 }
 

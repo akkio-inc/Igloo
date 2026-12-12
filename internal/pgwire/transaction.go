@@ -135,9 +135,64 @@ func (sess *session) redundantTransaction(query string) (tag string, code codes.
 	return transactionTag(query), code, warning, true
 }
 
+// commandFailed also covers protocol errors before a handler runs.
+func (sess *session) commandFailed(err error) {
+	if err != nil && sess.inTx && !errors.Is(err, wire.ErrSuspendedHandlerClosed) {
+		sess.txFailed = true
+	}
+}
+
+func (s *Server) beginImplicit(ctx context.Context, sess *session) error {
+	if sess.inTx {
+		return nil
+	}
+	err := s.beginBlock(ctx, sess, func() error { return sess.exec(ctx, "BEGIN") })
+	if err != nil {
+		sess.txTables.clear()
+		return pgError(err)
+	}
+	sess.inTx, sess.implicit = true, true
+	return nil
+}
+
+// A Sync ends only the implicit transaction of this extended-query batch.
+// Errors in an explicit block instead leave it failed until recovery.
+func syncTransaction(ctx context.Context, failed bool) error {
+	sess := sessionFrom(ctx)
+	if sess == nil || !sess.implicit {
+		return nil
+	}
+	return pgError(sess.endTransaction(ctx, !failed && !sess.txFailed))
+}
+
+// endTransaction owns both the native boundary and its session bookkeeping.
+// Once admitted, cleanup must finish even if the command context expires.
+func (sess *session) endTransaction(ctx context.Context, commit bool) error {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	if commit {
+		err = sess.exec(ctx, "COMMIT")
+	}
+	if !commit || err != nil {
+		// DuckDB can already have rolled back on a failed commit.
+		if rollback := sess.exec(ctx, "ROLLBACK"); rollback != nil && !noTransaction(rollback) {
+			return errors.Join(err, rollback)
+		}
+	}
+	sess.inTx, sess.txFailed, sess.implicit = false, false, false
+	sess.savepoints, sess.changes = nil, 0
+	sess.txTables.clear()
+	sess.endCursors(ctx, commit && err == nil)
+	return err
+}
+
 // runTransaction runs a transaction statement st, writing its tag to w.
-// It handles the cases above and leaves the rest to run.
 func (sess *session) runTransaction(ctx context.Context, st *statement, w wire.DataWriter, run func() error) error {
+	if sess.implicit && opensBlock(st) {
+		// BEGIN inside an implicit group promotes the group to an explicit block.
+		sess.implicit = false
+		return w.Complete(transactionTag(st.query))
+	}
 	if tag, code, warning, ok := sess.redundantTransaction(st.query); ok {
 		if n, ok := w.(wire.Noticer); ok {
 			if err := n.Notice(string(code), warning); err != nil {
@@ -146,14 +201,15 @@ func (sess *session) runTransaction(ctx context.Context, st *statement, w wire.D
 		}
 		return w.Complete(tag)
 	}
-	if sess.txFailed && transactionTag(st.query) == "COMMIT" {
-		if err := sess.exec(ctx, "ROLLBACK"); err != nil && !noTransaction(err) {
+	if isTransactionEnd(st.query) {
+		commit := !sess.txFailed && transactionTag(st.query) == "COMMIT"
+		if err := sess.endTransaction(ctx, commit); err != nil {
 			return err
 		}
+		if commit {
+			return w.Complete("COMMIT")
+		}
 		return w.Complete("ROLLBACK")
-	}
-	if sess.pendingCatalog != nil && isTransactionEnd(st.query) {
-		defer sess.publishCatalog()()
 	}
 	return run()
 }

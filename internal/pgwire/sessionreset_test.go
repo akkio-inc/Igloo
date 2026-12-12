@@ -313,3 +313,26 @@ func TestAsyncpgPoolReset(t *testing.T) {
 		}
 	}
 }
+
+func TestBulkDeallocateIncludesSQL(t *testing.T) {
+	ts := startServer(t)
+	for _, reset := range []string{"DISCARD ALL", "DEALLOCATE ALL"} {
+		conn := ts.admin(t, pgx.QueryExecModeSimpleProtocol)
+		ctx := context.Background()
+		mustExec(t, conn, `PREPARE "Kept""Name" AS SELECT 42`)
+		mustExec(t, conn, "PREPARE another AS SELECT 84")
+		if _, err := conn.Prepare(ctx, "wire_stmt", "SELECT 1"); err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, conn, reset)
+		if n := count(t, conn, "SELECT count(*) FROM duckdb_prepared_statements()"); n != 0 {
+			t.Fatalf("%s left %d statements", reset, n)
+		}
+		if _, err := conn.Exec(ctx, `EXECUTE "Kept""Name"`); err == nil {
+			t.Fatalf("SQL statement survived %s", reset)
+		}
+		if err := conn.PgConn().ExecPrepared(ctx, "wire_stmt", nil, nil, nil).Read().Err; pgCode(err) != "26000" {
+			t.Fatalf("wire statement after %s: %v", reset, err)
+		}
+	}
+}

@@ -47,17 +47,15 @@ type icebergDeps struct {
 	changed func()
 }
 
-// serveIceberg serves the Iceberg REST catalog for other engines on ln,
-// over HTTPS with the SQL port's certificate when TLS is configured.
-// Serving errors go to errc.
-func serveIceberg(ctx context.Context, ln net.Listener, cfg config.Config, deps icebergDeps, errc chan<- error, log *slog.Logger) (*http.Server, error) {
+// addIceberg configures the Iceberg REST catalog for other engines.
+func (s *servers) addIceberg(ctx context.Context, cfg config.Config, deps icebergDeps, log *slog.Logger) error {
 	key, err := sharedKey(ctx, deps.users, icebergSecret)
 	if err != nil {
-		return nil, fmt.Errorf("iceberg token key: %w", err)
+		return fmt.Errorf("iceberg token key: %w", err)
 	}
 	vendor, err := icebergCredentials(ctx, cfg.Storage, log)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Without a metadata database there are no access tokens.
 	tokens, _ := deps.users.(auth.TokenStore)
@@ -125,9 +123,10 @@ func serveIceberg(ctx context.Context, ln net.Listener, cfg config.Config, deps 
 		Log:         log,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	httpSrv := &http.Server{
+		Addr:              cfg.IcebergAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
@@ -135,19 +134,13 @@ func serveIceberg(ctx context.Context, ln net.Listener, cfg config.Config, deps 
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 	}
-	serve := func() error { return httpSrv.Serve(ln) }
 	if deps.tls != nil {
 		httpSrv.TLSConfig = deps.tls.Clone()
-		serve = func() error { return httpSrv.ServeTLS(ln, "", "") }
 	} else {
 		log.Warn("the Iceberg REST endpoint is served without TLS; it serves clients on private networks only until IGLOO_TLS_CERT_FILE and IGLOO_TLS_KEY_FILE are set")
 	}
-	go func() {
-		if err := serve(); !errors.Is(err, http.ErrServerClosed) {
-			errc <- fmt.Errorf("iceberg: %w", err)
-		}
-	}()
-	return httpSrv, nil
+	s.addHTTP("iceberg", httpSrv)
+	return nil
 }
 
 // icebergCredentials returns what hands other engines storage credentials

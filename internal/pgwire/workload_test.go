@@ -678,3 +678,93 @@ func TestStatementExact(t *testing.T) {
 		}
 	}
 }
+
+func TestTransactionEndBypassesOccupiedSlot(t *testing.T) {
+	ctl := workload.NewController(0)
+	cs := startCatalogServer(t, func(o *Options) { o.Workload = ctl })
+	conn := cs.user(t, "writer1", auth.RoleWriter, pgx.QueryExecModeExec)
+	mustExec(t, cs.admin, "ALTER ROLE writer SET max_concurrent_statements=1")
+	mustExec(t, conn, "SET statement_queued_timeout='200ms'")
+	for _, end := range []string{"COMMIT", "ROLLBACK"} {
+		mustExec(t, conn, "BEGIN")
+		mustExec(t, conn, "INSERT INTO lake.public.orders VALUES (3,30)")
+		release, _, err := ctl.Admit(t.Context(), workload.Limits{Slots: workload.Slots{Key: "role writer", Max: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag, err := conn.Exec(t.Context(), end)
+		release()
+		if err != nil || tag.String() != end || conn.PgConn().TxStatus() != 'I' {
+			t.Fatalf("%s: %v %v status %c", end, tag, err, conn.PgConn().TxStatus())
+		}
+		if n := count(t, cs.admin, "SELECT count(*) FROM lake.public.orders"); n != 3 {
+			t.Fatalf("%s: %d rows", end, n)
+		}
+	}
+}
+
+func TestAdmissionBeforeCatalogExecutionLock(t *testing.T) {
+	ctl := workload.NewController(0)
+	cs := startCatalogServer(t, func(o *Options) { o.Workload = ctl })
+	a := cs.user(t, "worker_a", auth.RoleWriter, pgx.QueryExecModeSimpleProtocol)
+	b := cs.user(t, "worker_b", auth.RoleWriter, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, cs.admin, "ALTER ROLE writer SET max_concurrent_statements=1")
+	mustExec(t, b, "SET statement_queued_timeout='5s'")
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	const read = "SELECT 1 AS bind_barrier"
+	cs.srv.failLocal = func(ctx context.Context, st *statement) error {
+		if st.query == read {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 3)
+	run := func(conn *pgx.Conn, q string) { _, err := conn.Exec(ctx, q); done <- err }
+	go run(a, read)
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("reader did not reach barrier: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go run(b, "CREATE TEMP TABLE scratch(i INTEGER)")
+	for ctl.Memory().Waiting == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("DDL did not queue: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	go run(cs.admin, "SELECT count(*) FROM duckdb_tables()")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued DDL prevented an unrelated catalog read")
+	}
+	resume()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

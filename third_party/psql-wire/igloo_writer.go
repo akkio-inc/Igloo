@@ -153,11 +153,19 @@ type Drainer interface {
 	Drains() bool
 }
 
-// Drains reports whether the client reads every row of the statement in
-// this Execute, without a row limit, so that the statement runs to its end
-// before the session handles another message. A portal with a row limit
-// suspends the statement after that many rows, and the client may run
-// other statements before it reads more.
+// PortalWriter lets a handler hand off materialized rows. Execution and
+// its defers finish before delivery can suspend. The portal calls release
+// even when the handler fails or the client closes it between fetches.
+type PortalWriter interface {
+	Drainer
+	DeferRows(deliver func() error, release func())
+}
+
+func (writer *dataWriter) DeferRows(deliver func() error, release func()) {
+	writer.deliver, writer.release = deliver, release
+}
+
+// Drains reports whether the client takes every row in the first Execute.
 func (writer *dataWriter) Drains() bool {
 	return writer.batchable
 }

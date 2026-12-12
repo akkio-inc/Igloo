@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/akkio-inc/igloo/internal/lockorder"
-	"github.com/akkio-inc/igloo/internal/sqllex"
 )
 
 // functionList is what the rewrites of statements and the result cache
@@ -71,6 +70,20 @@ func (s *Server) functionSets(ctx context.Context, sess *session) (*functionSets
 	return sets, nil
 }
 
+// functionReferences includes bare names such as CURRENT_DATE. A quoted
+// name counts only in call position, so a column named "random" is safe.
+// sqlTokens unquotes each part of a qualified name and skips comments.
+func functionReferences(query string) []string {
+	tokens := sqlTokens(query)
+	var names []string
+	for i, t := range tokens {
+		if t.name != "" && (t.keyword != "" || i+1 < len(tokens) && tokens[i+1].punct == '(') {
+			names = append(names, t.name)
+		}
+	}
+	return names
+}
+
 // functionSetsOf reads functionListQuery's rows: volatileSet's volatile
 // functions and macros, the unstable ones (see sessionFunctions), and the
 // aggregates.
@@ -102,9 +115,7 @@ func functionSetsOf(rows []string) *functionSets {
 		case (stability == "VOLATILE" || stability == "CONSISTENT_WITHIN_QUERY") && name != "error":
 			unstable[name] = true
 		case def != "":
-			for _, w := range sqllex.CodeWords(def) {
-				macros[name] = append(macros[name], strings.ToLower(w))
-			}
+			macros[name] = append(macros[name], functionReferences(def)...)
 		}
 	}
 	for changed := true; changed; {

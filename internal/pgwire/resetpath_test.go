@@ -66,3 +66,65 @@ func TestResetSearchPathRestoresDefault(t *testing.T) {
 		t.Errorf("CREATE SCHEMA after RESET search_path made %d schemas in lake, want 1", n)
 	}
 }
+
+func TestPreparedSearchPath(t *testing.T) {
+	conn := startServer(t).admin(t, pgx.QueryExecModeCacheStatement)
+	mustExec(t, conn, "CREATE SCHEMA first_schema")
+	mustExec(t, conn, "CREATE SCHEMA second_schema")
+	checkPreparedSearchPath(t, conn, "first_schema", "second_schema")
+}
+
+func checkPreparedSearchPath(t *testing.T, conn *pgx.Conn, first, second string) {
+	t.Helper()
+	ctx := context.Background()
+	mustExec(t, conn, "CREATE TABLE "+first+".path_values AS SELECT 10 AS n")
+	mustExec(t, conn, "CREATE TABLE "+second+".path_values AS SELECT 20 AS n")
+	mustExec(t, conn, "SET search_path = '"+first+"'")
+	const read = "SELECT max(n) FROM path_values"
+	for name, sql := range map[string]string{"read_path": read, "write_path": "UPDATE path_values SET n=n+1"} {
+		if _, err := conn.Prepare(ctx, name, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(t, conn, "read_path"); n != 10 {
+		t.Fatalf("first read %d", n)
+	}
+	mustExec(t, conn, "write_path")
+	if n := count(t, conn, "read_path"); n != 11 {
+		t.Fatalf("first update %d", n)
+	}
+	mustExec(t, conn, "SET search_path = '"+second+"'")
+	if n := count(t, conn, "read_path"); n != 20 {
+		t.Fatalf("second read %d", n)
+	}
+	mustExec(t, conn, "write_path")
+	for schema, want := range map[string]int64{first: 11, second: 21} {
+		if n := count(t, conn, "SELECT n FROM "+schema+".path_values"); n != want {
+			t.Errorf("%s got %d, want %d", schema, n, want)
+		}
+	}
+	if n := count(t, conn, "read_path"); n != 21 {
+		t.Fatalf("second update %d", n)
+	}
+}
+
+func TestNamedRebindRejectsChangedMetadata(t *testing.T) {
+	conn := startServer(t).admin(t, pgx.QueryExecModeExec)
+	mustExec(t, conn, "CREATE SCHEMA a")
+	mustExec(t, conn, "CREATE SCHEMA b")
+	mustExec(t, conn, "CREATE TABLE a.t AS SELECT 1::DECIMAL(9,2) AS n")
+	mustExec(t, conn, "CREATE TABLE b.t AS SELECT 2::DECIMAL(9,3) AS n")
+	mustExec(t, conn, "SET search_path='a'")
+	ctx := context.Background()
+	if _, err := conn.Prepare(ctx, "read_n", "SELECT n FROM t"); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, conn, "BEGIN")
+	mustExec(t, conn, "SET search_path='b'")
+	if _, err := conn.Exec(ctx, "read_n"); pgCode(err) != "0A000" || conn.PgConn().TxStatus() != 'E' {
+		t.Fatalf("rebind with new decimal scale: %v, status %c", err, conn.PgConn().TxStatus())
+	}
+	mustExec(t, conn, "ROLLBACK")
+	mustExec(t, conn, "SET search_path='a'")
+	mustExec(t, conn, "read_n")
+}

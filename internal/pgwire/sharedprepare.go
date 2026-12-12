@@ -36,15 +36,26 @@ func (s *Server) prepareChecked(ctx context.Context, sess *session, user auth.Us
 		return st, err
 	}
 	// One at a time, holding nobody back as it waits (see runAloneTurn).
-	wait, stop := context.WithTimeout(ctx, aloneWait)
-	done, _, aerr := sess.wl.controller.Admit(wait, workload.Limits{Alone: true})
-	stop()
+	done, aerr := s.admitSetupAlone(ctx, sess)
 	if aerr != nil {
 		return nil, err
 	}
 	defer done()
 	s.log.Warn("preparing a statement ran out of memory; preparing it again alone", "user", user.Name, "pid", sess.pid, "err", err)
 	return s.prepareOnce(ctx, sess, user, text, oids)
+}
+
+// Admission precedes catalog access even when retrying setup during a
+// login, which normally holds the shared lock across all its statements.
+func (s *Server) admitSetupAlone(ctx context.Context, sess *session) (func() (int64, bool), error) {
+	wait, stop := context.WithTimeout(ctx, aloneWait)
+	defer stop()
+	var release func() (int64, bool)
+	var err error
+	s.withoutCatalog(sess, func() {
+		release, _, err = sess.wl.controller.Admit(wait, workload.Limits{Alone: true})
+	})
+	return release, err
 }
 
 func (s *Server) prepareOnce(ctx context.Context, sess *session, user auth.User, text string, oids []uint32) (*statement, error) {

@@ -235,7 +235,8 @@ func startWriteServerOn(t *testing.T, workers writeWorkers, coordinate func(*dis
 	var addrs []string
 	for i := range 2 {
 		addr, _, _ := startTestWorkerLimited(t, dir, i, env.gate, workers.rb, workers.cores, workers.memory, workers.limit)
-		f := &writeFault{target: addr, client: &http.Transport{TLSClientConfig: clientTLS, ForceAttemptHTTP2: true}}
+		// Each transport initializes its own HTTP/2 protocol list on first use.
+		f := &writeFault{target: addr, client: &http.Transport{TLSClientConfig: clientTLS.Clone(), ForceAttemptHTTP2: true}}
 		srv := httptest.NewUnstartedServer(f)
 		srv.TLS = serverTLS.Clone()
 		srv.StartTLS()

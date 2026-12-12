@@ -34,6 +34,22 @@ func TestCodeWords(t *testing.T) {
 	}
 }
 
+func TestEscapeStringContinuation(t *testing.T) {
+	for _, sep := range []string{"\n", "\r", " \r\n\t", "\f\n", " -- line\r\n -- next\n"} {
+		query := "SELECT e'one'" + sep + "'two'\n'it\\'s; ok' FROM t"
+		if got := CodeWords(query); !reflect.DeepEqual(got, []string{"SELECT", "E", "FROM", "T"}) {
+			t.Errorf("CodeWords(%q) = %q", query, got)
+		}
+	}
+	// Without a continuation the backslash cannot hide the closing quote.
+	for _, sep := range []string{" ", "\v\n", "\n/* break */", ",\n", " +\n"} {
+		query := "SELECT E'one'" + sep + "'two\\' FROM t"
+		if got := CodeWords(query); !reflect.DeepEqual(got, []string{"SELECT", "E", "FROM", "T"}) {
+			t.Errorf("CodeWords(%q) = %q", query, got)
+		}
+	}
+}
+
 func TestQuotedIdentifiers(t *testing.T) {
 	got := QuotedIdentifiers(`SELECT "Duckdb_Secrets", 'x', "a""b" FROM t`)
 	want := []string{"duckdb_secrets", `a"b`}

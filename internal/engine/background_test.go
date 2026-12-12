@@ -1,9 +1,97 @@
 package engine
 
 import (
+	"context"
+	"database/sql/driver"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/duckdb/duckdb-go/v2"
 )
+
+// Hold a balance across Close, then hold the lowering that it starts. Both
+// must finish before either connector closes, whichever started the balance.
+func TestCloseWaitsForMemoryBalance(t *testing.T) {
+	for _, source := range []string{"background", "synchronous"} {
+		t.Run(source, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testCloseDuringBalance(t, source == "synchronous")
+			})
+		})
+	}
+}
+
+func testCloseDuringBalance(t *testing.T, synchronous bool) {
+	// Open both DuckDBs in memory even on platforms without per-thread
+	// priorities. The connector hook stops the actual SET memory_limit.
+	open := func(init func(driver.ExecerContext) error) *Engine {
+		t.Helper()
+		connector, err := duckdb.NewConnector("", init)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := newParser()
+		if err != nil {
+			_ = connector.Close()
+			t.Fatal(err)
+		}
+		return &Engine{connector: connector, parser: p, bgWake: make(chan struct{}, 1)}
+	}
+	e := open(nil)
+	lowering, finishLower := make(chan struct{}), make(chan struct{})
+	bg := open(func(driver.ExecerContext) error {
+		if e.bgLowering.Load() {
+			close(lowering)
+			<-finishLower
+		}
+		return nil
+	})
+	e.catalog = "test"
+	e.limit.Store(512 << 20)
+	bg.current.Store(1 << 30)
+	e.fgRead.Store(time.Now().UnixNano())
+	balancing, finishBalance := make(chan struct{}), make(chan struct{})
+	e.WatchForeground(func() bool {
+		close(balancing)
+		<-finishBalance
+		return false
+	})
+	e.startBalancing(bg)
+	if synchronous {
+		go func() { e.UsingBackground(t.Context())() }()
+	} else {
+		e.balanceNow()
+	}
+	<-balancing
+	closed := make(chan error, 1)
+	go func() { closed <- e.Close() }()
+	checkWaiting := func(stage string) {
+		t.Helper()
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			t.Fatalf("Close returned during %s: %v", stage, err)
+		default:
+		}
+	}
+	checkWaiting("balance")
+	if got, err := e.Background(context.Background()); err == nil || got != nil {
+		t.Fatal("Background returned a database during shutdown")
+	}
+	// A late synchronous request must not queue behind the paused balance.
+	e.UsingBackground(t.Context())()
+	close(finishBalance)
+	<-lowering
+	checkWaiting("limit change")
+	close(finishLower)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if got := bg.current.Load(); got <= 0 || got > e.limit.Load() {
+		t.Fatalf("background limit after Close = %d bytes, want at most %d", got, e.limit.Load())
+	}
+}
 
 // TestBalancedLimits checks how the two DuckDBs share the memory limit: a
 // heavy statement alone may use it all, the first's caches giving way to it;

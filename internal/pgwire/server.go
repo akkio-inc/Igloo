@@ -893,6 +893,12 @@ func New(engine Engine, opts Options, log *slog.Logger) (*Server, error) {
 		wire.Statements(newStatementCache),
 		wire.Portals(newPortalCache),
 		wire.TxStatus(txStatus),
+		wire.SyncConn(syncTransaction),
+		wire.CommandError(func(ctx context.Context, err error) {
+			if sess := sessionFrom(ctx); sess != nil {
+				sess.commandFailed(err)
+			}
+		}),
 		wire.GlobalParameters(serverParameters),
 		wire.ExtendTypes(extendTypes),
 		// The protocol library logs query text at debug level, which would
@@ -922,18 +928,26 @@ func (s *Server) Serve(l net.Listener) error {
 	return s.wire.Serve(s.startup.listener(l))
 }
 
-// Shutdown stops accepting connections and waits for open ones to finish
-// until ctx is done.
+// Shutdown drains SQL commands until ctx ends, then cancels and joins them.
 func (s *Server) Shutdown(ctx context.Context) error {
+	return s.ShutdownAfter(ctx, nil)
+}
+
+// ShutdownAfter drains the wire listener while the other front ends drain.
+// Join their embedded sessions before tearing down shared SQL resources.
+func (s *Server) ShutdownAfter(ctx context.Context, waitForClients func()) error {
 	s.indexBuilds.stopped.Store(true)
-	err := s.wire.Shutdown(ctx)
+	err := s.wire.Drain(ctx)
+	if waitForClients != nil {
+		waitForClients()
+	}
 	s.stopClientWatch.Do(func() { close(s.clientWatchStop) })
 	s.stopLateWrites.Do(func() { close(s.lateWritesStop) })
 	s.lateWrites.Wait()
 	err = errors.Join(err, s.closeBackground())
 	s.idDeferred.stop()
 	if s.analyzer != nil {
-		s.analyzer.close(ctx)
+		s.analyzer.close(context.WithoutCancel(ctx))
 	}
 	s.gov.close()
 	return err
@@ -991,6 +1005,7 @@ type session struct {
 	// the wire statement that owns it, so none outlive the connection.
 	open     map[*wire.PreparedStatement]*statement
 	inTx     bool
+	implicit bool // the wire Sync or end of this simple Query owns the transaction
 	txFailed bool
 	// txTables are the tables the open transaction block read, which
 	// maintenance leaves be until it ends.
@@ -1308,9 +1323,7 @@ func (s *Server) openSession(ctx context.Context) (context.Context, error) {
 		if isOutOfMemory(err) {
 			// Other statements hold the memory: again alone, as a statement
 			// runs alone (see runAloneTurn).
-			wait, stop := context.WithTimeout(ctx, aloneWait)
-			done, _, aerr := s.workload.Admit(wait, workload.Limits{Alone: true})
-			stop()
+			done, aerr := s.admitSetupAlone(ctx, sess)
 			if aerr == nil {
 				_, err = conn.ExecContext(ctx, stmt, nil)
 				done()
@@ -1345,7 +1358,7 @@ func (s *Server) closeSession(ctx context.Context) error {
 		return nil
 	}
 
-	sess.closeCursors(ctx, true)
+	sess.closeCursors(ctx)
 	sess.dropModelResults(s.modelRuntime)
 	var errs []error
 	for ps := range sess.open {
@@ -1501,10 +1514,34 @@ var errServerExiting = pgerror.WithCode(errors.New("canceling statement: Igloo i
 	"canceled for running out of memory did not stop and memory was nearly gone; run this statement again once it is back"), codes.AdminShutdown)
 
 // runLocal runs st on this replica, unless failLocal, a test's, fails it.
-func (s *Server) runLocal(ctx context.Context, sess *session, st *statement, args []driver.NamedValue, w wire.DataWriter) error {
+func (s *Server) runLocal(ctx context.Context, sess *session, st *statement, args []driver.NamedValue, w wire.DataWriter) (err error) {
 	if s.failLocal != nil {
 		if err := s.failLocal(ctx, st); err != nil {
 			return err
+		}
+	}
+	// Start the batch on the first local execution, after resolving cache
+	// hits and worker placement. Reads also share the transaction until Sync.
+	if tw, ok := w.(*tagWriter); ok && tw.extended && st.needsTransaction() {
+		if !sess.inTx {
+			if err := s.beginImplicit(ctx, sess); err != nil {
+				return err
+			}
+			// DuckDB aborts a block on execution failures. If this was its
+			// first statement, roll back before restoring settings or retrying
+			// with another plan. Never discard earlier statements to retry.
+			defer func() {
+				if err != nil && sess.implicit {
+					if rollback := sess.endTransaction(ctx, false); rollback != nil {
+						err = errors.Join(err, rollback)
+					}
+				}
+			}()
+		}
+		if st.bindsSession {
+			if err := st.reprepare(ctx, sess.conn); err != nil {
+				return err
+			}
 		}
 	}
 	return s.runStatement(ctx, sess, st, args, w)
@@ -1702,7 +1739,7 @@ func (sess *session) runCancelable(ctx context.Context, query string, fn func(co
 	if timeout := sess.queuedTimeout(); timeout > 0 {
 		queued, cancelQueued = context.WithTimeout(ctx, timeout)
 	}
-	release, leave, err := sess.admit(queued)
+	release, leave, err := sess.admit(queued, query)
 	cancelQueued()
 	if err != nil {
 		return err
@@ -1829,23 +1866,16 @@ func (s *Server) ShedMemory(available int64) bool {
 // observe updates transaction state after a statement runs, so ReadyForQuery
 // tells clients and poolers whether a transaction is open or failed.
 func (sess *session) observe(st *statement, err error) {
-	if st != nil && st.stmtType == duckdb.STATEMENT_TYPE_TRANSACTION {
-		if err == nil || isTransactionEnd(st.query) {
-			// BEGIN inside a block, and COMMIT or ROLLBACK outside one,
-			// change nothing (see redundantTransaction).
-			switch change := transactionChange(st.query); {
-			case change > 0 && !sess.inTx:
-				sess.inTx, sess.txFailed = true, false
-				sess.savepoints, sess.changes = nil, 0
-			case change < 0 && sess.inTx:
-				sess.inTx, sess.txFailed = false, false
-				sess.savepoints, sess.changes = nil, 0
-				sess.txTables.clear()
-				// Cursors without WITH HOLD end with their transaction.
-				sess.closeCursors(context.Background(), false)
-			}
-			return
+	if errors.Is(err, wire.ErrSuspendedHandlerClosed) {
+		return
+	}
+	if st != nil && st.stmtType == duckdb.STATEMENT_TYPE_TRANSACTION && err == nil {
+		// Only the code that actually ends a DuckDB transaction clears it.
+		if opensBlock(st) && !sess.inTx {
+			sess.inTx = true
+			sess.txFailed, sess.savepoints, sess.changes = false, nil, 0
 		}
+		return
 	}
 	if st != nil {
 		// A block keeps the tables of a statement that ran in it by a way
@@ -1904,6 +1934,11 @@ func (s *Server) parse(ctx context.Context, q wire.Query) (wire.PreparedStatemen
 	if strings.IndexByte(q.Query, 0) >= 0 {
 		return nil, pgerror.WithCode(errors.New(`invalid byte sequence for encoding "UTF8": 0x00`), codes.CharacterNotInRepertoire)
 	}
+	// DuckDB's multi-statement prepare executes every prefix. Count the
+	// client's SQL before translation or DuckDB's internal PIVOT expansion.
+	if !q.SimpleQuery && strings.Contains(q.Query, ";") && len(sqllex.Split(q.Query)) > 1 {
+		return nil, wire.NewErrMultipleCommandsStatements()
+	}
 	sess := sessionFrom(ctx)
 	user, err := s.refreshUser(ctx, sess)
 	if err == nil {
@@ -1929,7 +1964,7 @@ func (s *Server) parse(ctx context.Context, q wire.Query) (wire.PreparedStatemen
 			s.recordQuery(sess, queryRecord{text: q.Query, start: time.Now(), err: err, rows: -1})
 			return nil, err
 		}
-		return s.copyFromStdinStatement(sess, q.Query, c), nil
+		return s.copyFromStdinStatement(sess, q, c), nil
 	}
 	if ps, ok := s.dialectCommand(sess, q.Query); ok {
 		return ps, nil
@@ -2294,7 +2329,8 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		}
 
 		start := time.Now()
-		tw := &tagWriter{DataWriter: w}
+		_, network := wire.GetSession(ctx)
+		tw := &tagWriter{DataWriter: w, extended: network && !q.SimpleQuery}
 		// A statement that calls AI functions starts them now, before it
 		// binds again and reads its tables (see beginAI).
 		var aist *ai.Statement
@@ -2401,10 +2437,6 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		// Whatever happens to the run, those waiting for it go on.
 		defer s.finishResult(fill, errUnfinished)
 		var parts distParts
-		// Hold the catalog lock only while the statement runs, not through
-		// the metrics and ownership bookkeeping below, to keep the exclusive
-		// window short (see catalogRunLock, holdCatalog).
-		releaseCatalog := s.catalogRunLock(sess, st)
 		if s.beforeRun != nil {
 			s.beforeRun(sess, q.Query)
 		}
@@ -2430,6 +2462,18 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		sess.wl.apart = s.runsApart(sess, st)
 		sess.wl.planned = func(ctx context.Context) (int64, bool) { return s.planned(ctx, sess, st) }
 		err = sess.runCancelable(ctx, q.Query, func(ctx context.Context) error {
+			// Admission must precede the execution lock. A slot holder can
+			// still need a shared catalog bind. Drop the lock before any
+			// retry that has to wait for another reservation.
+			defer s.catalogRunLock(sess, st)()
+			if g := st.guard; g != nil && g.catalogGen != s.catalogGeneration() {
+				release := s.shareCatalog(sess)
+				err := s.recheck(ctx, sess, st)
+				release()
+				if err != nil {
+					return err
+				}
+			}
 			runOnce := func() error {
 				p, done, err := s.runDistributed(ctx, sess, sess.currentUser(), st, args, tw, sessionMode(sess, sess.currentUser()))
 				parts = p
@@ -2481,7 +2525,7 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 				return err
 			}
 			// Its AI functions run under aist (see aiRunning).
-			return sess.aiRunning(ctx, aist, func() error {
+			runErr := sess.aiRunning(ctx, aist, func() error {
 				if explaining {
 					// EXPLAIN says what the AI functions would send, and which
 					// model each forecast's name means (see tsforecast.go).
@@ -2505,6 +2549,22 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 				}
 				return run()
 			})
+			executedDDL := st.stmtType == duckdb.STATEMENT_TYPE_EXECUTE && sess.executeHolds(st.query)
+			if runErr == nil && (changesCatalog(st.stmtType) || executedDDL) {
+				if tablesOnly(st) {
+					s.ddlGen.Add(1)
+				} else {
+					s.catalogChanged()
+				}
+				sess.ddlCount++
+				if sess.inTx {
+					sess.pendingCatalog = s
+				}
+				if executedDDL {
+					sess.temps, sess.tempMacros = true, true
+				}
+			}
+			return runErr
 		})
 		var spend *ai.Spend
 		if aist != nil && !explaining {
@@ -2519,22 +2579,6 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 			// long it took.
 			parts, st.filled = *st.filled, nil
 		}
-		executedDDL := st.stmtType == duckdb.STATEMENT_TYPE_EXECUTE && sess.executeHolds(st.query)
-		if err == nil && (changesCatalog(st.stmtType) || executedDDL) {
-			if tablesOnly(st) {
-				s.ddlGen.Add(1)
-			} else {
-				s.catalogChanged()
-			}
-			sess.ddlCount++
-			if sess.inTx {
-				sess.pendingCatalog = s
-			}
-			if executedDDL {
-				sess.temps, sess.tempMacros = true, true
-			}
-		}
-		releaseCatalog()
 		s.finishResult(fill, err)
 		var used *audit.Resources
 		if err == nil {
@@ -3370,7 +3414,7 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 	}
 	st.bitmaps = bitmaps
 	if indexCandidate && st.stmtType == duckdb.STATEMENT_TYPE_SELECT {
-		st.indexPins, st.indexed, st.text = indexPins, indexed, source
+		st.indexPins, st.indexed = indexPins, indexed
 	}
 	if pivot && st.stmtType != duckdb.STATEMENT_TYPE_SELECT {
 		// multipleStatements let through what it takes for a query.
@@ -3395,7 +3439,12 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 		_ = st.close()
 		return fail(pgError(s.bindDiagnostic(ctx, sess, user, protected, err)))
 	}
-	st.guard = g
+	st.guard, st.text = g, source
+	if st.onlyReads() || st.isDML() {
+		st.bindsSession = slices.ContainsFunc(functionReferences(st.prepared), func(name string) bool {
+			return sessionFunctions[name]
+		})
+	}
 	binds := sess.binds.Load()
 	if user.Role != auth.RoleAdmin && st.stmtType == duckdb.STATEMENT_TYPE_SET {
 		// A parameter no one has is not one only admins may set.
@@ -3454,10 +3503,10 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 		st.ids = ids
 	}
 	if counts != nil && st.stmtType == duckdb.STATEMENT_TYPE_SELECT {
-		st.idCounts, st.text = counts, source
+		st.idCounts = counts
 	}
 	if source != text && st.stmtType == duckdb.STATEMENT_TYPE_SELECT {
-		st.reportCall, st.text = true, source
+		st.reportCall = true
 	}
 	// A statement that lists the catalog's tables or views walks the set and
 	// holds the catalog lock exclusively when it runs (see catalogRunLock);

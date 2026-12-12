@@ -173,7 +173,15 @@ func (p *Portal) execute(ctx context.Context, limit Limit, reader *buffer.Reader
 				// no later Execute can impose a limit on remaining rows.
 				batchable: limit == NoLimit,
 			}
+			defer func() {
+				if dw.release != nil {
+					dw.release()
+				}
+			}()
 			err := p.statement.fn(ctx, dw, p.parameters)
+			if err == nil && dw.deliver != nil {
+				err = dw.deliver()
+			}
 			if err != nil && !errors.Is(err, ErrSuspendedHandlerClosed) {
 				p.err = err
 			}

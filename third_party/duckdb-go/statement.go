@@ -70,7 +70,7 @@ func (s *Stmt) checkState() error {
 // Implements the driver.Stmt interface.
 func (s *Stmt) Close() error {
 	if s.rows {
-		panic("database/sql/driver: misuse of duckdb driver: Close with active Rows")
+		return errActiveRows
 	}
 	if s.closed {
 		panic("database/sql/driver: misuse of duckdb driver: double Close of Stmt")
@@ -574,7 +574,7 @@ func (s *Stmt) ExecContext(ctx context.Context, nargs []driver.NamedValue) (driv
 	defer cleanupCtx()
 
 	var res *mapping.Result
-	if err := runWithCtxInterrupt(ctx, s.conn.conn, func(wctx context.Context) error {
+	if err := runWithCtxInterrupt(ctx, s.conn, func(wctx context.Context) error {
 		var executeErr error
 		res, executeErr = s.execute(wctx, nargs)
 		return executeErr
@@ -672,7 +672,7 @@ func (s *Stmt) ExecBound(ctx context.Context) (driver.Result, error) {
 	defer cleanupCtx()
 
 	var res *mapping.Result
-	if err := runWithCtxInterrupt(ctx, s.conn.conn, func(wctx context.Context) error {
+	if err := runWithCtxInterrupt(ctx, s.conn, func(wctx context.Context) error {
 		var executeBoundErr error
 		res, executeBoundErr = s.executeBound(wctx)
 		return executeBoundErr
@@ -697,7 +697,7 @@ func (s *Stmt) QueryContext(ctx context.Context, nargs []driver.NamedValue) (dri
 	defer cleanupCtx()
 
 	var res *mapping.Result
-	if err := runWithCtxInterrupt(ctx, s.conn.conn, func(wctx context.Context) error {
+	if err := runWithCtxInterrupt(ctx, s.conn, func(wctx context.Context) error {
 		var executeErr error
 		res, executeErr = s.execute(wctx, nargs)
 		return executeErr
@@ -726,7 +726,7 @@ func (s *Stmt) QueryBound(ctx context.Context) (driver.Rows, error) {
 	defer cleanupCtx()
 
 	var res *mapping.Result
-	if err := runWithCtxInterrupt(ctx, s.conn.conn, func(wctx context.Context) error {
+	if err := runWithCtxInterrupt(ctx, s.conn, func(wctx context.Context) error {
 		var executeBoundErr error
 		res, executeBoundErr = s.executeBound(wctx)
 		return executeBoundErr
@@ -745,7 +745,7 @@ func (s *Stmt) execute(ctx context.Context, args []driver.NamedValue) (*mapping.
 		panic("database/sql/driver: misuse of duckdb driver: ExecContext or QueryContext after Close")
 	}
 	if s.rows {
-		panic("database/sql/driver: misuse of duckdb driver: ExecContext or QueryContext with active Rows")
+		return nil, errActiveRows
 	}
 
 	if err := s.BindWithCtx(ctx, args); err != nil {
@@ -765,7 +765,7 @@ func interruptRoutine(mainDoneCh, bgDoneCh *chan struct{}, ctx context.Context, 
 	select {
 	// Await an interrupt on the context.
 	case <-ctx.Done():
-		mapping.Interrupt(conn.conn)
+		conn.Interrupt()
 		break
 	// Await a done-signal on the main channel.
 	// Reading from a closed channel succeeds immediately.

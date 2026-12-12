@@ -91,7 +91,7 @@ func (conn *Conn) QueryContext(ctx context.Context, query string, args []driver.
 	defer cleanupCtx()
 
 	var rows driver.Rows
-	err := runWithCtxInterrupt(ctx, conn.conn, func(wctx context.Context) error {
+	err := runWithCtxInterrupt(ctx, conn, func(wctx context.Context) error {
 		prepared, err := conn.prepareStmts(wctx, query)
 		if err != nil {
 			return err

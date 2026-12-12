@@ -209,7 +209,11 @@ func (c *resultCache) finish(fill *resultFill, err error, version uint64) {
 	}
 	fill.finished = true
 	f := fill.flight
-	keep := err == nil && !fill.over && fill.tag != "" && version == f.version
+	// Every entry owns a digest in the map, a list node, the result
+	// header (including its copy of the digest), and its completion tag.
+	const entryOverhead = 32 + 40 + 96
+	fill.size += entryOverhead + int64(len(fill.tag))
+	keep := err == nil && !fill.over && fill.size <= fill.max && fill.tag != "" && version == f.version
 	c.mu.Lock()
 	keep = keep && c.gen == f.gen
 	if c.flights[fill.key] == f {
@@ -264,6 +268,14 @@ func (c *resultCache) drop(e *list.Element) {
 
 // replay sends a kept result, as its run sent it.
 func (res *cachedResult) replay(w wire.DataWriter) error {
+	if portal := limitedPortal(w); portal != nil {
+		portal.DeferRows(func() error { return res.send(w) }, nil)
+		return nil
+	}
+	return res.send(w)
+}
+
+func (res *cachedResult) send(w wire.DataWriter) error {
 	for i := 0; i < len(res.rows); i += rowBatch {
 		if err := wire.WriteRows(w, res.rows[i:min(i+rowBatch, len(res.rows))]); err != nil {
 			return err
@@ -298,6 +310,12 @@ func (s *Server) fromCache(ctx context.Context, sess *session, st *statement, ar
 		return false, nil, nil, nil
 	}
 	served, fill, err := c.answer(ctx, key, s.dataStamp(st.loads), st.loads, w)
+	// A limited portal can be left suspended indefinitely. Never leave
+	// its own session (or any other waiter) behind a partial fill.
+	if fill != nil && limitedPortal(w) != nil {
+		s.finishResult(fill, errUnfinished)
+		fill = nil
+	}
 	return served, fill, &key, err
 }
 
@@ -370,14 +388,13 @@ const maxMemos = 10000
 // statementKey tells text apart as memoStatement does: by the text, as
 // DuckDB is to prepare it, the dialect, the user with their built-in and
 // custom roles, the session's settings, and the generations of the
-// catalog, its views and the policies; and by the session itself when it
-// may have temporary objects. ok is false for a statement it does not
-// answer so.
+// catalog, its views and the policies. A session with temporary objects
+// must bind the query before checking the ordinary result cache.
 func (s *Server) statementKey(ctx context.Context, sess *session, user auth.User, text string) (resultKey, bool) {
 	// A statement with parameters is never noted (see noteStatement), and
 	// Snowflake's session variables are translated into the text, or read
 	// with getvariable(), whose results are never kept.
-	if s.results == nil || sess.resultCacheOff || sess.inTx || user.Role != auth.RoleAdmin || isIglooSQL(ctx) {
+	if s.results == nil || sess.resultCacheOff || sess.inTx || sess.temps || sess.tempMacros || user.Role != auth.RoleAdmin || isIglooSQL(ctx) {
 		return resultKey{}, false
 	}
 	settings, err := s.resultSettings(ctx, sess)
@@ -408,9 +425,6 @@ func (s *Server) statementKey(ctx context.Context, sess *session, user auth.User
 		views = s.ddl.Generation()
 	}
 	_ = binary.Write(h, binary.LittleEndian, [3]uint64{s.catalogGeneration(), s.gov.gen.Load(), views})
-	if sess.temps {
-		_ = binary.Write(h, binary.LittleEndian, sess.resultSalt)
-	}
 	var k resultKey
 	h.Sum(k[:0])
 	return k, true
@@ -468,7 +482,20 @@ func (s *Server) memoStatement(ctx context.Context, sess *session, user auth.Use
 		tw := &tagWriter{DataWriter: w}
 		served := false
 		var err error
-		if arrowWriterOf(w) == nil {
+		if err := sess.checkAborted(q.Query); err != nil {
+			return err
+		}
+		current, err := s.refreshUser(ctx, sess)
+		if err == nil {
+			err = s.refreshAccess(ctx, sess, current)
+		}
+		if err != nil {
+			return err
+		}
+		// Parse and Execute may be separated by SET, DDL, a transaction
+		// boundary, cache invalidation or a change of privileges.
+		key, eligible := s.statementKey(ctx, sess, current, q.Query)
+		if eligible && key == mk && arrowWriterOf(w) == nil && s.engine.ReloadTables(ctx, m.loads) == nil {
 			cctx, cached := sess.cancelable(ctx, q.Query)
 			var fill *resultFill
 			served, fill, err = c.answer(cctx, m.key, s.dataStamp(m.loads), m.loads, tw)
@@ -488,7 +515,7 @@ func (s *Server) memoStatement(ctx context.Context, sess *session, user auth.Use
 			return pgError(err)
 		}
 		// Gone meanwhile: prepared and run as any other statement.
-		ps, err := s.preparedQuery(ctx, sess, user, q, tr)
+		ps, err := s.preparedQuery(ctx, sess, current, q, tr)
 		if err != nil {
 			return err
 		}
@@ -503,7 +530,7 @@ func (s *Server) memoStatement(ctx context.Context, sess *session, user auth.Use
 
 // sameColumns reports whether a and b describe the same columns.
 func sameColumns(a, b wire.Columns) bool {
-	return slices.EqualFunc(a, b, func(x, y wire.Column) bool { return x.Name == y.Name && x.Oid == y.Oid })
+	return slices.EqualFunc(a, b, func(x, y wire.Column) bool { return x.Name == y.Name && sameColumnType(x, y) })
 }
 
 // errUnfinished ends a run whose statement's handling stopped before it
@@ -701,8 +728,8 @@ func (s *Server) judgeResult(ctx context.Context, sess *session, st *statement) 
 	if err != nil {
 		return false, nil
 	}
-	for _, w := range sqllex.CodeWords(st.prepared) {
-		if f.unstable[strings.ToLower(w)] {
+	for _, name := range functionReferences(st.prepared) {
+		if f.unstable[name] {
 			return false, nil
 		}
 	}

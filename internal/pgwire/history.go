@@ -269,6 +269,7 @@ func (s *Server) audited(sess *session, text string, fn wire.PreparedStatementFn
 		if err == nil {
 			err = fn(ctx, tw, params)
 		}
+		sess.commandFailed(err)
 		s.recordQuery(sess, queryRecord{text: text, start: start, err: err, rows: tw.rows()})
 		return err
 	}
@@ -278,7 +279,8 @@ func (s *Server) audited(sess *session, text string, fn wire.PreparedStatementFn
 // rows it wrote if the tag does not count them (see rowsTaker).
 type tagWriter struct {
 	wire.DataWriter
-	tag string
+	tag      string
+	extended bool // the client ends this group with Sync
 	// wrote is the rows a CREATE TABLE ... AS wrote, if took.
 	wrote int64
 	took  bool

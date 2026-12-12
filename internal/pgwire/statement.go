@@ -35,7 +35,10 @@ const (
 type statement struct {
 	stmt     *duckdb.Stmt
 	stmtType duckdb.StmtType
-	query    string
+	// DuckDB can fold session functions such as current_transaction_id()
+	// at bind time, before an extended Execute opens its transaction.
+	bindsSession bool
+	query        string
 	// prepared is the text DuckDB prepared: query with array parameters
 	// typed (see typeArrayParams).
 	prepared string
@@ -117,11 +120,11 @@ type statement struct {
 	// which writes their ids too (see idassign.go).
 	ids *idWrite
 	// idCounts is set for a query that counts member columns through ID
-	// domains' ids, or would once their tables have every row's, and text
-	// is the statement as prepareChecked got it, to prepare it again when
-	// those tables change (see idcount.go).
+	// domains' ids, or would once their tables have every row's.
 	idCounts *idCounts
-	text     string
+	// text is the input to prepareChecked, before rewriting. Rebind it
+	// when name resolution or a table used by a rewrite changes.
+	text string
 	// ai says the statement calls AI functions, which DuckDB bound as it
 	// was prepared: they run under an ai.Statement begun before each run
 	// (see beginAI).
@@ -275,13 +278,19 @@ func (st *statement) freshForRun(ctx context.Context, conn *duckdb.Conn) error {
 	return nil
 }
 
+func sameColumnType(a, b wire.Column) bool {
+	return a.Oid == b.Oid && a.Width == b.Width && a.TypeModifier == b.TypeModifier
+}
+
 // sameShape reports whether a and b have the same type, result columns
 // and parameters. names compares the columns' names too: a statement that
 // policies rewrote names a column for an expression after its rewritten
 // text, so it keeps the names the client was given for the original.
 func sameShape(a, b *statement, names bool) bool {
 	return a.stmtType == b.stmtType && a.kind == b.kind && slices.Equal(a.params, b.params) &&
-		slices.EqualFunc(a.columns, b.columns, func(x, y wire.Column) bool { return (!names || x.Name == y.Name) && x.Oid == y.Oid })
+		slices.EqualFunc(a.columns, b.columns, func(x, y wire.Column) bool {
+			return (!names || x.Name == y.Name) && sameColumnType(x, y)
+		})
 }
 
 func (st *statement) describe(clientOIDs []uint32) error {
@@ -302,6 +311,11 @@ func (st *statement) describe(clientOIDs []uint32) error {
 	}
 
 	st.kind = classify(st.stmtType, names)
+	// DuckDB also calls the affected-row count "Count". A top-level
+	// RETURNING clause wins over that fallback, even for a single column.
+	if st.kind == command && n > 0 && st.isDML() && topLevelKeyword(st.query, "RETURNING") >= 0 {
+		st.kind = returnsRows
+	}
 	if st.kind == returnsRows {
 		for i, name := range names {
 			if t, err := st.stmt.ColumnType(i); err == nil && t == duckdb.TYPE_INVALID {
@@ -356,7 +370,7 @@ func classify(t duckdb.StmtType, columns []string) kind {
 		duckdb.STATEMENT_TYPE_CALL, duckdb.STATEMENT_TYPE_RELATION:
 		return returnsRows
 	case duckdb.STATEMENT_TYPE_INSERT, duckdb.STATEMENT_TYPE_UPDATE, duckdb.STATEMENT_TYPE_DELETE,
-		duckdb.STATEMENT_TYPE_EXECUTE:
+		statementTypeMergeInto, duckdb.STATEMENT_TYPE_EXECUTE:
 		if len(columns) == 1 && columns[0] == "Count" {
 			return command
 		}
@@ -394,6 +408,19 @@ func (st *statement) run(ctx context.Context, args []driver.NamedValue, w wire.D
 		return st.runArrow(ctx, args, w, aw)
 	}
 
+	if portal := limitedPortal(w); portal != nil {
+		rows, err := st.stmt.QueryDetachedContext(ctx, args)
+		if err != nil {
+			return err
+		}
+		// Another execution may rebind st before the next fetch. Keep the
+		// encoders and column description that produced these rows.
+		result := *st
+		portal.DeferRows(func() error {
+			return result.sendRows(ctx, rows, w)
+		}, func() { _ = rows.Close() })
+		return nil
+	}
 	if !drains(w) && !st.streams {
 		return st.readRows(ctx, st.stmt.QueryContext, args, w)
 	}
@@ -466,6 +493,10 @@ func (st *statement) readRows(ctx context.Context, query func(context.Context, [
 		return err
 	}
 	defer rows.Close() //nolint:errcheck
+	return st.sendRows(ctx, rows, w)
+}
+
+func (st *statement) sendRows(ctx context.Context, rows driver.Rows, w wire.DataWriter) error {
 	if got := len(rows.Columns()); got > len(st.columns) {
 		// An untyped parameter in the result's expressions: DuckDB could not
 		// tell the result's columns before it had the parameter's value, and
@@ -505,6 +536,13 @@ func (st *statement) readRows(ctx context.Context, query func(context.Context, [
 		return err
 	}
 	return w.Complete(commandTag(st.stmtType, st.query, int64(w.Written())))
+}
+
+func limitedPortal(w wire.DataWriter) wire.PortalWriter {
+	if p, ok := drainerOf(w).(wire.PortalWriter); ok && !p.Drains() {
+		return p
+	}
+	return nil
 }
 
 // drains reports whether w, through Igloo's own wrappers, is a client's
@@ -660,6 +698,8 @@ func commandTag(t duckdb.StmtType, query string, n int64) string {
 		return fmt.Sprintf("UPDATE %d", n)
 	case duckdb.STATEMENT_TYPE_DELETE:
 		return fmt.Sprintf("DELETE %d", n)
+	case statementTypeMergeInto:
+		return fmt.Sprintf("MERGE %d", n)
 	case duckdb.STATEMENT_TYPE_COPY:
 		return fmt.Sprintf("COPY %d", n)
 	case duckdb.STATEMENT_TYPE_TRANSACTION:
@@ -709,6 +749,19 @@ func ddlTag(query string) string {
 		}
 	}
 	return words[0]
+}
+
+func (st *statement) isDML() bool {
+	switch st.stmtType {
+	case duckdb.STATEMENT_TYPE_INSERT, duckdb.STATEMENT_TYPE_UPDATE, duckdb.STATEMENT_TYPE_DELETE, statementTypeMergeInto:
+		return true
+	}
+	return false
+}
+
+func (st *statement) needsTransaction() bool {
+	return st.onlyReads() || st.isDML() || st.stmtType == duckdb.STATEMENT_TYPE_EXECUTE || st.stmtType == duckdb.STATEMENT_TYPE_COPY ||
+		changesCatalog(st.stmtType) && !st.changesIceberg
 }
 
 // transactionChange reports how a successful TRANSACTION statement changes

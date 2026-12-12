@@ -511,8 +511,14 @@ func (c copyIn) targetColumns(described []columnType) ([]copyColumn, error) {
 }
 
 // copyFromStdinStatement carries out c, the COPY ... FROM STDIN query.
-func (s *Server) copyFromStdinStatement(sess *session, query string, c copyIn) wire.PreparedStatements {
+func (s *Server) copyFromStdinStatement(sess *session, q wire.Query, c copyIn) wire.PreparedStatements {
 	return wire.Prepared(wire.NewStatement(func(ctx context.Context, w wire.DataWriter, _ []wire.Parameter) error {
+		query := q.Query
+		if _, network := wire.GetSession(ctx); network && !q.SimpleQuery && !sess.inTx {
+			if err := s.beginImplicit(ctx, sess); err != nil {
+				return err
+			}
+		}
 		start := time.Now()
 		rows, held, ran, err := s.copyFromStdin(ctx, sess, query, c, w)
 		if !ran {
