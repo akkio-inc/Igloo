@@ -114,7 +114,7 @@ func (api *API) handle(h func(*http.Request, Actor) (any, error)) http.HandlerFu
 		status, code := http.StatusOK, ""
 		if err != nil {
 			status, code = errorStatus(err)
-			if status == http.StatusInternalServerError {
+			if status == http.StatusInternalServerError && code == "INTERNAL_ERROR" {
 				api.log.Warn("clean room request failed", "recipient", recipient, "path", r.URL.Path, "err", err)
 				err = errors.New("the request failed; try again or ask the room's host")
 			}
@@ -130,7 +130,10 @@ func (api *API) handle(h func(*http.Request, Actor) (any, error)) http.HandlerFu
 // errorStatus answers an error of the service.
 func errorStatus(err error) (int, string) {
 	var refused *RefusedError
+	var final *FinalizationError
 	switch {
+	case errors.As(err, &final):
+		return http.StatusInternalServerError, "RUN_FINALIZATION_FAILED"
 	case errors.Is(err, ErrNotFound):
 		return http.StatusNotFound, "RESOURCE_DOES_NOT_EXIST"
 	case errors.Is(err, ErrExists):

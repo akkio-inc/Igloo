@@ -18,6 +18,7 @@ import (
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/config"
 	"github.com/akkio-inc/igloo/internal/sso"
+	"github.com/akkio-inc/igloo/internal/testdb"
 )
 
 type fixture struct {
@@ -593,5 +594,120 @@ func TestFilters(t *testing.T) {
 	}
 	if got := slice(items, 9, 2); got != nil {
 		t.Errorf("slice past the end: %v", got)
+	}
+}
+
+// patchBarrier lines up the HTTP requests at the transaction boundary,
+// before either store takes its lock.
+type patchBarrier struct {
+	auth.SCIMStore
+	modifier userModifier
+	arrived  chan struct{}
+	start    chan struct{}
+}
+
+func (b *patchBarrier) ModifySCIMUser(ctx context.Context, name string, fn func(*auth.User, *auth.SCIMUser) error) error {
+	b.arrived <- struct{}{}
+	select {
+	case <-b.start:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.modifier.ModifySCIMUser(ctx, name, fn)
+}
+
+func TestConcurrentUserPatch(t *testing.T) {
+	for _, backend := range []string{"memory", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			f := newFixture(t)
+			var dir interface {
+				auth.Store
+				auth.SCIMStore
+				userModifier
+			} = f.dir
+			if backend == "postgres" {
+				url := testdb.URL()
+				if url == "" {
+					t.Skip("IGLOO_TEST_DATABASE_URL not set")
+				}
+				pg, err := auth.OpenPostgresStore(t.Context(), url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(pg.Close)
+				if _, err := pg.EnsureAdmin(t.Context(), "root", "v"); err != nil {
+					t.Fatal(err)
+				}
+				dir = pg
+				f.h.users, f.h.accounts = pg, pg
+			}
+			if err := dir.Create(t.Context(), auth.User{Name: "bo", Role: auth.RoleReader}); err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Delete(t.Context(), "bo")
+			if err := dir.PutSCIMUser(t.Context(), auth.SCIMUser{User: "bo", UserName: "bo"}); err != nil {
+				t.Fatal(err)
+			}
+			barrier := &patchBarrier{dir, dir, make(chan struct{}, 2), make(chan struct{})}
+			f.h.scim = barrier
+			codes := make(chan int, 2)
+			for path, value := range map[string]string{"displayName": "Bo", "name.familyName": "Diaz"} {
+				go func() {
+					code, _ := f.call("PATCH", "/Users/bo", map[string]any{"Operations": []map[string]string{{"op": "replace", "path": path, "value": value}}})
+					codes <- code
+				}()
+			}
+			for range 2 {
+				select {
+				case <-barrier.arrived:
+				case <-time.After(5 * time.Second):
+					close(barrier.start)
+					t.Fatal("requests did not reach the patch transaction")
+				}
+			}
+			close(barrier.start)
+			for range 2 {
+				if code := <-codes; code != http.StatusOK {
+					t.Errorf("patch: %d", code)
+				}
+			}
+			u, err := dir.SCIMUser(t.Context(), "bo")
+			if err != nil || u.DisplayName != "Bo" || u.FamilyName != "Diaz" {
+				t.Fatalf("lost user update: %+v, %v", u, err)
+			}
+			// Account state participates in the same atomic change. A rejected
+			// email cannot partially disable the user or replace their profile.
+			if err := dir.Create(t.Context(), auth.User{Name: "taken", Role: auth.RoleReader, Email: "taken@example.com"}); err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Delete(t.Context(), "taken")
+			patch := func(email string) int {
+				code, _ := f.call("PATCH", "/Users/bo", map[string]any{"Operations": []map[string]any{
+					{"op": "replace", "path": "displayName", "value": "new"},
+					{"op": "replace", "path": "active", "value": false},
+					{"op": "replace", "path": "emails", "value": []map[string]string{{"value": email}}},
+				}})
+				return code
+			}
+			if code := patch("taken@example.com"); code != http.StatusConflict {
+				t.Fatalf("duplicate email: %d", code)
+			}
+			account, err := dir.Get(t.Context(), "bo")
+			if err != nil || account.Disabled || account.Email != "" {
+				t.Fatalf("account changed after rejection: %v, %v", account.Disabled, err)
+			}
+			profile, err := dir.SCIMUser(t.Context(), "bo")
+			if err != nil || profile.DisplayName != "Bo" {
+				t.Fatalf("profile changed after rejection: %v, %v", profile, err)
+			}
+			if code := patch("new@example.com"); code != http.StatusOK {
+				t.Fatalf("combined update: %d", code)
+			}
+			updated, err := dir.Get(t.Context(), "bo")
+			if err != nil || !updated.Disabled || updated.Email != "new@example.com" || updated.Epoch != account.Epoch+1 {
+				t.Fatalf("account update: disabled=%v, epoch=%d, err=%v", updated.Disabled, updated.Epoch, err)
+			}
+
+		})
 	}
 }

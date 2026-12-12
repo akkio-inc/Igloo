@@ -392,17 +392,27 @@ func (s *Service) deliverTo(ctx context.Context, in Integration, e event) {
 	rec := Record{ID: audit.NewID(s.nowFunc()), Type: RecordBuiltin, Name: e.builtin, Trigger: TriggerEvent,
 		Start: s.nowFunc(), Rows: -1, Integration: in.Name}
 	s.Deliver(in, e.msg, e.builtin == BuiltinFailedLogins, func(attempts int, err error) {
-		rec.Attempts, rec.State, rec.End = attempts, StateTriggered, s.nowFunc()
 		if err != nil {
-			rec.State, rec.Error = StateActionFailed, err.Error()
 			hctx, cancel := context.WithTimeout(context.Background(), recordTimeout)
 			if err := s.store.Hold(hctx, key, min(retryFailed, e.repeat)); err != nil {
 				s.log.Warn("could not release an operational alert", "alert", e.builtin, "integration", in.Name, "err", err)
 			}
 			cancel()
 		}
-		s.Record(context.Background(), rec)
+		s.RecordDelivery(rec, attempts, err)
 	})
+}
+
+// RecordDelivery writes the final outcome from a delivery callback.
+func (s *Service) RecordDelivery(rec Record, attempts int, err error) {
+	rec.Attempts, rec.State, rec.End = attempts, StateTriggered, s.nowFunc()
+	if err != nil {
+		rec.State, rec.Error = StateActionFailed, err.Error()
+		if attempts == 0 && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			rec.State = StateSkipped
+		}
+	}
+	s.Record(context.Background(), rec)
 }
 
 // Record adds r to the alert history, even while Igloo shuts down.

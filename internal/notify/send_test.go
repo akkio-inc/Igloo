@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/akkio-inc/igloo/internal/audit"
 )
 
 // receiver is a webhook receiver: it records each request and answers
@@ -405,5 +407,73 @@ func TestScrub(t *testing.T) {
 	}
 	if !strings.Contains(msg, "1 more") {
 		t.Errorf("short values garbled the message: %q", msg)
+	}
+}
+
+func TestCancellationAndDeliveryHistory(t *testing.T) {
+	rc := newReceiver(t, false)
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	rc.handle = func(http.ResponseWriter, *http.Request) bool { entered <- struct{}{}; <-release; return false }
+	store := NewMemoryStore()
+	s := newTestService(t, Options{Store: store})
+	defer s.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	in := Integration{Name: "ops", Type: TypeWebhook, Enabled: true, URL: rc.URL}
+	send := func(id string) (context.CancelFunc, <-chan error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.SendWithCallback(ctx, in, testMessage(), func(attempts int, err error) {
+				s.RecordDelivery(Record{ID: id, Type: RecordCall, Start: time.Now(), Integration: in.Name}, attempts, err)
+			})
+			done <- err
+		}()
+		return cancel, done
+	}
+	cancelActive, active := send("active")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request never started")
+	}
+	cancelQueued, queued := send("queued")
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		s.mu.Lock()
+		waiting := len(s.outboxes[in.Name])
+		s.mu.Unlock()
+		if waiting == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second request not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancelQueued()
+	cancelActive()
+	for _, ch := range []<-chan error{active, queued} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("caller kept waiting after cancellation")
+		}
+	}
+	unblock()
+	s.pending.Wait()
+	if got := len(rc.got()); got != 1 {
+		t.Fatalf("receiver got %d requests", got)
+	}
+	records, err := store.Records(t.Context(), audit.Viewer{All: true}, audit.Page{})
+	if err != nil || len(records) != 2 {
+		t.Fatalf("history: %v %v", records, err)
+	}
+	for _, r := range records {
+		if r.ID == "active" && (r.Attempts != 1 || r.State != StateTriggered || r.Error != "") || r.ID == "queued" && (r.Attempts != 0 || r.State != StateSkipped) {
+			t.Fatalf("incorrect outcome: %+v", r)
+		}
 	}
 }

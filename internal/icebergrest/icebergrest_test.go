@@ -1980,3 +1980,33 @@ func TestDisabledUsers(t *testing.T) {
 		t.Errorf("blocked: %d %v %s", w.Code, w.Header(), w.Body)
 	}
 }
+
+func TestCreateSurvivesCredentialOutage(t *testing.T) {
+	h := newHarness(t)
+	token := h.login("ada", "ada-password")
+	vended := []string{accessDelegation, vendedCredentials}
+	const path = "/v1/namespaces/team/tables"
+	h.vendor.err = errors.New("credential service offline")
+	w := h.request("POST", path, token, map[string]any{"name": "created"}, vended...)
+	if w.Code != http.StatusOK || w.Header().Get("Location") != path+"/created" || !strings.Contains(w.Header().Get("X-Igloo-Credentials"), "GET") {
+		t.Fatalf("creation and recovery: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "metadata-location") || strings.Contains(w.Body.String(), "storage-credentials") || strings.Contains(w.Body.String(), "lakekeeper") {
+		t.Fatalf("unexpected metadata: %s", w.Body)
+	}
+	qs := h.queries()
+	if len(qs) != 1 || qs[0].Outcome != audit.OutcomeOK || !slices.Equal(qs[0].TablesWritten, []string{"lake.team.created"}) || !strings.Contains(qs[0].Text, "credentials unavailable") {
+		t.Fatalf("history: %+v", qs)
+	}
+	if got := h.request("HEAD", path+"/created", token, nil); got.Code != http.StatusOK && got.Code != http.StatusNoContent {
+		t.Fatalf("missing created table: %d", got.Code)
+	}
+	if got := h.request("POST", path, token, map[string]any{"name": "staged", "stage-create": true}, vended...); got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("staged creation: %d", got.Code)
+	}
+	h.vendor.err = nil
+	loaded := h.request("GET", w.Header().Get("Location"), token, nil, vended...)
+	if loaded.Code != http.StatusOK || !strings.Contains(loaded.Body.String(), "scoped-write") {
+		t.Fatalf("recovery: %d %s", loaded.Code, loaded.Body)
+	}
+}

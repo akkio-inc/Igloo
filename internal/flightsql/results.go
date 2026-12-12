@@ -3,6 +3,7 @@ package flightsql
 import (
 	"bytes"
 	"context"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -23,7 +24,7 @@ const textBatchRows = 4096
 // arrives as text rows, which it gathers into batches of strings.
 type streamWriter struct {
 	ctx    context.Context
-	chunks chan<- flight.StreamChunk
+	chunks chan flight.StreamChunk
 	// ready receives the error that ended the statement before it sent
 	// anything, or nil once schema is set.
 	ready  chan error
@@ -61,7 +62,21 @@ func (w *streamWriter) finish(err error) {
 		w.ready <- err
 	case err != nil:
 		// The client sees it as the call's status, after the batches sent.
-		w.chunks <- flight.StreamChunk{Err: err}
+		select {
+		case w.chunks <- flight.StreamChunk{Err: err}:
+		case <-w.ctx.Done():
+			// A stalled reader may never make room. Discard buffered batches
+			// on cancellation and leave the terminal status for a later read.
+			for {
+				select {
+				case chunk := <-w.chunks:
+					chunk.Data.Release()
+				default:
+					w.chunks <- flight.StreamChunk{Err: err}
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -237,11 +252,11 @@ func paramValue(arr arrow.Array, i int) (any, error) {
 	case *array.Float64:
 		return a.Value(i), nil
 	case *array.String:
-		return a.Value(i), nil
+		return strings.Clone(a.Value(i)), nil
 	case *array.LargeString:
-		return a.Value(i), nil
+		return strings.Clone(a.Value(i)), nil
 	case *array.StringView:
-		return a.Value(i), nil
+		return strings.Clone(a.Value(i)), nil
 	case *array.Binary:
 		return bytes.Clone(a.Value(i)), nil
 	case *array.LargeBinary:

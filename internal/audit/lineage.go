@@ -114,7 +114,8 @@ func (m *MemoryStore) Lineage(_ context.Context, since time.Time) ([]Edge, error
 	}
 	edges := map[key]*Edge{}
 	var order []key
-	for _, q := range m.queries {
+	for i := range m.queries.size {
+		q := *m.queries.at(i)
 		if q.Outcome != OutcomeOK || q.Start.Before(since) {
 			continue
 		}
@@ -183,7 +184,8 @@ func (m *MemoryStore) TableUsage(_ context.Context, since time.Time) ([]TableUsa
 			}
 		}
 	}
-	for _, q := range m.queries {
+	for i := range m.queries.size {
+		q := *m.queries.at(i)
 		if q.Outcome != OutcomeOK || q.Start.Before(since) {
 			continue
 		}

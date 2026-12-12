@@ -336,6 +336,7 @@ type call struct {
 	// read and written are the tables the request read or changed, for the
 	// history.
 	read, written []auth.Object
+	created       bool // the upstream catalog confirmed a non-staged table creation
 	// detail adds to the request in the history, such as which
 	// credentials it got.
 	detail string

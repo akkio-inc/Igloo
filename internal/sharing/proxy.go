@@ -31,6 +31,8 @@ import (
 // retries. It also serves, from memory, the files Igloo makes for external
 // tables' views: the rows that deletion vectors delete (see vectors.go).
 
+var errRefreshActive = errors.New("the active refresh will renew the file link")
+
 // Proxy serves external tables' data files to DuckDB.
 type Proxy struct {
 	ln     net.Listener
@@ -284,6 +286,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			resp, err = p.fetch(r.Context(), f.url, r.Header.Get("Range"))
 		}
+	}
+	if errors.Is(err, errRefreshActive) {
+		// A non-retryable response lets DuckDB return to the outer refresh
+		// immediately, without its HTTP retry delay.
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
 	}
 	if err != nil {
 		p.log.Warn("could not read a shared data file", "table", f.table, "err", err)

@@ -163,8 +163,16 @@ func (h *handler) GetFlightInfoPreparedStatement(ctx context.Context, cmd fsql.P
 	if st.schema.NumFields() == 0 {
 		return sess.runNow(ctx, st, params, desc)
 	}
-	// The command itself is the ticket: DoGet runs the statement.
-	return flightInfo(st.schema, desc, desc.GetCmd()), nil
+	handle, err := sess.executionTicket(st, params, executionTTL)
+	if err != nil {
+		return nil, err
+	}
+	ticket, err := fsql.CreateStatementQueryTicket(handle)
+	if err != nil {
+		sess.cancel(string(handle))
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return flightInfo(st.schema, desc, ticket), nil
 }
 
 // runNow runs a statement that returns no rows, which the caller holds the
@@ -243,27 +251,48 @@ func (h *handler) DoPutPreparedStatementUpdate(ctx context.Context, cmd fsql.Pre
 		return 0, errNoStatement
 	}
 	var out countWriter
-	sent := false
+	// Look ahead once so a single-row update keeps its normal autocommit
+	// behavior. Stream subsequent Arrow batches in the same transaction.
 	for rdr.Next() {
-		rows, err := paramRows(rdr.RecordBatch())
+		first, err := paramRows(rdr.RecordBatch())
 		if err != nil {
-			return out.rows, err
+			return 0, err
 		}
-		if len(rows) == 0 {
+		if len(first) == 0 {
 			continue
 		}
-		sent = true
-		if err := sess.run(ctx, st, rows, &out); err != nil {
-			return out.rows, statusOf(err)
+		more := rdr.Next()
+		if err := rdr.Err(); err != nil {
+			return 0, status.Errorf(codes.InvalidArgument, "read parameters: %v", err)
 		}
+		err = sess.batch(ctx, more || len(first) > 1, func() error {
+			if err := sess.runRows(ctx, st, first, &out); err != nil {
+				return err
+			}
+			for ; more; more = rdr.Next() {
+				rows, err := paramRows(rdr.RecordBatch())
+				if err != nil {
+					return err
+				}
+				if err := sess.runRows(ctx, st, rows, &out); err != nil {
+					return err
+				}
+			}
+			if err := rdr.Err(); err != nil {
+				return status.Errorf(codes.InvalidArgument, "read parameters: %v", err)
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, statusOf(err)
+		}
+		return out.rows, nil
 	}
 	if err := rdr.Err(); err != nil {
-		return out.rows, status.Errorf(codes.InvalidArgument, "read parameters: %v", err)
+		return 0, status.Errorf(codes.InvalidArgument, "read parameters: %v", err)
 	}
-	if !sent {
-		if err := sess.run(ctx, st, bound, &out); err != nil {
-			return out.rows, statusOf(err)
-		}
+	if err := sess.run(ctx, st, bound, &out); err != nil {
+		return 0, statusOf(err)
 	}
 	return out.rows, nil
 }
@@ -298,9 +327,15 @@ func (h *handler) CancelFlightInfo(ctx context.Context, req *flight.CancelFlight
 func (sess *session) cancel(handle string) (*statement, bool) {
 	sess.mu.Lock()
 	if sess.running != nil && sess.runningHandle == handle {
-		st, canceled := sess.running, sess.es.Cancel()
+		st := sess.running
+		sess.cancelRun()
 		sess.mu.Unlock()
-		return st, canceled
+		return st, true
+	}
+	if ex := sess.executions[handle]; ex != nil {
+		sess.removeExecution(handle)
+		sess.mu.Unlock()
+		return ex.st, true
 	}
 	st, ok := sess.stmts[handle]
 	if !ok || !st.once {
@@ -365,23 +400,33 @@ func (sess *session) stream(ctx context.Context, handle []byte) (*arrow.Schema, 
 	if err := sess.acquire(ctx); err != nil {
 		return nil, nil, err
 	}
-	st, params, ok := sess.take(handle)
-	if !ok {
+	sess.mu.Lock()
+	select {
+	case <-sess.done:
+		sess.mu.Unlock()
+		sess.release()
+		return nil, nil, errSessionEnded
+	default:
+	}
+	st, params := sess.take(string(handle))
+	if st == nil {
+		sess.mu.Unlock()
 		sess.release()
 		return nil, nil, errNoStatement
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	sess.running, sess.runningHandle, sess.cancelRun = st, string(handle), cancel
+	sess.mu.Unlock()
 	// A small buffer lets DuckDB produce the next batch while the last
 	// one is sent.
 	chunks := make(chan flight.StreamChunk, 2)
 	w := &streamWriter{ctx: ctx, chunks: chunks, ready: make(chan error, 1)}
-	sess.mu.Lock()
-	sess.running, sess.runningHandle = st, string(handle)
-	sess.mu.Unlock()
 	go func() {
+		defer cancel()
 		defer close(chunks)
 		err := sess.run(ctx, st, params, w)
 		sess.mu.Lock()
-		sess.running, sess.runningHandle = nil, ""
+		sess.running, sess.runningHandle, sess.cancelRun = nil, "", nil
 		sess.mu.Unlock()
 		if st.once {
 			_ = st.ps.Close()

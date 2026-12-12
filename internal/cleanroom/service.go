@@ -840,12 +840,30 @@ func (s *Service) Run(ctx context.Context, a Actor, room, template string, value
 		s.log.Warn("clean room run failed", "room", room, "run", run.ID, "template", t.Name, "err", err)
 		run.Status, run.Error = RunFailed, classifyRunError(err)
 	}
-	if ferr := s.store.FinishRun(context.WithoutCancel(ctx), run); ferr != nil {
-		s.log.Warn("could not record the end of a run", "room", room, "run", run.ID, "err", ferr)
-	}
+	err = s.finalize(ctx, run, err)
 	s.log.Info("clean room run", "room", room, "template", t.Name, "version", t.Version, "requester", requester.Name,
 		"by", a.Name(), "status", run.Status, "rows", run.Rows)
 	return run, err
+}
+
+// FinalizationError distinguishes persistence failure from the execution's
+// own outcome. The run ID lets the caller check history without re-executing.
+type FinalizationError struct {
+	RunID                  int64
+	Status                 string
+	Persistence, Execution error
+}
+
+func (e *FinalizationError) Error() string {
+	return fmt.Sprintf("run %d %s, but its result could not be confirmed in history. Check that run ID before submitting another run", e.RunID, e.Status)
+}
+
+func (s *Service) finalize(ctx context.Context, run *Run, execution error) error {
+	if err := s.store.FinishRun(context.WithoutCancel(ctx), run); err != nil {
+		s.log.Warn("could not record the end of a run", "room", run.Room, "run", run.ID, "err", err)
+		return &FinalizationError{RunID: run.ID, Status: run.Status, Persistence: err, Execution: execution}
+	}
+	return execution
 }
 
 const (

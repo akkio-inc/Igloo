@@ -305,9 +305,10 @@ func (e *SendError) Error() string { return e.Msg }
 
 // delivery is a notification in an outbox.
 type delivery struct {
-	in  Integration
-	msg Message
-	low bool
+	queued context.Context // cancellation applies only until the first attempt
+	in     Integration
+	msg    Message
+	low    bool
 	// done is told how it went.
 	done func(attempts int, err error)
 }
@@ -317,6 +318,10 @@ type delivery struct {
 // be queued. low marks a low-priority notification. Errors never carry in's
 // secrets.
 func (s *Service) Deliver(in Integration, m Message, low bool, done func(attempts int, err error)) {
+	s.enqueue(s.ctx, in, m, low, done)
+}
+
+func (s *Service) enqueue(ctx context.Context, in Integration, m Message, low bool, done func(int, error)) {
 	fail := func(err error) {
 		s.metrics.sent(in.Type, err)
 		done(0, err)
@@ -329,10 +334,14 @@ func (s *Service) Deliver(in Integration, m Message, low bool, done func(attempt
 		fail(errors.New("Igloo is shutting down"))
 		return
 	}
+	if err := ctx.Err(); err != nil {
+		fail(err)
+		return
+	}
 	if m.Time.IsZero() {
 		m.Time = s.nowFunc()
 	}
-	d := delivery{in: in, msg: capped(m), low: low, done: done}
+	d := delivery{queued: ctx, in: in, msg: capped(m), low: low, done: done}
 	s.mu.Lock()
 	q, ok := s.outboxes[in.Name]
 	if !ok {
@@ -355,12 +364,25 @@ func (s *Service) Deliver(in Integration, m Message, low bool, done func(attempt
 // Send delivers m to in and waits for it to be sent, or to fail, or for ctx
 // to end. It returns how many attempts were made.
 func (s *Service) Send(ctx context.Context, in Integration, m Message) (attempts int, err error) {
+	return s.SendWithCallback(ctx, in, m, nil)
+}
+
+// SendWithCallback waits like Send, but reports the definitive outcome
+// exactly once to done even if the caller stops waiting. Before dispatch,
+// cancellation skips delivery. Once started, delivery uses the service's
+// lifetime through all attempts. Only done should write delivery history.
+func (s *Service) SendWithCallback(ctx context.Context, in Integration, m Message, done func(int, error)) (int, error) {
 	type result struct {
 		attempts int
 		err      error
 	}
 	res := make(chan result, 1)
-	s.Deliver(in, m, false, func(attempts int, err error) { res <- result{attempts, err} })
+	s.enqueue(ctx, in, m, false, func(attempts int, err error) {
+		if done != nil {
+			done(attempts, err)
+		}
+		res <- result{attempts, err}
+	})
 	select {
 	case r := <-res:
 		return r.attempts, r.err
@@ -399,7 +421,15 @@ func (s *Service) drain(name string, q chan delivery) {
 func (s *Service) send(ctx context.Context, d delivery) (attempts int, err error) {
 	in, m := d.in, d.msg
 	defer func() { s.metrics.sent(in.Type, err) }()
-	if err := s.take(ctx, in.Name, d.low); err != nil {
+	if err := d.queued.Err(); err != nil {
+		return 0, err
+	}
+	if err := s.take(d.queued, in.Name, d.low); err != nil {
+		return 0, err
+	}
+	// Dispatch boundary. From here the sender must determine the actual
+	// outcome, even if the original request has gone away.
+	if err := d.queued.Err(); err != nil {
 		return 0, err
 	}
 	for attempts = 1; ; attempts++ {
@@ -562,11 +592,15 @@ func (s *Service) take(ctx context.Context, name string, low bool) error {
 	}
 	select {
 	case <-ctx.Done():
-		s.mu.Lock()
-		b.tokens++
-		s.mu.Unlock()
-		return ctx.Err()
+	case <-s.ctx.Done():
 	case <-time.After(wait):
 		return nil
 	}
+	s.mu.Lock()
+	b.tokens++
+	s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.ctx.Err()
 }

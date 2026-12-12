@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -502,8 +503,11 @@ func (s *Store) BeginRun(ctx context.Context, r *Run, budgets map[string]int, re
 	})
 }
 
-// FinishRun records how a run ended.
+// FinishRun records a terminal result once, retrying only the persistence step.
 func (s *Store) FinishRun(ctx context.Context, r *Run) error {
+	if r.Status != RunSucceeded && r.Status != RunFailed && r.Status != RunRefused {
+		return fmt.Errorf("run %d has no terminal status", r.ID)
+	}
 	var columns, result []byte
 	if r.Columns != nil {
 		var err error
@@ -514,9 +518,44 @@ func (s *Store) FinishRun(ctx context.Context, r *Run) error {
 			return err
 		}
 	}
-	return s.pool.QueryRow(ctx, `UPDATE igloo_cleanroom.runs SET status = $2, error = $3, rows = $4, truncated = $5,
-		columns = $6, result = $7, finished_at = now() WHERE id = $1 RETURNING finished_at`,
-		r.ID, r.Status, r.Error, r.Rows, r.Truncated, columns, result).Scan(&r.Finished)
+	// A disconnect can lose the reply to an already committed UPDATE.
+	// A retry may observe that result but must never replace or redate it.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		err := s.pool.QueryRow(ctx, `UPDATE igloo_cleanroom.runs SET status = $2, error = $3, rows = $4, truncated = $5,
+			columns = $6, result = $7, finished_at = now() WHERE id = $1 AND status = $8 RETURNING finished_at`,
+			r.ID, r.Status, r.Error, r.Rows, r.Truncated, columns, result, RunRunning).Scan(&r.Finished)
+		if errors.Is(err, pgx.ErrNoRows) {
+			var status string
+			err = s.pool.QueryRow(ctx, `SELECT status, finished_at FROM igloo_cleanroom.runs WHERE id = $1`, r.ID).Scan(&status, &r.Finished)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err == nil && status != r.Status {
+				return fmt.Errorf("run %d already finished with status %s", r.ID, status)
+			}
+		}
+		if err == nil || attempt == 2 || !retryFinish(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond << attempt):
+		}
+	}
+}
+
+func retryFinish(err error) bool {
+	switch pgCode(err) {
+	case "40001", "40P01", "55P03", "57P01", "57P03", "53300":
+		return true
+	case "":
+		return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	default:
+		return strings.HasPrefix(pgCode(err), "08")
+	}
 }
 
 const runColumns = `id, room, template, version, requester, requested_by, parameters, approvals, datasets, status, error,

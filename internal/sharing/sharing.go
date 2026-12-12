@@ -96,6 +96,7 @@ type ShareGrant struct {
 
 // Provider is a partner's Delta Sharing server that Igloo reads from.
 type Provider struct {
+	Revision int64 // increases even on token-only replacement
 	Name     string
 	Endpoint string
 	// Token is the bearer token, decrypted only when Igloo calls the

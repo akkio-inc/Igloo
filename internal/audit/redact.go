@@ -171,16 +171,16 @@ func (m *MemoryStore) Redact(_ context.Context, r Redactor) (int64, error) {
 			changed++
 		}
 	}
-	for i := range m.queries {
-		q := &m.queries[i]
+	for i := range m.queries.size {
+		q := m.queries.at(i)
 		fields := []*string{&q.Text, &q.QueryTag, &q.ApplicationName}
 		for j := range q.LocationsRead {
 			fields = append(fields, &q.LocationsRead[j])
 		}
 		redact(fields...)
 	}
-	for i := range m.logins {
-		redact(&m.logins[i].ApplicationName)
+	for i := range m.logins.size {
+		redact(&m.logins.at(i).ApplicationName)
 	}
 	return changed, nil
 }
@@ -191,8 +191,8 @@ func (m *MemoryStore) Writes(_ context.Context, tables, names []string) ([]Query
 	defer m.mu.Unlock()
 	mentions := regexp.MustCompile(`(?i)\b(` + strings.Join(quoteAll(names), "|") + `)\b`)
 	var out []Query
-	for i := len(m.queries) - 1; i >= 0; i-- {
-		q := m.queries[i]
+	for i := m.queries.size - 1; i >= 0; i-- {
+		q := *m.queries.at(i)
 		if q.Outcome != OutcomeOK {
 			continue
 		}

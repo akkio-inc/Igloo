@@ -81,6 +81,7 @@ var migrations = []string{
 		created_by       text NOT NULL DEFAULT '',
 		created_at       timestamptz NOT NULL DEFAULT now()
 	)`,
+	`ALTER TABLE igloo_sharing.providers ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1`,
 	// A provider cannot be dropped while external tables read from it.
 	`CREATE TABLE IF NOT EXISTS igloo_sharing.external_tables (
 		schema_name   text NOT NULL,
@@ -443,7 +444,7 @@ func (s *Store) PutProvider(ctx context.Context, p Provider, sealedToken []byte,
 	q := `INSERT INTO igloo_sharing.providers (name, endpoint, token, token_expires_at, created_by) VALUES ($1, $2, $3, $4, $5)`
 	if replace {
 		q += ` ON CONFLICT (name) DO UPDATE SET endpoint = excluded.endpoint, token = excluded.token,
-			token_expires_at = excluded.token_expires_at`
+			token_expires_at = excluded.token_expires_at, revision = providers.revision + 1`
 	}
 	_, err := s.pool.Exec(ctx, q, p.Name, p.Endpoint, sealedToken, p.TokenExpires, p.CreatedBy)
 	if isUniqueViolation(err) {
@@ -467,7 +468,7 @@ func (s *Store) DropProvider(ctx context.Context, name string) error {
 
 // Providers lists every provider, with its sealed token.
 func (s *Store) Providers(ctx context.Context) ([]Provider, [][]byte, error) {
-	rows, err := s.pool.Query(ctx, `SELECT name, endpoint, token, token_expires_at, created_by, created_at
+	rows, err := s.pool.Query(ctx, `SELECT name, endpoint, token, token_expires_at, created_by, created_at, revision
 		FROM igloo_sharing.providers ORDER BY name`)
 	if err != nil {
 		return nil, nil, err
@@ -482,7 +483,7 @@ func (s *Store) Providers(ctx context.Context) ([]Provider, [][]byte, error) {
 			p     Provider
 			token []byte
 		)
-		if err := rows.Scan(&p.Name, &p.Endpoint, &token, &p.TokenExpires, &p.CreatedBy, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.Name, &p.Endpoint, &token, &p.TokenExpires, &p.CreatedBy, &p.CreatedAt, &p.Revision); err != nil {
 			return nil, nil, err
 		}
 		out, sealed = append(out, p), append(sealed, token)

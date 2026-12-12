@@ -345,6 +345,7 @@ func (s *Server) createTable(c *call) error {
 		return err
 	}
 	var req struct {
+		Stage      bool              `json:"stage-create"`
 		Name       string            `json:"name"`
 		Location   string            `json:"location"`
 		Properties map[string]string `json:"properties"`
@@ -385,6 +386,7 @@ func (s *Server) createTable(c *call) error {
 	if err != nil {
 		return err
 	}
+	c.created = !req.Stage
 	s.recordOwner(c, o)
 	// The new table is empty, and its creator fills it, as with CREATE
 	// TABLE AS.
@@ -466,6 +468,15 @@ func (s *Server) vend(c *call, ns []string, o auth.Object, t *loadResult, write 
 	}
 	if err != nil {
 		s.log.Warn("could not vend storage credentials", "location", location, "err", err)
+		if c.created {
+			// Creation already committed. Return the sanitized load result
+			// without credentials, as when vending is unavailable, and point
+			// clients at the existing table for recovery instead of a new POST.
+			c.detail = "table created, storage credentials unavailable"
+			c.w.Header().Set("Location", "/v1/"+tablePathOf(ns, o.Table))
+			c.w.Header().Set("X-Igloo-Credentials", "unavailable, reload the created table with GET to obtain credentials")
+			return nil, nil
+		}
 		return nil, errorf(http.StatusServiceUnavailable, errUnavailable, "could not get storage credentials for the table; try again")
 	}
 	c.detail = access.credentials()

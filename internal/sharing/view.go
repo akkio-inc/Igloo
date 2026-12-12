@@ -178,7 +178,13 @@ func (c *Consumer) view(ctx context.Context, t *external, snap *remoteSnapshot, 
 			hiveTypes = append(hiveTypes, quoteLiteral(col.Physical)+": "+ht)
 		}
 	}
-	urls := c.proxy.register(t.key, append(plain[:len(plain):len(plain)], deleted...), func(i int) string {
+	// File IDs are unique only within a provider's table. A new provider
+	// can reuse an ID, even for a different Parquet footer at the same version.
+	files := append(plain[:len(plain):len(plain)], deleted...)
+	for i := range files {
+		files[i].ID = t.tableKey + "\x00" + files[i].ID
+	}
+	urls := c.proxy.register(t.key, files, func(i int) string {
 		if i < len(plain) {
 			return hiveDirs(partitions, plain[i].PartitionValues)
 		}

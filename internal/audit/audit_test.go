@@ -317,3 +317,103 @@ func TestWritesThatKeepFailingAreDropped(t *testing.T) {
 		t.Fatalf("retries %d after %d attempts; want the query dropped after %d", len(l.retries), attempts, writeAttempts)
 	}
 }
+
+func TestMemoryHistoryWrapAndPrune(t *testing.T) {
+	s := NewMemoryStore(4, 4)
+	ctx := t.Context()
+	base := time.Unix(1700000000, 0)
+	write := func(id string, at int) {
+		t.Helper()
+		when := base.Add(time.Duration(at) * time.Second)
+		if err := s.WriteQueries(ctx, []Query{{ID: id, Start: when, Outcome: OutcomeOK, TablesRead: []string{"source"}, TablesWritten: []string{"dest"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.WriteLogins(ctx, []Login{{ID: id, Time: when}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(page Page, want string) {
+		t.Helper()
+		qs, err := s.Queries(ctx, Viewer{All: true}, page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls, err := s.Logins(ctx, Viewer{All: true}, page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var qids, lids string
+		for _, q := range qs {
+			qids += q.ID
+		}
+		for _, l := range ls {
+			lids += l.ID
+		}
+		if qids != want || lids != want {
+			t.Fatalf("queries %q, logins %q, want %q", qids, lids, want)
+		}
+	}
+	for i, at := range []int{90, 91, 92, 93, 94, 95, 96, 8, 1, 8, 2} {
+		write(string(rune('a'+i)), at)
+	}
+	check(Page{}, "jhki")
+	check(Page{Limit: 1}, "j")
+	check(Page{AfterTime: base.Add(8 * time.Second), AfterID: "j", Limit: 2}, "hk")
+	writes, err := s.Writes(ctx, []string{"source"}, nil)
+	if err != nil || len(writes) != 4 || writes[0].ID != "k" || writes[3].ID != "h" {
+		t.Fatalf("write order: %v, %v", writes, err)
+	}
+	if err := s.Prune(ctx, base.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	check(Page{}, "jh")
+	write("l", 10)
+	write("m", 11)
+	write("n", 12)
+	check(Page{}, "nmlj")
+	if err := s.Prune(ctx, base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	check(Page{}, "")
+	write("o", 5)
+	check(Page{}, "o")
+}
+
+func TestMemoryHistoryBatchAndZeroCapacity(t *testing.T) {
+	for _, size := range []int{0, 2} {
+		s := NewMemoryStore(size, size)
+		ctx := t.Context()
+		_ = s.WriteQueries(ctx, []Query{{ID: "a"}, {ID: "b"}, {ID: "c"}})
+		_ = s.WriteLogins(ctx, []Login{{ID: "a"}, {ID: "b"}, {ID: "c"}})
+		qs, _ := s.Queries(ctx, Viewer{All: true}, Page{})
+		ls, _ := s.Logins(ctx, Viewer{All: true}, Page{})
+		if len(qs) != size || len(ls) != size || size > 0 && (qs[1].ID != "b" || ls[1].ID != "b") {
+			t.Fatalf("size %d, got %v and %v", size, qs, ls)
+		}
+	}
+}
+
+func TestMemoryHistoryFullWriteAllocations(t *testing.T) {
+	for _, size := range []int{3, MemoryQueries} {
+		s := NewMemoryStore(size, size)
+		ctx := t.Context()
+		_ = s.WriteQueries(ctx, make([]Query, size))
+		_ = s.WriteLogins(ctx, make([]Login, size))
+		if got := testing.AllocsPerRun(100, func() {
+			_ = s.WriteQueries(ctx, []Query{{ID: "q"}})
+			_ = s.WriteLogins(ctx, []Login{{ID: "l"}})
+		}); got != 0 {
+			t.Errorf("size %d: %g allocations per write pair", size, got)
+		}
+	}
+}
+
+func BenchmarkFullMemoryQueryWrite(b *testing.B) {
+	s := NewMemoryStore(MemoryQueries, MemoryLogins)
+	ctx := b.Context()
+	_ = s.WriteQueries(ctx, make([]Query, MemoryQueries))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.WriteQueries(ctx, []Query{{ID: "q"}})
+	}
+}

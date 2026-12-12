@@ -47,6 +47,51 @@ func (s *PostgresStore) PutSCIMUser(ctx context.Context, u SCIMUser) error {
 	return foreignKeyError(err)
 }
 
+// ModifySCIMUser locks both parts of a provisioned user before applying
+// the patch. Rejected email or login changes roll back the profile too.
+func (s *PostgresStore) ModifySCIMUser(ctx context.Context, name string, change func(*User, *SCIMUser) error) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		before, err := scanUser(tx.QueryRow(ctx, `SELECT `+userColumns+` FROM igloo_auth.users WHERE name = $1 FOR UPDATE`, name))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		profile, err := scanSCIMUser(tx.QueryRow(ctx, `SELECT `+scimUserColumns+` FROM igloo_auth.scim_users WHERE user_name = $1 FOR UPDATE`, name))
+		if err != nil {
+			return err
+		}
+		u := before
+		if err := change(&u, &profile); err != nil {
+			return err
+		}
+		if enabledAdmin(before) && u.Disabled {
+			// Keep a second enabled admin locked until this deactivation commits.
+			var one int
+			err := tx.QueryRow(ctx, `SELECT 1 FROM igloo_auth.users WHERE name <> $1
+				AND role = 'admin' AND NOT disabled AND kind = 'person' LIMIT 1 FOR SHARE`, name).Scan(&one)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrLastAdmin
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if before.Email != u.Email || before.Disabled != u.Disabled {
+			_, err := tx.Exec(ctx, `UPDATE igloo_auth.users SET email = $2, disabled = $3,
+				epoch = epoch + CASE WHEN NOT disabled AND $3 THEN 1 ELSE 0 END, updated_at = now() WHERE name = $1`, name, u.Email, u.Disabled)
+			if err != nil {
+				return uniqueError(err, ErrEmailTaken)
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE igloo_auth.scim_users SET external_id = $2, scim_user_name = $3, display_name = $4,
+			given_name = $5, family_name = $6, updated_at = now() WHERE user_name = $1`,
+			name, profile.ExternalID, profile.UserName, profile.DisplayName, profile.GivenName, profile.FamilyName)
+		return err
+	})
+}
+
 func (s *PostgresStore) DeleteSCIMUser(ctx context.Context, user string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM igloo_auth.scim_members WHERE user_name = $1`, user); err != nil {

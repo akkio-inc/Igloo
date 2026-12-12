@@ -55,7 +55,7 @@ const (
 
 // Consumer keeps external tables.
 type Consumer struct {
-	store  *Store
+	store  consumerStore
 	tokens *sealer
 	proxy  *Proxy
 	eng    Engine
@@ -65,9 +65,11 @@ type Consumer struct {
 	connMu sync.Mutex
 	conn   *duckdb.Conn
 
-	mu        sync.Mutex
-	providers map[string]*client
-	tables    map[string]*external
+	syncMu       sync.Mutex // serializes catalog snapshots and view removals
+	pendingDrops map[string]ExternalTable
+	mu           sync.Mutex
+	providers    map[string]*client
+	tables       map[string]*external
 	// known is the external tables by key, for lock-free lookups.
 	known atomic.Pointer[map[string]*external]
 }
@@ -86,7 +88,9 @@ type external struct {
 	viewSQL  string
 	scans    atomic.Int32
 	ready    atomic.Bool
-	tableKey string
+	tableKey string // namespace for file IDs, including the provider revision
+	retired  bool
+	expired  atomic.Bool // the proxy saw an expired link during this refresh
 	// columns are the view's, for the data catalog.
 	columns atomic.Pointer[[]catalog.ColumnMeta]
 
@@ -104,7 +108,7 @@ func tableKey(schema, name string) string {
 	return strings.ToLower(schema) + "." + strings.ToLower(name)
 }
 
-func newConsumer(ctx context.Context, store *Store, tokens *sealer, proxy *Proxy, eng Engine, log *slog.Logger) (*Consumer, error) {
+func newConsumer(ctx context.Context, store consumerStore, tokens *sealer, proxy *Proxy, eng Engine, log *slog.Logger) (*Consumer, error) {
 	conn, err := eng.Connect(ctx)
 	if err != nil {
 		return nil, err
@@ -117,7 +121,14 @@ func newConsumer(ctx context.Context, store *Store, tokens *sealer, proxy *Proxy
 	c.known.Store(&map[string]*external{})
 	proxy.refresh = func(ctx context.Context, table string) error {
 		if t := (*c.known.Load())[table]; t != nil {
-			return c.refresh(ctx, t, true)
+			// DuckDB may be waiting for this response while refresh holds
+			// both t.mu and connMu. Let that refresh retry with new links.
+			if !t.mu.TryLock() {
+				t.expired.Store(true)
+				return errRefreshActive
+			}
+			defer t.mu.Unlock()
+			return c.refreshLocked(ctx, t, true)
 		}
 		return ErrNotFound
 	}
@@ -184,35 +195,36 @@ func (c *Consumer) TableNames(schema string) []string {
 // Prepare readies the external tables a statement names and points
 // references to them at their views.
 func (c *Consumer) Prepare(ctx context.Context, query string) (string, error) {
+	return c.PrepareInSchema(ctx, query, "public")
+}
+
+// PrepareInSchema resolves bare relation names in the caller's default
+// schema. The original Prepare uses the catalog's default, public.
+func (c *Consumer) PrepareInSchema(ctx context.Context, query, schema string) (string, error) {
 	known := *c.known.Load()
 	if len(known) == 0 {
 		return query, nil
 	}
-	words := map[string]bool{}
-	for _, w := range sqllex.CodeWords(query) {
-		words[strings.ToLower(w)] = true
-	}
-	for _, w := range sqllex.QuotedIdentifiers(query) {
-		words[w] = true
-	}
-	named := false
-	for _, t := range known {
-		if !words[strings.ToLower(t.def.Name)] {
-			continue
+	var refs []*external
+	rewritten := rewriteRefs(query, c.eng.Catalog(), quoteIdent(c.eng.LocalDatabase()), func(qualifier, name string) bool {
+		if qualifier == "" {
+			qualifier = schema
 		}
-		named = true
+		t := known[tableKey(qualifier, name)]
+		if t == nil {
+			return false
+		}
+		if !slices.Contains(refs, t) {
+			refs = append(refs, t)
+		}
+		return true
+	})
+	for _, t := range refs {
 		if err := c.refresh(ctx, t, false); err != nil {
-			// Any user may name the table, so the error says no more
-			// than the provider's name about where it comes from.
 			return "", fmt.Errorf("external table %s.%s could not be read from provider %s: %w", t.def.Schema, t.def.Name, t.def.Provider, err)
 		}
 	}
-	if !named {
-		return query, nil
-	}
-	return rewriteRefs(query, c.eng.Catalog(), quoteIdent(c.eng.LocalDatabase()), func(schema, name string) bool {
-		return known[tableKey(schema, name)] != nil
-	}), nil
+	return rewritten, nil
 }
 
 // refresh makes t's view list the shared table's current files. Unless
@@ -221,6 +233,22 @@ func (c *Consumer) Prepare(ctx context.Context, query string) (string, error) {
 func (c *Consumer) refresh(ctx context.Context, t *external, force bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return c.refreshLocked(ctx, t, force)
+}
+
+func (c *Consumer) refreshLocked(ctx context.Context, t *external, force bool) error {
+	if t.retired {
+		return ErrNotFound
+	}
+	t.expired.Store(false)
+	err := c.refreshOnce(ctx, t, force)
+	if err != nil && t.expired.Load() && ctx.Err() == nil {
+		return c.refreshOnce(ctx, t, true)
+	}
+	return err
+}
+
+func (c *Consumer) refreshOnce(ctx context.Context, t *external, force bool) error {
 	now := time.Now()
 	fresh := t.ready.Load() && now.Before(t.expires.Add(-urlMargin))
 	if fresh && !force && now.Sub(t.checked) < checkInterval {
@@ -321,6 +349,8 @@ func (c *Consumer) newClient(p Provider) *client {
 // database, creating and dropping views to match. changed says whether
 // external tables came or went.
 func (c *Consumer) Sync(ctx context.Context) (changed bool, err error) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
 	providers, sealed, err := c.store.Providers(ctx)
 	if err != nil {
 		return false, err
@@ -330,8 +360,8 @@ func (c *Consumer) Sync(ctx context.Context) (changed bool, err error) {
 		return false, err
 	}
 
-	c.mu.Lock()
 	clients := map[string]*client{}
+	identities := map[string]string{}
 	for i, p := range providers {
 		token, err := c.tokens.open(sealed[i])
 		if err != nil {
@@ -340,46 +370,68 @@ func (c *Consumer) Sync(ctx context.Context) (changed bool, err error) {
 		}
 		p.Token = string(token)
 		clients[p.Name] = c.newClient(p)
+		identities[p.Name] = fmt.Sprintf("%s\x00%d", p.Endpoint, p.Revision)
 	}
-	c.providers = clients
 
-	var gone []*external
-	want := map[string]bool{}
+	known := make(map[string]*external, len(defs))
 	for _, d := range defs {
 		k := tableKey(d.Schema, d.Name)
-		want[k] = true
-		if t, ok := c.tables[k]; ok && t.def.Remote() == d.Remote() {
-			continue
-		} else if ok {
-			gone = append(gone, t)
-		}
-		c.tables[k] = &external{def: d, key: k}
-		changed = true
-	}
-	for k, t := range c.tables {
-		if !want[k] {
-			gone = append(gone, t)
-			delete(c.tables, k)
+		id := fmt.Sprintf("%s\x00%s\x00%d", identities[d.Provider], d.Remote(), d.CreatedAt.UnixNano())
+		if old := c.tables[k]; old != nil && old.tableKey == id {
+			known[k] = old
+		} else {
+			known[k] = &external{def: d, key: k, tableKey: id}
 			changed = true
 		}
 	}
-	known := make(map[string]*external, len(c.tables))
+	// Retire the previous generation before publishing its replacement.
+	// A refresh holding the old snapshot must never reinstall its view.
 	for k, t := range c.tables {
-		known[k] = t
+		if known[k] == t {
+			continue
+		}
+		t.mu.Lock()
+		t.retired = true
+		t.mu.Unlock()
+		c.proxy.forget(k)
+		if c.pendingDrops == nil {
+			c.pendingDrops = map[string]ExternalTable{}
+		}
+		c.pendingDrops[k] = t.def
+		changed = true
 	}
+	var errs []error
+	for k, def := range c.pendingDrops {
+		if known[k] != nil && c.tables[k] == nil {
+			// The definition was recreated after removal. This old drop no
+			// longer owns the name, even before we first refresh its new view.
+			delete(c.pendingDrops, k)
+			continue
+		}
+		// A replacement might have installed a fresh view since a failed
+		// drop. Hold its lock through the check and any retry.
+		current := known[k]
+		if current != nil {
+			current.mu.Lock()
+		}
+		var err error
+		if current == nil || !current.ready.Load() {
+			err = c.dropView(ctx, def)
+		}
+		if current != nil {
+			current.mu.Unlock()
+		}
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			delete(c.pendingDrops, k)
+		}
+	}
+	c.mu.Lock()
+	c.providers = clients
+	c.tables = known
 	c.known.Store(&known)
 	c.mu.Unlock()
-
-	var errs []error
-	for _, t := range gone {
-		c.proxy.forget(t.key)
-		if _, still := known[t.key]; still {
-			continue // replaced: its new view replaces the old one
-		}
-		if err := c.dropView(ctx, t.def); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	return changed, errors.Join(errs...)
 }
 
@@ -438,17 +490,6 @@ func (c *Consumer) CreateProvider(ctx context.Context, name, profileText, by str
 		return err
 	}
 	_, err = c.Sync(ctx)
-	if replace {
-		// Make every external table list its files with the new token.
-		for _, t := range *c.known.Load() {
-			if t.def.Provider == name {
-				t.mu.Lock()
-				t.checked = time.Time{}
-				t.expires = time.Time{}
-				t.mu.Unlock()
-			}
-		}
-	}
 	return err
 }
 
@@ -572,29 +613,120 @@ func rewriteRefs(query, catalog, local string, isExternal func(schema, name stri
 	isName := func(i int) bool { return i >= 0 && i < len(toks) && !toks[i].dot && !toks[i].brk }
 	isDot := func(i int) bool { return i >= 0 && i < len(toks) && toks[i].dot }
 
+	// Each parenthesized subquery has its own FROM list and CTE scope.
+	type scope struct {
+		from, wantTable, with, recursive, query bool
+		pendingCTE                              string
+		ctes                                    []string
+	}
+	scopes := []scope{{}}
 	var out strings.Builder
 	last := 0
 	for i := 0; i < len(toks); i++ {
-		if !isName(i) || isDot(i-1) || !isDot(i+1) || !isName(i+2) {
+		tok := toks[i]
+		cur := &scopes[len(scopes)-1]
+		switch tok.keyword {
+		case "(":
+			scopes = append(scopes, scope{wantTable: cur.wantTable})
+			scopes[len(scopes)-2].wantTable = false
+			continue
+		case ")":
+			if len(scopes) > 1 {
+				scopes = scopes[:len(scopes)-1]
+				parent := &scopes[len(scopes)-1]
+				// A nonrecursive CTE sees earlier definitions, not its own.
+				if parent.pendingCTE != "" && cur.query {
+					parent.ctes = append(parent.ctes, parent.pendingCTE)
+					parent.pendingCTE = ""
+				}
+			}
+			continue
+		case ";":
+			scopes = []scope{{}}
+			continue
+		case "WITH":
+			cur.with, cur.query = true, true
+			continue
+		case "RECURSIVE":
+			cur.recursive = cur.with
+			continue
+		case "LATERAL", "ONLY":
+			continue
+		case "SELECT", "VALUES":
+			cur.from, cur.wantTable, cur.with, cur.query = false, false, false, true
+			continue
+		case "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "QUALIFY", "WINDOW", "UNION", "EXCEPT", "INTERSECT", "RETURNING", "SET":
+			cur.from, cur.wantTable, cur.with = false, false, false
+			continue
+		case "FROM", "JOIN", "USING":
+			// USING (columns), IS DISTINCT FROM, and expression syntax
+			// such as EXTRACT(day FROM ts) do not introduce relations.
+			if tok.keyword == "USING" && i+1 < len(toks) && toks[i+1].keyword == "(" {
+				continue
+			}
+			if tok.keyword == "FROM" && i > 0 && (toks[i-1].keyword == "DISTINCT" ||
+				len(scopes) > 1 && !cur.query && toks[i-1].keyword != "(") {
+				continue
+			}
+			cur.from, cur.wantTable, cur.query = true, true, true
+			continue
+		case "TABLE", "UPDATE", "INTO", "DESCRIBE", "DESC":
+			cur.wantTable, cur.query = true, true
+			continue
+		case ",":
+			cur.wantTable = cur.from
 			continue
 		}
-		switch {
-		case isDot(i+3) && isName(i+4) && !isDot(i+5):
-			// catalog.schema.name
-			if strings.EqualFold(toks[i].name, catalog) && isExternal(toks[i+2].name, toks[i+4].name) {
-				out.WriteString(query[last:toks[i].start])
-				out.WriteString(local)
-				last = toks[i].end
+		if cur.with && isName(i) && (toks[i-1].keyword == "WITH" || toks[i-1].keyword == "RECURSIVE" || toks[i-1].keyword == ",") {
+			if cur.recursive {
+				cur.ctes = append(cur.ctes, strings.ToLower(tok.name))
+			} else {
+				cur.pendingCTE = strings.ToLower(tok.name)
 			}
-			i += 4
-		case !isDot(i + 3):
-			// schema.name
-			if isExternal(toks[i].name, toks[i+2].name) {
-				out.WriteString(query[last:toks[i].start])
+			continue
+		}
+		if !cur.wantTable {
+			continue
+		}
+		cur.wantTable = false
+		if !isName(i) || isDot(i-1) {
+			continue
+		}
+		end := i
+		for isDot(end+1) && isName(end+2) {
+			end += 2
+		}
+		start := i
+		i = end
+		if end+1 < len(toks) && toks[end+1].keyword == "(" {
+			continue // table function
+		}
+		switch end - start {
+		case 0:
+			shadowed := false
+			for _, sc := range scopes {
+				if slices.Contains(sc.ctes, strings.ToLower(tok.name)) {
+					shadowed = true
+					break
+				}
+			}
+			if !shadowed {
+				isExternal("", tok.name)
+			}
+		case 2:
+			if isExternal(tok.name, toks[end].name) {
+				out.WriteString(query[last:tok.start])
 				out.WriteString(local + ".")
-				last = toks[i].start
+				last = tok.start
 			}
-			i += 2
+		case 4:
+			if strings.EqualFold(tok.name, catalog) || strings.EqualFold(tok.name, sqllex.UnquoteIdent(local)) {
+				if isExternal(toks[start+2].name, toks[end].name) && strings.EqualFold(tok.name, catalog) {
+					out.WriteString(query[last:tok.start])
+					out.WriteString(local)
+					last = tok.end
+				}
+			}
 		}
 	}
 	if last == 0 {
@@ -606,9 +738,9 @@ func rewriteRefs(query, catalog, local string, isExternal func(schema, name stri
 
 // nameToken is an identifier or a dot in a query; anything else is a break.
 type nameToken struct {
-	start, end int
-	name       string
-	dot, brk   bool
+	start, end    int
+	name, keyword string
+	dot, brk      bool
 }
 
 // nameTokens lists the identifiers and dots in query, in order, with breaks
@@ -622,11 +754,7 @@ func nameTokens(query string) []nameToken {
 		pos += len(s.Text)
 		switch s.Kind {
 		case sqllex.Ident:
-			name := s.Text
-			if len(name) >= 2 {
-				name = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
-			}
-			toks = append(toks, nameToken{start: start, end: pos, name: name})
+			toks = append(toks, nameToken{start: start, end: pos, name: sqllex.UnquoteIdent(s.Text)})
 		case sqllex.String:
 			toks = append(toks, nameToken{brk: true})
 		case sqllex.Code:
@@ -643,10 +771,10 @@ func nameTokens(query string) []nameToken {
 					for j < len(s.Text) && sqllex.IdentByte(s.Text[j]) {
 						j++
 					}
-					toks = append(toks, nameToken{start: start + i, end: start + j, name: s.Text[i:j]})
+					toks = append(toks, nameToken{start: start + i, end: start + j, name: s.Text[i:j], keyword: strings.ToUpper(s.Text[i:j])})
 					i = j
 				default:
-					toks = append(toks, nameToken{brk: true})
+					toks = append(toks, nameToken{brk: true, keyword: string(ch)})
 					i++
 				}
 			}

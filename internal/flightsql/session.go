@@ -20,6 +20,7 @@ import (
 
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/pgwire"
+	"github.com/akkio-inc/igloo/internal/sqllex"
 )
 
 const (
@@ -31,6 +32,7 @@ const (
 	// maxUnfetched is how many queries a session keeps that a client
 	// described (GetFlightInfo) but did not fetch; older ones are dropped.
 	maxUnfetched = 64
+	executionTTL = 5 * time.Minute
 	// maxPreparedStmts caps how many prepared statements a single session
 	// may hold open at once via CreatePreparedStatement.
 	maxPreparedStmts = 256
@@ -122,7 +124,10 @@ type session struct {
 	// done is closed when the session ends.
 	done chan struct{}
 
-	mu sync.Mutex
+	inTx bool // caller-owned SQL transaction, protected by busy
+
+	mu         sync.Mutex
+	executions map[string]*execution
 	// stmts are the prepared statements, by handle.
 	stmts map[string]*statement
 	// unfetched are the handles of queries waiting for DoGet, oldest
@@ -134,6 +139,16 @@ type session struct {
 	// handle, for CancelFlightInfo.
 	running       *statement
 	runningHandle string
+	cancelRun     context.CancelFunc
+}
+
+// A ticket owns a snapshot of the bindings, but borrows its prepared
+// statement. Binding replaces the entire slice and never mutates it.
+type execution struct {
+	st      *statement
+	params  [][]any
+	expires time.Time
+	timer   *time.Timer
 }
 
 // statement is a statement prepared in a session.
@@ -142,7 +157,8 @@ type statement struct {
 	schema *arrow.Schema
 	// once marks a query from CommandStatementQuery: it runs once, when
 	// fetched, and is then released.
-	once bool
+	once     bool
+	txChange int
 	// params are the parameter values a DoPut bound, one set per row; the
 	// statement runs once for each.
 	params [][]any
@@ -291,7 +307,18 @@ func (s *Server) open(ctx context.Context, c *conn, key [32]byte, user auth.User
 // stopped.
 func (sess *session) close() {
 	close(sess.done)
+	sess.mu.Lock()
+	if sess.cancelRun != nil {
+		sess.cancelRun()
+	}
+	sess.mu.Unlock()
 	sess.busy <- struct{}{} // never released: the session is over
+	// No call can publish another ticket after we acquire busy.
+	sess.mu.Lock()
+	for key := range sess.executions {
+		sess.removeExecution(key)
+	}
+	sess.mu.Unlock()
 	if err := sess.es.Close(); err != nil {
 		sess.s.log.Warn("could not close a session", "err", err)
 	}
@@ -367,6 +394,20 @@ func (sess *session) prepare(ctx context.Context, query string, once bool) (*sta
 		return nil, nil, statusOf(err)
 	}
 	st := &statement{ps: ps, schema: schema, once: once}
+	// EmbeddedSession does not expose transaction state. Track the same
+	// block boundaries as pgwire, excluding ROLLBACK TO SAVEPOINT.
+	if schema.NumFields() == 0 {
+		if words := sqllex.CodeWords(query); len(words) != 0 {
+			switch words[0] {
+			case "BEGIN", "START":
+				st.txChange = 1
+			case "ROLLBACK", "ABORT", "COMMIT", "END":
+				if len(words) < 2 || words[1] != "TO" {
+					st.txChange = -1
+				}
+			}
+		}
+	}
 	handle := make([]byte, 16)
 	_, _ = rand.Read(handle)
 
@@ -399,24 +440,61 @@ func (sess *session) lookup(handle []byte) (*statement, [][]any, bool) {
 	return st, st.params, true
 }
 
-// take returns the statement with handle and its parameters for a run,
-// and takes a query that runs once out of the session.
-func (sess *session) take(handle []byte) (*statement, [][]any, bool) {
+// executionTicket gives each prepared execution a single-use query ticket.
+func (sess *session) executionTicket(st *statement, params [][]any, ttl time.Duration) ([]byte, error) {
+	handle := make([]byte, 16)
+	_, _ = rand.Read(handle)
+	key := string(handle)
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	st, ok := sess.stmts[string(handle)]
-	if !ok {
-		return nil, nil, false
+	if len(sess.executions) >= maxUnfetched {
+		return nil, status.Errorf(codes.ResourceExhausted, "too many unfetched prepared results (limit %d)", maxUnfetched)
 	}
-	if st.once {
-		sess.forget(string(handle))
+	if sess.executions == nil {
+		sess.executions = make(map[string]*execution)
 	}
-	return st, st.params, true
+	ex := &execution{st: st, params: params, expires: time.Now().Add(ttl)}
+	sess.executions[key] = ex
+	ex.timer = time.AfterFunc(ttl, func() {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if sess.executions[key] == ex {
+			delete(sess.executions, key)
+		}
+	})
+	return handle, nil
+}
+
+// removeExecution and take run under mu. Only a ticket, never the
+// reusable prepared statement handle itself, can start a stream.
+func (sess *session) removeExecution(key string) {
+	sess.executions[key].timer.Stop()
+	delete(sess.executions, key)
+}
+
+func (sess *session) take(key string) (*statement, [][]any) {
+	if ex := sess.executions[key]; ex != nil {
+		sess.removeExecution(key)
+		if time.Now().Before(ex.expires) {
+			return ex.st, ex.params
+		}
+	} else if st := sess.stmts[key]; st != nil && st.once {
+		sess.forget(key)
+		return st, st.params
+	}
+	return nil, nil
 }
 
 // forget takes the statement with handle out of the session's maps. The
 // caller holds sess.mu.
 func (sess *session) forget(handle string) {
+	if st := sess.stmts[handle]; st != nil && !st.once {
+		for key, ex := range sess.executions {
+			if ex.st == st {
+				sess.removeExecution(key)
+			}
+		}
+	}
 	delete(sess.stmts, handle)
 	for i, h := range sess.unfetched {
 		if h == handle {
@@ -443,12 +521,47 @@ func (sess *session) run(ctx context.Context, st *statement, params [][]any, out
 	if len(params) == 0 {
 		params = [][]any{nil}
 	}
+	return sess.batch(ctx, len(params) > 1, func() error {
+		return sess.runRows(ctx, st, params, out)
+	})
+}
+
+func (sess *session) runRows(ctx context.Context, st *statement, params [][]any, out pgwire.ResultWriter) error {
 	for _, p := range params {
-		if err := st.ps.Run(ctx, p, out); err != nil {
+		err := st.ps.Run(ctx, p, out)
+		if st.txChange < 0 || (st.txChange > 0 && err == nil) {
+			sess.inTx = st.txChange > 0
+		}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// batch commits only a transaction it opened. In a caller's block pgwire
+// marks a failed statement as aborting the block until the caller ends it.
+func (sess *session) batch(ctx context.Context, multiple bool, run func() error) error {
+	if !multiple || sess.inTx {
+		return run()
+	}
+	// These control statements are Igloo's, independent of the user's dialect.
+	ctx = pgwire.WithIglooSQL(ctx)
+	if err := sess.es.Run(ctx, "BEGIN", &countWriter{}); err != nil {
+		return err
+	}
+	err := run()
+	if err == nil {
+		err = sess.es.Run(ctx, "COMMIT", &countWriter{})
+	}
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), busyWait)
+		defer cancel()
+		if rollback := sess.es.Run(cleanup, "ROLLBACK", &countWriter{}); rollback != nil {
+			return errors.Join(err, rollback)
+		}
+	}
+	return err
 }
 
 // authorization returns the scheme and credentials of the call's

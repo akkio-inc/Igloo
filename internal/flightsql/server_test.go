@@ -20,6 +20,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	fsql "github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	pb "github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	pgcodes "github.com/jeroenrinzema/psql-wire/codes"
 	"github.com/xdg-go/scram"
@@ -860,5 +861,231 @@ func TestStatusCodes(t *testing.T) {
 		if got := grpcCode(pgcodes.Code(state)); got != want {
 			t.Errorf("%s: %s, want %s", state, got, want)
 		}
+	}
+}
+
+func intBindings(values []int64, valid []bool) arrow.RecordBatch {
+	b := array.NewInt64Builder(memory.DefaultAllocator)
+	defer b.Release()
+	b.AppendValues(values, valid)
+	a := b.NewArray()
+	defer a.Release()
+	return array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64, Nullable: true}}, nil), []arrow.Array{a}, int64(len(values)))
+}
+
+func TestAtomicPreparedWrites(t *testing.T) {
+	ts := startServer(t, Options{})
+	cl, ctx := ts.signIn(t, "igloo")
+	update(t, ctx, cl, "CREATE TABLE batch_test (v BIGINT NOT NULL)")
+	ps, err := cl.Prepare(ctx, "INSERT INTO batch_test VALUES ($1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close(ctx)
+	checkEmpty := func() {
+		t.Helper()
+		if _, rows := query(t, ctx, cl, "SELECT count(*) FROM batch_test"); rows[0][0] != "0" {
+			t.Fatalf("partial commit: %v", rows)
+		}
+	}
+	bad := intBindings([]int64{1, 0}, []bool{true, false})
+	defer bad.Release()
+	ps.SetParameters(bad)
+	if _, err := ps.Execute(ctx); err == nil {
+		t.Fatal("null accepted")
+	}
+	checkEmpty()
+	first := intBindings([]int64{1}, nil)
+	defer first.Release()
+	second := intBindings([]int64{0}, []bool{false})
+	defer second.Release()
+	rdr, err := array.NewRecordReader(first.Schema(), []arrow.RecordBatch{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rdr.Release()
+	ps.SetRecordReader(rdr)
+	if _, err := ps.ExecuteUpdate(ctx); err == nil {
+		t.Fatal("second batch succeeded")
+	}
+	checkEmpty()
+	update(t, ctx, cl, "BEGIN")
+	good := intBindings([]int64{2, 3}, nil)
+	defer good.Release()
+	ps.SetParameters(good)
+	if _, err := ps.Execute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, rows := query(t, ctx, cl, "SELECT count(*) FROM batch_test"); rows[0][0] != "2" {
+		t.Fatal(rows)
+	}
+	update(t, ctx, cl, "ROLLBACK")
+	checkEmpty()
+	update(t, ctx, cl, "BEGIN")
+	ps.SetParameters(bad)
+	if _, err := ps.Execute(ctx); err == nil {
+		t.Fatal("null accepted in caller's transaction")
+	}
+	// A commit of an aborted caller-owned transaction must roll it back.
+	update(t, ctx, cl, "COMMIT")
+	checkEmpty()
+}
+
+func TestPreparedExecutionTickets(t *testing.T) {
+	ts := startServer(t, Options{})
+	cl, ctx := ts.signIn(t, "igloo")
+	ps, err := cl.Prepare(ctx, "SELECT $1::BIGINT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute := func(v int64) *flight.FlightInfo {
+		rec := intBindings([]int64{v}, nil)
+		defer rec.Release()
+		ps.SetParameters(rec)
+		info, err := ps.Execute(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	a, b := execute(1), execute(2)
+	for _, tc := range []struct {
+		info *flight.FlightInfo
+		want string
+	}{{b, "2"}, {a, "1"}} {
+		_, rows, err := fetch(ctx, cl, tc.info)
+		if err != nil || len(rows) != 1 || rows[0][0] != tc.want {
+			t.Fatalf("want %s, got %v, %v", tc.want, rows, err)
+		}
+	}
+	_, _, err = fetch(ctx, cl, a)
+	wantCode(t, "replay", err, codes.NotFound, "no such statement")
+	c := execute(3)
+	if _, err = cl.CancelFlightInfo(ctx, &flight.CancelFlightInfoRequest{Info: c}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = fetch(ctx, cl, c)
+	wantCode(t, "canceled", err, codes.NotFound, "no such statement")
+	d := execute(4)
+	if err := ps.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = fetch(ctx, cl, d)
+	wantCode(t, "closed", err, codes.NotFound, "no such statement")
+}
+
+func TestPreparedTicketBounds(t *testing.T) {
+	sess := &session{}
+	st := &statement{}
+	for range maxUnfetched {
+		if _, err := sess.executionTicket(st, nil, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := sess.executionTicket(st, nil, time.Hour); status.Code(err) != codes.ResourceExhausted {
+		t.Fatal(err)
+	}
+	for key := range sess.executions {
+		sess.cancel(key)
+	}
+	handle, err := sess.executionTicket(st, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if got, _ := sess.take(string(handle)); got != nil || len(sess.executions) != 0 {
+		t.Fatal("expired execution retained")
+	}
+}
+
+func TestCancelStalledStream(t *testing.T) {
+	ts := startServer(t, Options{})
+	ctx := context.Background()
+	user, err := ts.users.Get(ctx, "igloo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	es, err := ts.sql.OpenEmbedded(ctx, user, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer es.Close()
+	sess := &session{es: es, busy: make(chan struct{}, 1), done: make(chan struct{}), stmts: make(map[string]*statement)}
+	ctx = context.WithValue(ctx, sessionKey{}, sess)
+	h := &handler{}
+	info, err := h.GetFlightInfoStatement(ctx, &pb.CommandStatementQuery{Query: "SELECT * FROM range(1000000)"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, _ := ticketHandle(info.Endpoint[0].Ticket.Ticket)
+	_, chunks, err := sess.stream(ctx, handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for c := range chunks {
+			if c.Data != nil {
+				c.Data.Release()
+			}
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for len(chunks) < cap(chunks) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(chunks) != cap(chunks) {
+		t.Fatal("stream did not stall")
+	}
+	res, err := h.CancelFlightInfo(ctx, &flight.CancelFlightInfoRequest{Info: info})
+	if err != nil || res.Status != flight.CancelStatusCancelled {
+		t.Fatal(res.Status, err)
+	}
+	next, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := sess.acquire(next); err != nil {
+		t.Fatal(err)
+	}
+	defer sess.release()
+	if err := es.Run(next, "SELECT 1", &countWriter{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type releaseCountBatch struct {
+	arrow.RecordBatch
+	released int
+}
+
+func (r *releaseCountBatch) Release() { r.released++; r.RecordBatch.Release() }
+
+type failingFlightWriter struct{}
+
+func (failingFlightWriter) Send(*flight.FlightData) error { return io.ErrClosedPipe }
+
+func TestFlightWriteFailureReleasesDequeuedAndQueued(t *testing.T) {
+	a := &releaseCountBatch{RecordBatch: intBindings([]int64{1}, nil)}
+	b := &releaseCountBatch{RecordBatch: intBindings([]int64{2}, nil)}
+	chunks := make(chan flight.StreamChunk, 2)
+	chunks <- flight.StreamChunk{Data: a}
+	chunks <- flight.StreamChunk{Data: b}
+	close(chunks)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := writeResult(failingFlightWriter{}, a.Schema(), chunks, cancel); err == nil || ctx.Err() == nil {
+		t.Fatalf("write failed to cancel: %v", err)
+	}
+	if a.released != 1 || b.released != 1 {
+		t.Fatalf("releases = %d, %d", a.released, b.released)
+	}
+}
+
+func TestCanceledSendReleasesUnsentRecord(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	rec := &releaseCountBatch{RecordBatch: intBindings([]int64{1}, nil)}
+	w := streamWriter{ctx: ctx, chunks: make(chan flight.StreamChunk)}
+	if err := w.send(rec); err != context.Canceled || rec.released != 1 {
+		t.Fatalf("send: %v, releases %d", err, rec.released)
 	}
 }

@@ -116,3 +116,53 @@ func TestGuardedDialer(t *testing.T) {
 		t.Errorf("a redirect carried the token: %q", sawAuth)
 	}
 }
+
+func TestPrepareOnlyRefreshesRelations(t *testing.T) {
+	c := &Consumer{eng: &testEngine{}}
+	known := map[string]*external{}
+	for _, schema := range []string{"partners", "public"} {
+		d := consumerDef("sales")
+		d.Schema = schema
+		known[tableKey(schema, "sales")] = &external{def: d}
+	}
+	c.known.Store(&known)
+	if _, err := c.PrepareInSchema(t.Context(), "SELECT * FROM sales", "other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PrepareInSchema(t.Context(), "SELECT * FROM sales", "partners"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("active schema: %v", err)
+	}
+	// No provider is installed. A spurious refresh would fail each query.
+	for _, q := range []string{
+		"SELECT amount AS sales FROM local_orders",
+		"SELECT EXTRACT(day FROM sales) FROM local_orders",
+		"SELECT amount IS DISTINCT FROM sales FROM local_orders",
+		"WITH RECURSIVE sales AS (SELECT 1 UNION ALL SELECT * FROM sales) SELECT * FROM sales",
+		"SELECT partners.sales FROM local_orders partners",
+		`SELECT "sales" FROM local_orders`,
+		"SELECT * FROM other.sales",
+		"SELECT * FROM other.partners.sales",
+		"WITH sales AS (SELECT * FROM local_orders) SELECT * FROM sales",
+		"WITH x AS (SELECT 1), sales AS (SELECT * FROM x) SELECT * FROM sales",
+		"SELECT * FROM (WITH sales AS (SELECT 1) SELECT * FROM sales) a",
+		"SELECT * FROM sales(42)",
+		"SELECT * FROM local_orders l JOIN other.orders USING (sales)",
+	} {
+		if got, err := c.Prepare(t.Context(), q); err != nil || got != q {
+			t.Errorf("%s: got %q, %v", q, got, err)
+		}
+	}
+	for _, q := range []string{
+		"SELECT * FROM partners.sales",
+		"SELECT * FROM sales",
+		`SELECT * FROM lake."Partners"."Sales"`,
+		"SELECT * FROM local_orders o, partners.sales s",
+		"WITH sales AS (SELECT * FROM partners.sales) SELECT * FROM sales",
+		"WITH sales AS (SELECT * FROM sales) SELECT * FROM sales",
+		"SELECT * FROM (SELECT * FROM partners.sales) s",
+	} {
+		if _, err := c.Prepare(t.Context(), q); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: got %v", q, err)
+		}
+	}
+}

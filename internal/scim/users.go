@@ -462,16 +462,7 @@ type patchRequest struct {
 	Operations []patchOp `json:"Operations"`
 }
 
-func (h *Handler) patchUser(w http.ResponseWriter, r *http.Request) {
-	u, s, ok := h.provisioned(w, r, r.PathValue("id"))
-	if !ok {
-		return
-	}
-	var req patchRequest
-	if !readJSON(w, r, &req) {
-		return
-	}
-	st := stateOf(u, s)
+func (st *userState) patch(req patchRequest) error {
 	for _, op := range req.Operations {
 		var err error
 		switch strings.ToLower(op.Op) {
@@ -496,12 +487,79 @@ func (h *Handler) patchUser(w http.ResponseWriter, r *http.Request) {
 			err = invalid("unknown operation %q", op.Op)
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if st.UserName == "" {
+		return invalid("userName is required")
+	}
+	return nil
+}
+
+type userModifier interface {
+	ModifySCIMUser(context.Context, string, func(*auth.User, *auth.SCIMUser) error) error
+}
+
+func (h *Handler) patchUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("id")
+	var req patchRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	store, ok := h.scim.(userModifier)
+	if !ok {
+		// Keep the original SCIMStore interface usable by other implementations.
+		h.legacyPatch.Lock()
+		defer h.legacyPatch.Unlock()
+		u, s, ok := h.provisioned(w, r, name)
+		if !ok {
+			return
+		}
+		st := stateOf(u, s)
+		if err := st.patch(req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalidValue", err.Error())
 			return
 		}
+		if h.store(w, r, u, st) {
+			h.respondUser(w, r, http.StatusOK, name)
+		}
+		return
 	}
-	if h.store(w, r, u, st) {
-		h.respondUser(w, r, http.StatusOK, u.Name)
+	var loginChanged, active bool
+	var email string
+	err := store.ModifySCIMUser(r.Context(), name, func(u *auth.User, s *auth.SCIMUser) error {
+		st := stateOf(*u, *s)
+		if err := st.patch(req); err != nil {
+			return err
+		}
+		email = auth.NormalizeEmail(st.Email)
+		if email != "" {
+			u.Email = email
+		}
+		loginChanged, active = st.Active == u.Disabled, st.Active
+		u.Disabled = !active
+		s.ExternalID, s.UserName, s.DisplayName = st.ExternalID, st.UserName, st.DisplayName
+		s.GivenName, s.FamilyName = st.GivenName, st.FamilyName
+		return nil
+	})
+	var bad errInvalid
+	switch {
+	case errors.As(err, &bad):
+		writeError(w, http.StatusBadRequest, "invalidValue", bad.Error())
+	case errors.Is(err, auth.ErrSCIMNotFound) || errors.Is(err, auth.ErrNotFound):
+		writeError(w, http.StatusNotFound, "", "no provisioned user "+name)
+	case errors.Is(err, auth.ErrEmailTaken):
+		writeError(w, http.StatusConflict, "uniqueness", "another user has the email "+email)
+	case errors.Is(err, auth.ErrLastAdmin):
+		writeError(w, http.StatusBadRequest, "mutability", name+" is the last enabled admin and cannot be deactivated")
+	case err != nil:
+		h.serverError(w, err)
+	default:
+		if loginChanged {
+			h.changed(name)
+			h.log.Info("SCIM changed whether a user may sign in", "user", name, "active", active, "by", caller(r))
+		}
+		h.respondUser(w, r, http.StatusOK, name)
 	}
 }
 
