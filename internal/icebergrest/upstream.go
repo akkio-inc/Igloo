@@ -145,7 +145,9 @@ func (u *upstream) refusal(method, target string, status int, body []byte) *apiE
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		// Lakekeeper refusing Igloo is Igloo's misconfiguration, not the
 		// client's mistake.
-		return errorf(http.StatusInternalServerError, errInternal, "the catalog refused Igloo's request; see Igloo's log")
+		err := errorf(http.StatusInternalServerError, errInternal, "the catalog refused Igloo's request; see Igloo's log")
+		err.catalogDenied = true
+		return err
 	case catalogRefusals[m.Error.Type] != "":
 		return errorf(status, m.Error.Type, "%s", catalogRefusals[m.Error.Type])
 	}

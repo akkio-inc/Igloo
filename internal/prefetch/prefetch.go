@@ -33,9 +33,9 @@
 // access times still, it tells one by the kernel's file events instead
 // (inotify, on Linux), as cache_httpfs opens a block's file to read it.
 // Where neither works, it cannot tell, and each statement reads ahead at
-// most boundedAhead, and never more than its share of the cache's free
-// room, so that reading ahead evicts nothing. Blocks it fetched that DuckDB
-// never read count as overfetch.
+// most boundedAhead within its share of the cache's free room. With a
+// positive budget a statement can always finish its first footer, charged
+// in full. Blocks it fetched that DuckDB never read count as overfetch.
 package prefetch
 
 import (
@@ -72,6 +72,9 @@ const (
 	// DefaultBlockSize is cache_httpfs's block size, which blocks must have
 	// for the extension to find them.
 	DefaultBlockSize = 512 << 10
+	// MaxFooterBytes bounds the encoded Parquet metadata, excluding the
+	// eight-byte trailer, as for worker-written files in pgwire.
+	MaxFooterBytes = 16 << 20
 	// pathAttr is the extended attribute cache_httpfs keeps a block's remote
 	// path in; it discards a block without it.
 	pathAttr = "user.cache_httpfs_remote_path.000"
@@ -184,8 +187,10 @@ type Prefetcher struct {
 	next   int
 	closed bool
 	wg     sync.WaitGroup
-	// writing is held, shared, by every fetch, and whole by Hold.
-	writing sync.RWMutex
+	// Hold serializes purges. An odd epoch closes admission while a purge
+	// drains the previous epoch and empties the cache.
+	holdMu sync.Mutex
+	epoch  atomic.Uint64
 	// readAhead is what statements' scans have read ahead (see
 	// alreadyRead).
 	readAheadMu sync.Mutex
@@ -278,6 +283,7 @@ func (p *Prefetcher) Close() {
 	p.closed = true
 	p.cond.Broadcast()
 	p.mu.Unlock()
+	p.stopAll()
 	p.wg.Wait()
 	if p.watch != nil {
 		p.watch.close()
@@ -391,7 +397,9 @@ type block struct {
 	offset int64
 	length int64
 	name   string
-	// done, if set, is told when the block has been fetched or found.
+	// Footer reads supply a buffer so parsing a new block doesn't open the
+	// cache file and look like a DuckDB read. done reports the result.
+	buf  []byte
 	done chan error
 }
 
@@ -429,42 +437,104 @@ type fetchedBlock struct {
 	length int64
 }
 
+// TaskContext ties all Start calls made through a worker's prefetch
+// callback to its execution. The returned function cancels and joins
+// them, even when the callback cannot return their individual stops.
+func TaskContext(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	task := &taskReads{}
+	return context.WithValue(ctx, taskKey{}, task), func() {
+		cancel()
+		task.mu.Lock()
+		done := task.done
+		task.mu.Unlock()
+		for _, ch := range done {
+			<-ch
+		}
+	}
+}
+
+type taskKey struct{}
+type taskReads struct {
+	mu   sync.Mutex
+	done []<-chan struct{}
+}
+
 // Start reads ahead for scans, the scans of a statement about to run,
-// until ctx ends or stop is called.
+// until ctx ends, stop is called, or Hold purges the cache. Calling stop
+// waits for the statement's reads and writes to finish, even after a purge.
 func (p *Prefetcher) Start(ctx context.Context, scans []Scan) (stop func()) {
+	epoch := p.epoch.Load()
+	if epoch%2 != 0 || ctx.Err() != nil {
+		return func() {}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &statement{p: p, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	s.space = sync.NewCond(&s.mu)
 	p.mu.Lock()
+	if p.closed || p.epoch.Load() != epoch {
+		p.mu.Unlock()
+		cancel()
+		return func() {}
+	}
+	if task, ok := ctx.Value(taskKey{}).(*taskReads); ok {
+		task.mu.Lock()
+		if ctx.Err() != nil {
+			task.mu.Unlock()
+			p.mu.Unlock()
+			cancel()
+			return func() {}
+		}
+		task.done = append(task.done, s.done)
+		task.mu.Unlock()
+	}
 	p.active = append(p.active, s)
 	p.mu.Unlock()
-	go func() {
-		defer close(s.done)
-		s.run(scans)
-	}()
-	go func() {
-		<-ctx.Done()
+	context.AfterFunc(ctx, func() {
 		s.mu.Lock()
 		s.space.Broadcast()
 		s.mu.Unlock()
-	}()
-	return func() {
-		cancel()
-		<-s.done
+	})
+	go func() {
+		s.run(scans)
+		<-ctx.Done()
+		// No more enqueues. Drop pending blocks under the same lock as
+		// work's inflight.Add, and stay visible to Hold until fully joined.
 		p.mu.Lock()
-		p.active = deleteStatement(p.active, s)
 		clear(s.queue)
 		s.queue = nil
 		p.mu.Unlock()
 		s.inflight.Wait()
 		s.finish()
+		p.mu.Lock()
+		p.active = deleteStatement(p.active, s)
+		close(s.done)
+		p.mu.Unlock()
+	}()
+	return func() {
+		cancel()
+		<-s.done
+	}
+}
+
+// stopAll is called with admission closed. Cancel every statement before
+// waiting for any one of them, including those already stopping.
+func (p *Prefetcher) stopAll() {
+	p.mu.Lock()
+	active := slices.Clone(p.active)
+	p.mu.Unlock()
+	for _, s := range active {
+		s.cancel()
+	}
+	for _, s := range active {
+		<-s.done
 	}
 }
 
 func deleteStatement(list []*statement, s *statement) []*statement {
 	for i, x := range list {
 		if x == s {
-			return append(list[:i], list[i+1:]...)
+			return slices.Delete(list, i, i+1)
 		}
 	}
 	return list
@@ -608,6 +678,10 @@ func (s *statement) release(h *heldFile, f *scanFilter) bool {
 // (see alreadyRead).
 func (s *statement) enqueueFile(f *openFile, ranges [][2]int64) bool {
 	bs := s.p.blocksOf(f, ranges)
+	if len(bs) == 0 {
+		s.p.markRead(f.key)
+		return true
+	}
 	f.pending.Store(int64(len(bs)))
 	return s.enqueueAll(bs)
 }
@@ -668,12 +742,18 @@ func (s *statement) enqueueAll(bs []block) bool {
 // waitForRoom waits until the statement may keep n more bytes ahead,
 // reporting false when it ends first.
 func (s *statement) waitForRoom(n int64) bool {
+	return s.reserve(n, false)
+}
+
+// reserve charges a footer's blocks together. A statement may finish its first
+// footer even on a smaller positive budget, but keeps the full charge.
+func (s *statement) reserve(n int64, firstFooter bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for s.ctx.Err() == nil {
-		// One block at a time at least, unless reading ahead is bounded or
-		// the cache has no room.
-		if budget := s.budget(); s.ahead+n <= budget || s.ahead == 0 && s.p.track != bounded && budget > 0 {
+		budget := s.budget()
+		allowOne := firstFooter || s.ahead == 0 && s.p.track != bounded
+		if budget > 0 && (s.ahead+n <= budget || allowOne) {
 			s.ahead += n
 			return true
 		}
@@ -754,6 +834,7 @@ func (s *statement) finish() {
 			_ = f.r.Close()
 		}
 	}
+	s.files = nil
 }
 
 // enqueue queues a block for the workers.
@@ -782,7 +863,7 @@ func (p *Prefetcher) work() {
 			}
 			for i := range p.active {
 				k := (p.next + i) % len(p.active)
-				if c := p.active[k]; len(c.queue) > 0 {
+				if c := p.active[k]; len(c.queue) > 0 && c.ctx.Err() == nil {
 					s, b = c, c.queue[0]
 					c.queue[0] = block{}
 					c.queue = c.queue[1:]
@@ -806,36 +887,32 @@ func (p *Prefetcher) work() {
 
 func (p *Prefetcher) process(s *statement, b block) {
 	defer s.inflight.Done()
-	p.writing.RLock()
 	err := p.fetch(s.ctx, b)
-	p.writing.RUnlock()
-	if b.done != nil {
-		b.done <- err
-		return
-	}
-	if (err == nil || errors.Is(err, errPresent)) && b.file.pending.Add(-1) == 0 {
+	if b.done == nil && (err == nil || errors.Is(err, errPresent)) && b.file.pending.Add(-1) == 0 {
 		p.markRead(b.file.key)
 	}
 	s.mu.Lock()
-	if err == nil && s.ctx.Err() != nil {
-		// The statement ended, and may have finished its accounts.
-		p.forget(b.name)
-	} else if err == nil {
-		s.unread = append(s.unread, fetchedBlock{b.name, b.length})
-	} else {
+	if err != nil {
 		s.ahead -= b.length
 		s.space.Broadcast()
+	} else if p.track != bounded {
+		s.unread = append(s.unread, fetchedBlock{b.name, b.length})
 	}
 	s.mu.Unlock()
+	if b.done != nil {
+		b.done <- err
+	}
 }
 
-// Hold runs fn once no fetch is in flight, and keeps fetches from writing
-// into the cache until it returns: an erasure request empties the cache in
-// fn, and a block fetched before it, which may hold what the request
-// deleted, must not land after (see package distributed's erasure.go).
+// Hold cancels and joins all earlier statements before fn empties the
+// cache, and ignores starts during the purge. No queued block from before
+// an erasure can be published afterward (see distributed's erasure.go).
 func (p *Prefetcher) Hold(fn func() error) error {
-	p.writing.Lock()
-	defer p.writing.Unlock()
+	p.holdMu.Lock()
+	defer p.holdMu.Unlock()
+	p.epoch.Add(1)
+	defer p.epoch.Add(1)
+	p.stopAll()
 	p.readAheadMu.Lock()
 	p.readAhead = nil
 	p.readAheadMu.Unlock()
@@ -876,17 +953,21 @@ func (p *Prefetcher) fetch(ctx context.Context, b block) error {
 	if b.file.r.ETag() == "" {
 		return errUnversioned
 	}
-	buf := make([]byte, b.length)
-	if _, err := b.file.r.ReadAt(buf, b.offset); err != nil && !(errors.Is(err, io.EOF) && b.offset+b.length == b.file.Size) {
+	buf := b.buf
+	if buf == nil {
+		buf = make([]byte, b.length)
+	}
+	if err := b.read(buf); err != nil {
 		if ctx.Err() == nil {
 			p.failed.Inc()
 		}
 		return err
 	}
-	// A block read ahead is watched from before it is in place, so no
-	// open of it goes unseen; a footer's, which the prefetcher reads itself,
-	// is not (see readThroughCache).
-	tracked := p.track == byOpens && b.done == nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Watch from before the block is in place so no open goes unseen.
+	tracked := p.track == byOpens
 	if tracked {
 		p.watch.track(b.name)
 	}
@@ -902,6 +983,21 @@ func (p *Prefetcher) fetch(ctx context.Context, b block) error {
 	p.fetched.Add(float64(len(buf)))
 	p.blocks.Inc()
 	return nil
+}
+
+// read accepts EOF only with the entire final block.
+func (b block) read(buf []byte) error {
+	n, err := b.file.r.ReadAt(buf, b.offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrUnexpectedEOF
+	}
+	if b.offset+b.length == b.file.Size {
+		return nil
+	}
+	return err
 }
 
 // writeBlock writes a block's file whole and marked, in a file of its own,
@@ -975,14 +1071,15 @@ func (p *Prefetcher) blocksOf(f *openFile, ranges [][2]int64) []block {
 }
 
 // columnRanges fetches f's footer, through the cache, and returns it and
-// the byte ranges of the column chunks of the columns ids names (all
-// columns when whole), with the footer's own.
+// the byte ranges of the requested columns (all when whole) that the
+// footer reads haven't already covered.
 func (s *statement) columnRanges(f *openFile, ids map[int32]bool, whole bool) (*metadata.FileMetaData, [][2]int64, error) {
 	if f.Size < 12 {
 		return nil, nil, fmt.Errorf("a data file of %d bytes", f.Size)
 	}
-	tail := min(f.Size, footerGuess)
-	data, err := s.readThroughCache(f, f.Size-tail, tail)
+	bs := s.p.opts.BlockSize
+	tailStart := (f.Size - min(f.Size, footerGuess)) / bs * bs
+	data, err := s.readThroughCache(f, tailStart, f.Size-tailStart)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -990,14 +1087,22 @@ func (s *statement) columnRanges(f *openFile, ids map[int32]bool, whole bool) (*
 		return nil, nil, errors.New("not a Parquet file")
 	}
 	metaLen := int64(binary.LittleEndian.Uint32(data[len(data)-8:]))
+	if metaLen > MaxFooterBytes {
+		return nil, nil, fmt.Errorf("Parquet footer of %d bytes exceeds %d bytes", metaLen, MaxFooterBytes)
+	}
 	footer := metaLen + 8
 	if footer > f.Size {
 		return nil, nil, errors.New("a footer longer than its file")
 	}
-	if footer > tail {
-		if data, err = s.readThroughCache(f, f.Size-footer, footer); err != nil {
+	if footer > int64(len(data)) {
+		// Fetch only the missing prefix. Reopening our own tail blocks
+		// would credit their reservations before DuckDB read them.
+		prefix, err := s.readThroughCache(f, f.Size-footer, footer-int64(len(data)))
+		if err != nil {
 			return nil, nil, err
 		}
+		data = append(prefix, data...)
+		tailStart = (f.Size - footer) / bs * bs
 	}
 	meta, err := metadata.NewFileMetaData(data[len(data)-int(footer):len(data)-8], nil)
 	if err != nil {
@@ -1009,7 +1114,7 @@ func (s *statement) columnRanges(f *openFile, ids map[int32]bool, whole bool) (*
 			want[i] = true
 		}
 	}
-	ranges := [][2]int64{{f.Size - footer, f.Size}}
+	var ranges [][2]int64
 	for g := 0; g < meta.NumRowGroups(); g++ {
 		rg := meta.RowGroup(g)
 		for c := 0; c < rg.NumColumns(); c++ {
@@ -1024,7 +1129,9 @@ func (s *statement) columnRanges(f *openFile, ids map[int32]bool, whole bool) (*
 			if cc.HasDictionaryPage() && cc.DictionaryPageOffset() > 0 && cc.DictionaryPageOffset() < start {
 				start = cc.DictionaryPageOffset()
 			}
-			ranges = append(ranges, [2]int64{start, start + cc.TotalCompressedSize()})
+			if start < tailStart {
+				ranges = append(ranges, [2]int64{start, min(tailStart, start+cc.TotalCompressedSize())})
+			}
 		}
 	}
 	return meta, ranges, nil
@@ -1042,29 +1149,40 @@ func projected(n schema.Node, ids map[int32]bool) bool {
 }
 
 // readThroughCache reads a range of f through the cache: it fetches the
-// blocks that hold it, at the front of the statement's queue, and reads
-// them from the cache's files, or from f where one is gone.
+// blocks that hold it at the front of the statement's queue. Only cache
+// hits need a disk read. If a hit is gone, read it straight from f.
 func (s *statement) readThroughCache(f *openFile, offset, length int64) ([]byte, error) {
 	bs := s.p.blocksOf(f, [][2]int64{{offset, offset + length}})
-	waits := make([]chan error, len(bs))
+	if len(bs) == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	first, last := bs[0].offset, bs[len(bs)-1]
+	n := last.offset + last.length - first
+	if !s.reserve(n, len(s.files) == 1) {
+		return nil, s.ctx.Err()
+	}
+	out := make([]byte, n)
+	for i := range bs {
+		b := &bs[i]
+		b.buf = out[b.offset-first : b.offset-first+b.length]
+		b.done = make(chan error, 1)
+	}
 	p := s.p
 	p.mu.Lock()
-	front := make([]block, 0, len(bs)+len(s.queue))
-	for i := range bs {
-		waits[i] = make(chan error, 1)
-		bs[i].done = waits[i]
-		front = append(front, bs[i])
-	}
+	front := make([]block, len(bs), len(bs)+len(s.queue))
+	copy(front, bs)
 	s.queue = append(front, s.queue...)
 	p.cond.Broadcast()
 	p.mu.Unlock()
-	out := make([]byte, 0, length)
-	for i, b := range bs {
+	for _, b := range bs {
 		select {
 		case <-s.ctx.Done():
 			return nil, s.ctx.Err()
-		case err := <-waits[i]:
-			if err != nil && !errors.Is(err, errPresent) && !errors.Is(err, errUnversioned) {
+		case err := <-b.done:
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, errPresent) && !errors.Is(err, errUnversioned) {
 				return nil, err
 			}
 		}
@@ -1077,15 +1195,14 @@ func (s *statement) readThroughCache(f *openFile, offset, length int64) ([]byte,
 			if b.file.err != nil {
 				return nil, b.file.err
 			}
-			data = make([]byte, b.length)
-			if _, err := b.file.r.ReadAt(data, b.offset); err != nil && !errors.Is(err, io.EOF) {
+			if err := b.read(b.buf); err != nil {
 				return nil, err
 			}
 		} else if err != nil {
 			return nil, err
+		} else {
+			copy(b.buf, data)
 		}
-		lo, hi := max(offset, b.offset)-b.offset, min(offset+length, b.offset+b.length)-b.offset
-		out = append(out, data[lo:hi]...)
 	}
-	return out, nil
+	return out[offset-first : offset-first+length], nil
 }

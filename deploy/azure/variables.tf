@@ -593,10 +593,15 @@ variable "sql_dns_label" {
 }
 
 variable "tls_certificate_pem" {
-  description = "PEM certificate (with chain) for the SQL endpoint. Set together with tls_private_key_pem. Strongly recommended when expose_sql is true."
+  description = "PEM certificate (with chain) for the SQL endpoint. Set together with tls_private_key_pem. Required when expose_sql is true."
   type        = string
   default     = null
   sensitive   = true
+
+  validation {
+    condition     = var.tls_certificate_pem == null || can(regex("-----BEGIN CERTIFICATE-----", var.tls_certificate_pem))
+    error_message = "tls_certificate_pem must be PEM-encoded."
+  }
 }
 
 variable "tls_private_key_pem" {
@@ -606,8 +611,16 @@ variable "tls_private_key_pem" {
   sensitive   = true
 
   validation {
-    condition     = (var.tls_certificate_pem == null) == (var.tls_private_key_pem == null)
-    error_message = "Set both tls_certificate_pem and tls_private_key_pem, or neither."
+    condition     = var.tls_private_key_pem == null || can(regex("-----BEGIN [A-Z ]*PRIVATE KEY-----", var.tls_private_key_pem))
+    error_message = "tls_private_key_pem must be PEM-encoded."
+  }
+
+  validation {
+    condition = (
+      (var.tls_private_key_pem == null && var.tls_certificate_pem == null && !var.expose_sql) ||
+      (var.tls_private_key_pem != null && var.tls_certificate_pem != null)
+    )
+    error_message = "Set both tls_certificate_pem and tls_private_key_pem, or neither for private SQL. Both are required when expose_sql is true."
   }
 }
 

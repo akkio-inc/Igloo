@@ -704,19 +704,7 @@ func (pl *planner) inline(ref node, d *cteDef, ctes cteScope) (bool, error) {
 	if sub["alias"] == "" {
 		sub["alias"] = d.name
 	}
-	// The reference's column names, then the expression's.
-	aliases := slices.Clone(list(d.entry, "aliases"))
-	for i, a := range list(ref, "column_name_alias") {
-		if i < len(aliases) {
-			aliases[i] = a
-		} else {
-			aliases = append(aliases, a)
-		}
-	}
-	if aliases == nil {
-		aliases = []any{}
-	}
-	sub["column_name_alias"] = aliases
+	sub["column_name_alias"] = referenceAliases(d.entry, ref)
 	original := clone(ref).(node)
 	key := identity(d.entry)
 	if pl.inlined == nil {
@@ -826,19 +814,41 @@ func (pl *planner) cteSubquery(q, ref node, d *cteDef) (node, error) {
 	if sub["alias"] == "" {
 		sub["alias"] = d.name
 	}
-	aliases := slices.Clone(list(d.entry, "aliases"))
-	for i, a := range list(ref, "column_name_alias") {
+	sub["column_name_alias"] = referenceAliases(d.entry, ref)
+	return sub, nil
+}
+
+// referenceAliases overlays a FROM reference's column names on the CTE's
+// definition aliases by position. A subquery has only the former.
+func referenceAliases(entry, ref node) []any {
+	def, local := list(entry, "aliases"), list(ref, "column_name_alias")
+	out := make([]any, max(len(def), len(local)))
+	copy(out, def)
+	copy(out, local)
+	return out
+}
+
+// referenceNames applies aliases to a fresh list of output names, declining
+// ambiguous names whose binding would depend on DuckDB's deduplication.
+func referenceNames(names []string, aliases []any) []string {
+	if len(aliases) > len(names) {
+		return nil
+	}
+	seen := make(map[string]bool, len(names))
+	for i, name := range names {
 		if i < len(aliases) {
-			aliases[i] = a
-		} else {
-			aliases = append(aliases, a)
+			name = str(aliases[i])
+			names[i] = name
+		}
+		if name != "" {
+			key := strings.ToLower(name)
+			if seen[key] {
+				return nil
+			}
+			seen[key] = true
 		}
 	}
-	if aliases == nil {
-		aliases = []any{}
-	}
-	sub["column_name_alias"] = aliases
-	return sub, nil
+	return names
 }
 
 // opaque says why a SELECT in FROM is not transparent, passing its rows
@@ -1193,7 +1203,7 @@ func (pl *planner) overAll(sel node, scope cteScope) (node, cteScope, error) {
 	var baseItems, overItems, outerItems []any
 	keys := map[string]string{}
 	column := func(e node, prefix string) (node, error) {
-		k := canonical(stripAliases(e))
+		k := canonical(bare(e))
 		name, ok := keys[k]
 		if !ok {
 			name = prefix + strconv.Itoa(len(baseItems))
@@ -1299,18 +1309,6 @@ func (pl *planner) overAggregate(w node, column func(node, string) (node, error)
 		agg["distinct"] = true
 	}
 	return agg, nil
-}
-
-// stripAliases returns a copy of e without aliases, for comparing.
-func stripAliases(e node) node {
-	c := clone(e).(node)
-	walk(c, func(n node) bool {
-		if isExpr(n) {
-			n["alias"] = ""
-		}
-		return true
-	})
-	return c
 }
 
 // produceSelect plans the stages that write the rows of a SELECT to out.

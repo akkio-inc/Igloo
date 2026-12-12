@@ -43,11 +43,23 @@ type correlation struct {
 	reads, outerReads []node
 }
 
-// correlationOf returns q's correlation, or nil if it has not that shape. ctes
-// are the common table expressions it sees.
+// correlationOf returns an EXISTS correlation only when replacing its
+// projection with join keys preserves existence. An ungrouped aggregate
+// produces a row on empty input, and unnest can discard a matching row.
 func (pl *planner) correlationOf(q node, ctes cteScope) *correlation {
+	items := q["select_list"]
+	if pl.hasAggregate(items) || hasClass(items, "AGGREGATE") || callsFunction(items, "unnest") ||
+		callsFunction(items, "unlist") || pl.checkFunctions(node{"select_list": items}) != nil {
+		return nil
+	}
+	return pl.correlationKeys(q, ctes)
+}
+
+// correlationKeys is also used for scalar subqueries, which retain their
+// aggregate and handle empty input separately.
+func (pl *planner) correlationKeys(q node, ctes cteScope) *correlation {
 	if str(q["type"]) != "SELECT_NODE" || len(list(child(q, "cte_map"), "map")) > 0 || len(list(q, "modifiers")) > 0 ||
-		child(q, "sample") != nil || child(q, "qualify") != nil || child(q, "having") != nil || len(list(q, "group_expressions")) > 0 ||
+		child(q, "sample") != nil || child(q, "qualify") != nil || child(q, "having") != nil || len(list(q, "group_expressions")) > 0 || len(list(q, "group_sets")) > 0 ||
 		str(q["aggregate_handling"]) != "STANDARD_HANDLING" || hasClass(q["select_list"], "WINDOW") || hasClass(q["select_list"], "SUBQUERY") {
 		return nil
 	}
@@ -457,7 +469,7 @@ func (pl *planner) scalarJoins(sel node, ctes cteScope) error {
 		if !ok {
 			return same, true
 		}
-		c := pl.correlationOf(q, ctes)
+		c := pl.correlationKeys(q, ctes)
 		if c == nil || len(c.residual) > 0 || !pl.readsOuter(sel, c, ctes) {
 			return same, true
 		}

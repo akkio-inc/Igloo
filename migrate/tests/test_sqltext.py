@@ -46,6 +46,10 @@ class RedactTest(unittest.TestCase):
         self.assertIn("SELECT email, ?", out)
         self.assertIn("FROM users WHERE email = ?", out)
 
+    def test_nested_comment_cannot_leak_the_rest_of_the_comment(self):
+        sql = "SELECT 'x' /* outer /* inner */ canary */ FROM t"
+        self.assertEqual(sqltext.redact(sql, "databricks"), "SELECT ? FROM t")
+
     def test_dollar_strings_and_national_strings(self):
         out = sqltext.redact("SELECT $$secret$$, N'other' FROM t", "snowflake")
         self.assertNotIn("secret", out)
@@ -127,6 +131,12 @@ class RenameTest(unittest.TestCase):
             "SELECT date, DATE '2026-01-01', EXTRACT(YEAR FROM date), usage, data "
             "FROM lake.s.date JOIN lake.s.usage ON 1 = 1, lake.s.stage",
         )
+
+    def test_nested_alias_does_not_shadow_outer_table_without_with(self):
+        inner = "WHERE EXISTS (SELECT 1 FROM customers AS orders WHERE orders.id = 1)"
+        query = "SELECT orders.id FROM orders " + inner
+        mapped = sqltext.rename_tables(query, "snowflake", {("orders",): "lake.sales.mapped"})
+        self.assertEqual(mapped, "SELECT lake.sales.mapped.id FROM lake.sales.mapped " + inner)
 
     def test_aliases_ctes_and_alias_col_qualifiers_are_not_renamed(self):
         # Explicit and implicit aliases must not be renamed, nor their alias.col qualifiers turned into 4-part refs.

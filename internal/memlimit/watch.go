@@ -43,9 +43,10 @@ const settle = 15 * time.Second
 // Watch checks five times a second what the process can still allocate
 // (Available) and, while that is below Low(total), calls shed, which
 // cancels work and reports whether it did. After shedding it waits for the
-// memory to come back: it sheds again only once settle has passed with
-// memory still low, or sooner if what is left falls by another half of
-// Low(total). It returns when ctx ends, and does nothing when total is 0.
+// memory to come back. While memory stays low it waits up to settle,
+// shedding sooner if what is left falls by another half of Low(total)
+// or crosses below Critical(total). It returns when ctx ends, and does
+// nothing when total is 0.
 func Watch(ctx context.Context, total int64, shed func(available int64) bool) {
 	watch(ctx, total, 200*time.Millisecond, Available, shed)
 }
@@ -60,11 +61,12 @@ func watch(ctx context.Context, total int64, every time.Duration, available func
 	if total <= 0 {
 		return
 	}
-	low := Low(total)
+	low, critical := Low(total), Critical(total)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	var shedAt time.Time
 	var shedLeft int64
+	var wasCritical bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -72,7 +74,14 @@ func watch(ctx context.Context, total int64, every time.Duration, available func
 		case <-t.C:
 		}
 		left, ok := available()
-		if !ok || left >= low {
+		if !ok {
+			continue
+		}
+		if left >= low || (left < critical && !wasCritical) {
+			shedAt = time.Time{}
+		}
+		wasCritical = left < critical
+		if left >= low {
 			continue
 		}
 		if !shedAt.IsZero() && time.Since(shedAt) < settle && left > shedLeft-low/2 {

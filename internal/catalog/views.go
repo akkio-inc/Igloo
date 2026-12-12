@@ -49,6 +49,12 @@ func (c *Client) LoadDuckDBView(ctx context.Context, schema, name string) (v Vie
 	if err != nil {
 		return View{}, false, err
 	}
+	return duckDBView(loaded, schema, name)
+}
+
+// Decode SQL, columns and version from the same catalog read, including
+// when constructing a column-comment update.
+func duckDBView(loaded *view.View, schema, name string) (v View, ok bool, err error) {
 	version := loaded.CurrentVersion()
 	if version == nil {
 		return View{}, false, nil
@@ -86,7 +92,7 @@ func (c *Client) SetViewColumnComment(ctx context.Context, schema, name, column 
 	if err != nil {
 		return err
 	}
-	v, ok, err := c.LoadDuckDBView(ctx, schema, name)
+	v, ok, err := duckDBView(loaded, schema, name)
 	if err != nil {
 		return err
 	}

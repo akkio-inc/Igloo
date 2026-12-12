@@ -33,18 +33,26 @@ func sharingPossible(cfg config.Config) bool {
 // startSharingProxy starts the loopback proxy DuckDB reads external tables
 // through, and lets the query sandbox reach it. It must run before the
 // engine locks the sandbox.
-func startSharingProxy(cfg *config.Config, errc chan<- error, log *slog.Logger) (*sharing.Proxy, error) {
+func (s *servers) startSharingProxy(cfg *config.Config, log *slog.Logger) (*sharing.Proxy, func(), error) {
 	proxy, err := sharing.NewProxy(log)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cfg.Storage.AllowedLocations = append(cfg.Storage.AllowedLocations, proxy.Prefix())
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		if err := proxy.Serve(); err != nil {
-			errc <- fmt.Errorf("sharing proxy: %w", err)
+			select {
+			case s.errc <- fmt.Errorf("sharing proxy: %w", err):
+			default:
+			}
 		}
 	}()
-	return proxy, nil
+	return proxy, func() {
+		_ = proxy.Close()
+		<-done
+	}, nil
 }
 
 // openSharing sets up Delta Sharing: the statements, external tables and the
@@ -105,10 +113,10 @@ func sharingAddr(shares *sharing.Service, cfg config.Config) string {
 	return cfg.SharingAddr
 }
 
-// serveSharing serves the Delta Sharing protocol on ln, over HTTPS with the
-// SQL port's certificate when TLS is configured. Serving errors go to errc.
-func serveSharing(ln net.Listener, handler http.Handler, tlsConfig *tls.Config, errc chan<- error, log *slog.Logger) *http.Server {
+// addSharing configures Delta Sharing with the SQL port's certificate.
+func (s *servers) addSharing(addr string, handler http.Handler, tlsConfig *tls.Config, log *slog.Logger) {
 	srv := &http.Server{
+		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		// Bounds reading a request; a data file may take as long as it
@@ -118,17 +126,10 @@ func serveSharing(ln net.Listener, handler http.Handler, tlsConfig *tls.Config, 
 		MaxHeaderBytes: 64 << 10,
 		ErrorLog:       slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 	}
-	serve := func() error { return srv.Serve(ln) }
 	if tlsConfig != nil {
 		srv.TLSConfig = tlsConfig.Clone()
-		serve = func() error { return srv.ServeTLS(ln, "", "") }
 	} else {
 		log.Warn("the Delta Sharing endpoint is served without TLS; it answers only requests to localhost until IGLOO_TLS_CERT_FILE and IGLOO_TLS_KEY_FILE are set")
 	}
-	go func() {
-		if err := serve(); !errors.Is(err, http.ErrServerClosed) {
-			errc <- fmt.Errorf("delta sharing: %w", err)
-		}
-	}()
-	return srv
+	s.addHTTP("delta sharing", srv)
 }

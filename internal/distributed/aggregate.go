@@ -291,7 +291,7 @@ func (c *candidate) wholeGroups(groups []node) bool {
 	}
 	var fixed []itemColumn
 	for _, g := range groups {
-		fixed = append(fixed, determined(g, c.scope)...)
+		fixed = append(fixed, determinedAll(g, c.scope)...)
 	}
 	return len(fixed) > 0 && c.fixesKey(fixed)
 }
@@ -446,7 +446,7 @@ func bare(e node) node {
 }
 
 // key is an expression's canonical form, for telling whether two
-// expressions are the same: positions and aliases are left out, names
+// expressions are the same: positions and the result alias are left out, names
 // are lower-cased, and a column is qualified by the FROM item that owns
 // it, so x and t.x match when t is the only item with a column x.
 func (a *aggregation) key(e node) string {
@@ -454,11 +454,9 @@ func (a *aggregation) key(e node) string {
 }
 
 func exprKey(e node, sc *scope) string {
-	c := clone(e).(node)
+	// Nested aliases name arguments, including the fields of struct_pack.
+	c := bare(e)
 	walk(c, func(n node) bool {
-		if isExpr(n) {
-			n["alias"] = ""
-		}
 		if str(n["class"]) == "COLUMN_REF" {
 			parts := columnNames(n)
 			for i := range parts {
@@ -1076,10 +1074,9 @@ type itemColumn struct {
 	name string
 }
 
-// determined returns the columns whose values a non-NULL value of e fixes:
-// a column itself, the fields of a row or struct, and what the branches of
-// a CASE without ELSE fix when they are all the same expression.
-func determined(e node, sc *scope) []itemColumn {
+// determinedAll returns columns fixed by any value of e, including NULL.
+// GROUP BY keeps NULLs together, as does each field of a non-NULL struct.
+func determinedAll(e node, sc *scope) []itemColumn {
 	switch str(e["class"]) {
 	case "COLUMN_REF":
 		if it := resolveColumn(e, sc); it != nil {
@@ -1090,11 +1087,18 @@ func determined(e node, sc *scope) []itemColumn {
 		case "row", "struct_pack":
 			var out []itemColumn
 			for _, c := range list(e, "children") {
-				out = append(out, determined(c.(node), sc)...)
+				out = append(out, determinedAll(c.(node), sc)...)
 			}
 			return out
 		}
-	case "CASE":
+	}
+	return nil
+}
+
+// determined is for DISTINCT aggregates that ignore NULL. A non-NULL
+// CASE without ELSE must have taken one of its THEN branches.
+func determined(e node, sc *scope) []itemColumn {
+	if str(e["class"]) == "CASE" {
 		if el := child(e, "else_expr"); el != nil && !(str(el["class"]) == "CONSTANT" && child(el, "value")["is_null"] == true) {
 			return nil
 		}
@@ -1110,7 +1114,7 @@ func determined(e node, sc *scope) []itemColumn {
 			return determined(child(checks[0].(node), "then_expr"), sc)
 		}
 	}
-	return nil
+	return determinedAll(e, sc)
 }
 
 // maxGatheredGroups is the most groups whose partial results, every
@@ -1633,7 +1637,7 @@ func (a *aggregation) topN() (int64, bool) {
 			order = true
 		case "LIMIT_MODIFIER":
 			n, ok := limitRows(mod)
-			if !ok || child(mod, "limit") == nil {
+			if !ok {
 				return 0, false
 			}
 			limit, total = true, n
@@ -1830,7 +1834,7 @@ func (a *aggregation) combine() (node, error) {
 				if a.orderKeeps(e) {
 					continue
 				}
-				r, err := a.rewrite(e, "order")
+				r, err := a.rewrite(e, "final order")
 				if err != nil {
 					return nil, err
 				}
@@ -1884,6 +1888,24 @@ func (a *aggregation) orderKeeps(e node) bool {
 // become __g columns and aggregate calls their combined partials. Names
 // left over must be select aliases, which the combine step defines too.
 func (a *aggregation) rewrite(e node, part string) (node, error) {
+	// ORDER BY prefers a result alias to a FROM column. Qualify only
+	// generated references, leaving the user's own alias references intact.
+	result := func(r, original node) (node, bool) {
+		if part == "final order" {
+			source := partialsAlias
+			if a.c.relation {
+				source = partialsView
+			}
+			walk(r, func(n node) bool {
+				if str(n["class"]) == "COLUMN_REF" {
+					n["column_names"] = []any{source, lastName(n)}
+				}
+				return true
+			})
+		}
+		r["alias"] = original["alias"]
+		return r, true
+	}
 	var err error
 	out := rewrite(e, func(n node) (node, bool) {
 		if err != nil || !isExpr(n) {
@@ -1896,8 +1918,7 @@ func (a *aggregation) rewrite(e node, part string) (node, error) {
 				err = perr
 				return nil, false
 			}
-			r["alias"] = n["alias"]
-			return r, true
+			return result(r, n)
 		}
 		if ac, ok := a.aggKeys[k]; ok && a.pl.isAggregate(n) {
 			r, cerr := a.combined(ac)
@@ -1905,8 +1926,7 @@ func (a *aggregation) rewrite(e node, part string) (node, error) {
 				err = cerr
 				return nil, false
 			}
-			r["alias"] = n["alias"]
-			return r, true
+			return result(r, n)
 		}
 		switch str(n["class"]) {
 		case "COLUMN_REF":
@@ -2159,9 +2179,28 @@ func (pl *planner) rowsJob(c *candidate) (*jobBuild, error) {
 
 	// The coordinator sorts by result columns; an ORDER BY expression that
 	// is not one is computed by the workers as an extra column.
+	taken := make(map[string]bool, n)
+	for _, col := range c.columns {
+		taken[strings.ToLower(col.Name)] = true
+	}
+	// Extra columns are aliases on the worker too, where they must not
+	// shadow input columns named by another ORDER BY item.
+	walk(order, func(m node) bool {
+		if str(m["class"]) == "COLUMN_REF" {
+			taken[strings.ToLower(lastName(m))] = true
+		}
+		return true
+	})
+	fresh := func(name string) string {
+		for taken[name] {
+			name += "_"
+		}
+		taken[name] = true
+		return name
+	}
 	var columns []string
 	for i := range n {
-		columns = append(columns, "__c"+strconv.Itoa(i))
+		columns = append(columns, fresh("__c"+strconv.Itoa(i)))
 	}
 	var orders []node
 	if order != nil {
@@ -2198,7 +2237,7 @@ func (pl *planner) rowsJob(c *candidate) (*jobBuild, error) {
 				if distinct != nil {
 					return nil, unsupported("ORDER BY an expression not selected with DISTINCT")
 				}
-				name = "__o" + strconv.Itoa(len(columns)-n)
+				name = fresh("__o" + strconv.Itoa(len(columns)-n))
 				extra, err := substituteAliases(clone(e).(node), c.scope, nil, nil)
 				if err != nil {
 					return nil, err
@@ -2206,7 +2245,7 @@ func (pl *planner) rowsJob(c *candidate) (*jobBuild, error) {
 				f["select_list"] = append(list(f, "select_list"), aliased(extra, name))
 				columns = append(columns, name)
 			}
-			ref, err := pl.p.expr(quoteIdent(name))
+			ref, err := pl.p.expr(quoteIdent(partialsAlias) + "." + quoteIdent(name))
 			if err != nil {
 				return nil, err
 			}
@@ -2220,6 +2259,10 @@ func (pl *planner) rowsJob(c *candidate) (*jobBuild, error) {
 	for _, m := range list(f, "modifiers") {
 		mod := m.(node)
 		if str(mod["type"]) == "LIMIT_MODIFIER" {
+			if child(mod, "limit") == nil {
+				// OFFSET alone skips rows once, on the coordinator.
+				continue
+			}
 			total, ok := limitRows(mod)
 			if !ok {
 				return nil, unsupported("LIMIT or OFFSET that is not a number, or too large")
@@ -2283,7 +2326,7 @@ func (pl *planner) rowsJob(c *candidate) (*jobBuild, error) {
 			e := child(ord, "expression")
 			names := columns[:n]
 			if str(e["class"]) != "STAR" {
-				names = columnNames(e)
+				names = []string{lastName(e)}
 			}
 			for _, name := range names {
 				b.merge = append(b.merge, mergeKey{column: name, order: str(ord["type"]), nulls: str(ord["null_order"])})
@@ -2391,15 +2434,11 @@ func columnIndex(cols []Column, name string) int {
 	return found
 }
 
-// limitRows returns LIMIT plus OFFSET, if both are integer constants.
+// limitRows returns a finite LIMIT plus OFFSET. OFFSET alone has no cap.
 func limitRows(mod node) (int64, bool) {
-	var total int64
-	if l := child(mod, "limit"); l != nil {
-		n, ok := intConstant(l)
-		if !ok || n < 0 {
-			return 0, false
-		}
-		total = n
+	total, ok := intConstant(child(mod, "limit"))
+	if !ok || total < 0 {
+		return 0, false
 	}
 	if o := child(mod, "offset"); o != nil {
 		n, ok := intConstant(o)

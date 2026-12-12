@@ -32,19 +32,38 @@ func TestReceivedAndTaskAgainAtomicOnInvalidReplacement(t *testing.T) {
 	}
 	origTask := &taskRequest{Task: 1, Shuffle: "s3://b/shuf/t1"}
 	origHead := &taskResult{
-		Rows:    10,
-		Columns: []Column{{Name: "a", Type: "INTEGER"}},
-		Files:   []shuffleFile{{Partition: 0, Path: "s3://b/shuf/t1/__b=0/data_0.parquet", Rows: 10, Size: 100}},
+		shuffleAttempt: "a0",
+		Rows:           10,
+		Columns:        []Column{{Name: "a", Type: "INTEGER"}},
+		Files:          []shuffleFile{{Partition: 0, Path: "s3://b/shuf/t1/a0/__b=0/data_0.parquet", Rows: 10, Size: 100}},
 	}
 	if err := e.receivedLocked(x, origTask, origHead, &worker{addr: "w1"}); err != nil {
 		t.Fatalf("seed receivedLocked: %v", err)
 	}
 
+	other := origTask.Shuffle + "/a0/__b=0/data_1.parquet"
+	for _, bad := range []shuffleFile{
+		{Partition: 1, Path: other},
+		{Path: origTask.Shuffle + "/a1/__b=0/data_0.parquet"},
+		{Path: origTask.Shuffle + "/a0/__b=0/../data_0.parquet"},
+		{Path: other, Size: -1},
+		{Path: other, Rows: -1},
+		{Path: origHead.Files[0].Path}, // duplicate
+	} {
+		head := *origHead
+		head.Files = []shuffleFile{bad, origHead.Files[0]}
+		head.Rows += bad.Rows
+		if err := e.receivedLocked(x, origTask, &head, &worker{addr: "w1"}); err == nil {
+			t.Errorf("accepted invalid shuffle file %+v", bad)
+		}
+	}
+
 	// Bad replacement: row sum mismatch must NOT mutate x at all.
 	badHead := &taskResult{
-		Rows:    5,
-		Columns: []Column{{Name: "a", Type: "INTEGER"}},
-		Files:   []shuffleFile{{Partition: 1, Path: "s3://b/shuf/t2/__b=1/data_0.parquet", Rows: 3, Size: 50}},
+		shuffleAttempt: "a0",
+		Rows:           5,
+		Columns:        []Column{{Name: "a", Type: "INTEGER"}},
+		Files:          []shuffleFile{{Partition: 1, Path: "s3://b/shuf/t2/a0/__b=1/data_0.parquet", Rows: 3, Size: 50}},
 	}
 	if err := e.receivedLocked(x, &taskRequest{Task: 2, Shuffle: "s3://b/shuf/t2"}, badHead, &worker{addr: "w2"}); err == nil {
 		t.Fatal("expected error for mismatched row count")
@@ -114,7 +133,7 @@ func TestReceivedAndTaskAgainAtomicOnInvalidReplacement(t *testing.T) {
 		t.Fatal("expected taskAgain to fail on invalid partition in piece 2")
 	}
 	// Original task's rows, files, tasks count, and x.ran entry must still be intact.
-	if x.rows != 10 || x.tasks != 1 || x.bytes != 100 || !slices.Equal(x.files[0], []string{"s3://b/shuf/t1/__b=0/data_0.parquet"}) || len(x.ran) != 1 || x.ran[0] != rt {
+	if x.rows != 10 || x.tasks != 1 || x.bytes != 100 || !slices.Equal(x.files[0], []string{origHead.Files[0].Path}) || len(x.ran) != 1 || x.ran[0] != rt {
 		t.Fatalf("taskAgain corrupted x after failed replacement: rows=%d tasks=%d bytes=%d files=%v ran=%d",
 			x.rows, x.tasks, x.bytes, x.files, len(x.ran))
 	}
@@ -457,4 +476,42 @@ func TestSplitFinalStageStripsEmptySlotsAndCancelsSiblings(t *testing.T) {
 			t.Error("timed out waiting for sibling split piece cancellation")
 		}
 	})
+}
+
+func TestPlannerColumnIdentity(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("pairs", "(VALUES (1, 9), (9, 1), (2, 7)) t(x, y)", 2)
+	for _, q := range []string{
+		"SELECT x AS __c1, y FROM pairs ORDER BY y LIMIT 1",
+		"SELECT x AS __O0 FROM pairs ORDER BY y LIMIT 1",
+		"SELECT x AS __C1, y FROM pairs ORDER BY y",
+		"SELECT x AS __f0, sum(y) FROM pairs GROUP BY 1 ORDER BY sum(y) LIMIT 1",
+		"SELECT sum(y) AS __g0, x FROM pairs GROUP BY x ORDER BY x LIMIT 1",
+	} {
+		if !h.check(q) {
+			t.Errorf("did not distribute %s", q)
+		}
+	}
+	// The parser can produce an identical name and alias, but only the
+	// planner marks the stage. Both references survive cloning the plan.
+	h.exec("CREATE TEMP TABLE __igloo_partials_0 AS SELECT 1 AS x")
+	q := "SELECT count(*) FROM pairs UNION ALL SELECT count(*) FROM __igloo_partials_0 AS __igloo_p"
+	if !h.check(q) {
+		t.Fatal("did not distribute the first branch")
+	}
+	plan := h.planOf(q)
+	var marked, user int
+	walk(clone(plan.final), func(n node) bool {
+		if str(n["table_name"]) == "__igloo_partials_0" {
+			if isStageRef(n) {
+				marked++
+			} else {
+				user++
+			}
+		}
+		return true
+	})
+	if marked != 1 || user != 1 {
+		t.Errorf("stage refs %d, user refs %d", marked, user)
+	}
 }

@@ -57,8 +57,40 @@ def workers_of(conn, tag: str, wait: float = 10.0) -> int:
             )
             row = cur.fetchone()
             if row is not None or time.time() > deadline:
-                return row[0] if row else -1
+                return row[0] if row and row[0] is not None else -1
             time.sleep(0.5)
+
+
+def measure(conn, name, sql, runs, coordinator_price, worker_price):
+    """Pick an observed distributed run. Fallbacks and missing history
+    never contribute to distributed timing, cost or speedup."""
+    for mode in ("off", "on"):
+        run(conn, mode, sql)  # warm the caches
+    attempts = []
+    for _ in range(runs):
+        for mode in ("off", "on"):
+            elapsed, tag = run(conn, mode, sql)
+            workers = workers_of(conn, tag) if mode == "on" else 0
+            outcome = ("local" if mode == "off" else "distributed" if workers > 0
+                       else "local fallback" if workers == 0 else "history unavailable")
+            attempts.append(dict(tag=tag, mode=mode, seconds=elapsed, workers=workers, outcome=outcome))
+    local_times = [a["seconds"] for a in attempts if a["mode"] == "off"]
+    local = min(local_times)
+    distributed = [a for a in attempts if a["outcome"] == "distributed"]
+    best = min(distributed, key=lambda a: a["seconds"], default=None)
+    dist = best["seconds"] if best else None
+    fallback = any(a["outcome"] == "local fallback" for a in attempts)
+    workers = best["workers"] if best else (0 if fallback else -1)
+    return {
+        "query": name, "attempts": attempts, "distributed_tag": best["tag"] if best else None,
+        "outcome": "distributed" if best else ("local fallback" if fallback else "history unavailable"),
+        "local_seconds": local, "distributed_seconds": dist,
+        "local_median": statistics.median(local_times),
+        "distributed_median": statistics.median(a["seconds"] for a in distributed) if best else None,
+        "workers": workers, "speedup": local / dist if dist else None,
+        "local_cost": coordinator_price * local / 3600,
+        "distributed_cost": (coordinator_price + workers * worker_price) * dist / 3600 if best else None,
+    }
 
 
 def main() -> None:
@@ -87,34 +119,11 @@ def main() -> None:
         if names and path.stem not in names:
             continue
         sql = path.read_text().strip().rstrip(";")
-        times = {"off": [], "on": []}
-        workers = 0
-        for mode in ("off", "on"):
-            run(conn, mode, sql)  # warm the caches
-        for _ in range(args.runs):
-            for mode in ("off", "on"):
-                elapsed, tag = run(conn, mode, sql)
-                times[mode].append(elapsed)
-                if mode == "on":
-                    workers = max(workers, workers_of(conn, tag))
-        local, dist = min(times["off"]), min(times["on"])
-        r = {
-            "query": path.stem,
-            "local_seconds": local,
-            "distributed_seconds": dist,
-            "local_median": statistics.median(times["off"]),
-            "distributed_median": statistics.median(times["on"]),
-            "workers": workers,
-            "speedup": local / dist if dist else None,
-            "local_cost": args.coordinator_price * local / 3600,
-            "distributed_cost": (args.coordinator_price + max(workers, 0) * args.worker_price) * dist / 3600,
-        }
+        r = measure(conn, path.stem, sql, args.runs, args.coordinator_price, args.worker_price)
         results.append(r)
-        print(
-            f"{r['query']:>6}  one machine {local:7.3f}s  distributed {dist:7.3f}s on {workers} workers"
-            f"  speedup {r['speedup']:5.2f}x",
-            flush=True,
-        )
+        detail = (f"distributed {r['distributed_seconds']:7.3f}s on {r['workers']} workers"
+                  f"  speedup {r['speedup']:5.2f}x" if r["speedup"] is not None else r["outcome"])
+        print(f"{r['query']:>6}  one machine {r['local_seconds']:7.3f}s  {detail}", flush=True)
 
     ran = [r for r in results if r["workers"] > 0]
     summary = {

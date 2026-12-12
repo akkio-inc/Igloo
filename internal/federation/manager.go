@@ -784,20 +784,22 @@ func (m *Manager) Drop(ctx context.Context, name string) error {
 func (m *Manager) Refresh(ctx context.Context, name string) error {
 	m.mu.Lock()
 	a := m.attached[name]
-	var same []Connection
-	for _, other := range m.attached {
-		if a != nil && other.conn.Type.extension() == a.conn.Type.extension() {
-			same = append(same, other.ep.settings())
-		}
-	}
-	m.mu.Unlock()
 	if a == nil {
+		m.mu.Unlock()
 		if _, err := m.get(ctx, name); err != nil {
 			return err
 		}
 		return fmt.Errorf("connection %s is not attached on this replica; it is attached when Igloo restarts", name)
 	}
-	if a.conn.Type == Iceberg {
+	typ, ep := a.conn.Type, a.ep
+	var same []Connection
+	for _, other := range m.attached {
+		if other.conn.Type.extension() == typ.extension() {
+			same = append(same, other.ep.settings())
+		}
+	}
+	m.mu.Unlock()
+	if typ == Iceberg {
 		// Its tables' locations went into DuckDB's sandbox at startup.
 		return &InvalidError{fmt.Errorf("connection %s attaches the tables its catalog had when this replica started, "+
 			"whose locations DuckDB's sandbox was then opened to; restart the replica to attach tables created since", name)}
@@ -810,13 +812,13 @@ func (m *Manager) Refresh(ctx context.Context, name string) error {
 			return &UnreachableError{c.Name, fmt.Errorf("refreshing would drop the list of its tables while it is down: %w", err)}
 		}
 	}
-	if g, ok := a.ep.(*sfGateway); ok {
+	if g, ok := ep.(*sfGateway); ok {
 		if err := g.refresh(ctx); err != nil {
 			return &UnreachableError{name, err}
 		}
 	}
 	clearCache := "pg_clear_cache"
-	if a.conn.Type == MySQL {
+	if typ == MySQL {
 		clearCache = "mysql_clear_cache"
 	}
 	m.gen.Add(1)

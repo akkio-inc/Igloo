@@ -72,6 +72,7 @@ import math
 import os
 import pathlib
 import random
+import re
 import statistics
 import threading
 import time
@@ -366,9 +367,13 @@ class WorkerSampler(threading.Thread):
     def read(self) -> float | None:
         try:
             for line in self.fetch(self.url).splitlines():
-                if line.startswith("igloo_distributed_workers ") or line.startswith("igloo_distributed_workers{"):
-                    return float(line.rsplit(" ", 1)[1])
-            return 0.0
+                match = re.fullmatch(r"igloo_distributed_workers(?:\{.*\})?\s+(\S+)(?:\s+\d+)?\s*", line)
+                if match:
+                    count = float(match[1])
+                    if math.isfinite(count) and count >= 0:
+                        return count
+            self.failures += 1
+            return None
         except Exception:
             self.failures += 1
             return None

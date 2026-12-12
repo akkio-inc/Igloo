@@ -218,7 +218,12 @@ func (s *Server) planned(ctx context.Context, sess *session, st *statement) (mem
 
 // admit waits until the session's limits let a statement start, and
 // returns the function to call when it ends.
-func (sess *session) admit(ctx context.Context) (release, leave func(), err error) {
+func (sess *session) admit(ctx context.Context, query string) (release, leave func(), err error) {
+	// Ending a block releases locks other statements may be waiting for.
+	if isTransactionEnd(query) {
+		sess.wl.queued, sess.wl.peak, sess.wl.sampled, sess.wl.reserved = 0, 0, false, 0
+		return func() {}, func() {}, nil
+	}
 	l := sess.wl.limits
 	l.Counted = sess.wl.counted
 	l.Apart = sess.wl.apart

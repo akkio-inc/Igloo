@@ -218,10 +218,8 @@ func rewriteCatalogNames(query string) string {
 	return out.String()
 }
 
-// regclassValue matches a literal or a parameter cast to regclass, as in
-// 'pg_class'::regclass, which drivers compare pg_description.classoid and
-// dbt compares pg_depend.classid with.
-var regclassValue = regexp.MustCompile(`(?i)('(?:[^']|'')*'|\$\d+)\s*::\s*(?:pg_catalog\.)?regclass\b`)
+// regclassCast matches the cast immediately after a literal or parameter.
+var regclassCast = regexp.MustCompile(`(?i)^\s*::\s*(?:pg_catalog\.)?regclass\b`)
 
 // pgFormat matches PostgreSQL's format() with a literal format string that
 // has % placeholders.
@@ -262,18 +260,10 @@ func rewriteCatalogQuery(query string) string {
 		}
 		return "printf(" + strings.NewReplacer("%I", "%s", "%L", "%s").Replace(literal)
 	})
-	// Names and OIDs cast to regclass become OIDs: system catalogs' at once,
-	// others through pg_regclass (see sessionCatalogSetup). Before the
-	// code-only rewrites, which cannot see a pattern that starts inside a
-	// string literal.
-	query = regclassValue.ReplaceAllStringFunc(query, func(m string) string {
-		value := regclassValue.FindStringSubmatch(m)[1]
-		if oid, ok := catalogOIDs[strings.TrimPrefix(strings.ToLower(strings.Trim(value, "'")), "pg_catalog.")]; ok {
-			return strconv.Itoa(oid)
-		}
-		return regclassCall(value)
-	})
-	query = rewriteRegclassCasts(query)
+	if strings.Contains(lower, "regclass") {
+		query = rewriteRegclassValues(query)
+		query = rewriteRegclassCasts(query)
+	}
 	return sqllex.MapCode(query, func(code string) string {
 		for _, r := range catalogRewrites {
 			code = r.re.ReplaceAllString(code, r.repl)
@@ -282,15 +272,41 @@ func rewriteCatalogQuery(query string) string {
 	})
 }
 
+// rewriteRegclassValues resolves 'pg_class'::regclass and other catalog
+// OIDs directly. Other names and parameters go through pg_regclass.
+func rewriteRegclassValues(query string) string {
+	var out strings.Builder
+	last := 0
+	for _, t := range positionedTokens(query) {
+		if t.kind != 's' && (t.kind != 'w' || !bareParam.MatchString(t.text)) {
+			continue
+		}
+		cast := regclassCast.FindString(query[t.end:])
+		if cast == "" {
+			continue
+		}
+		start := t.start
+		if t.kind == 's' && sqllex.HasEscapePrefix(query, start) {
+			start--
+		}
+		out.WriteString(query[last:start])
+		if oid, ok := catalogOIDs[strings.TrimPrefix(strings.ToLower(t.text), "pg_catalog.")]; ok {
+			out.WriteString(strconv.Itoa(oid))
+		} else {
+			out.WriteString(regclassCall(query[start:t.end]))
+		}
+		last = t.end + len(cast)
+	}
+	if last == 0 {
+		return query
+	}
+	out.WriteString(query[last:])
+	return out.String()
+}
+
 // rewriteRegclassCasts replaces CAST(x AS REGCLASS) in SQL code with
 // pg_regclass(x).
 func rewriteRegclassCasts(query string) string {
-	// Finding a cast's end and whether it is code lexes the query; a query
-	// with thousands of other casts, such as a column profile, would be
-	// lexed thousands of times.
-	if !strings.Contains(strings.ToLower(query), "regclass") {
-		return query
-	}
 	for from := 0; ; {
 		loc := castStart.FindStringIndex(query[from:])
 		if loc == nil {
@@ -1010,7 +1026,7 @@ var pgSettings = map[string]struct{ name, value string }{
 }
 
 // currentSetting matches current_setting('name') and current_setting($n).
-var currentSetting = regexp.MustCompile(`(?i)\bcurrent_setting\s*\(\s*('[^']*'|\$\d+)(\s*::\s*\w+)?\s*\)`)
+var currentSetting = regexp.MustCompile(`(?i)^current_setting\s*\(\s*('[^']*'|\$\d+)(\s*::\s*\w+)?\s*\)`)
 
 // rewriteCurrentSetting answers current_setting of the PostgreSQL settings
 // in pgSettings, which DuckDB does not have, and current_setting of a
@@ -1022,16 +1038,31 @@ func rewriteCurrentSetting(query string) string {
 	if !strings.Contains(strings.ToLower(query), "current_setting") {
 		return query
 	}
-	return currentSetting.ReplaceAllStringFunc(query, func(m string) string {
-		arg := currentSetting.FindStringSubmatch(m)[1]
+	var out strings.Builder
+	last := 0
+	for _, t := range positionedTokens(query) {
+		if t.kind != 'w' || t.text != "CURRENT_SETTING" {
+			continue
+		}
+		m := currentSetting.FindStringSubmatch(query[t.start:])
+		if m == nil {
+			continue
+		}
+		arg := m[1]
 		if strings.HasPrefix(arg, "$") {
-			return "pg_setting(" + arg + "::VARCHAR)"
+			arg += "::VARCHAR"
+		} else if pgSettings[strings.ToLower(strings.Trim(arg, "'"))].value == "" {
+			continue
 		}
-		if s, ok := pgSettings[strings.ToLower(strings.Trim(arg, "'"))]; ok && s.value != "" {
-			return "pg_setting(" + arg + ")"
-		}
-		return m
-	})
+		out.WriteString(query[last:t.start])
+		out.WriteString("pg_setting(" + arg + ")")
+		last = t.start + len(m[0])
+	}
+	if last == 0 {
+		return query
+	}
+	out.WriteString(query[last:])
+	return out.String()
 }
 
 // staticSettings lists the settings in pgSettings that do not depend on the

@@ -974,3 +974,51 @@ func TestErasureRewriteStaysWithinItsMemory(t *testing.T) {
 		t.Errorf("rows: %v", got)
 	}
 }
+
+func TestErasureHonorsRenamedNullableEqualityKey(t *testing.T) {
+	f := newFixture(t)
+	tbl := f.cat.create(t, f.dir, "crm.people", peopleSchema)
+	dir := filepath.Join(tbl.Location(), "data")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	data, del := filepath.Join(dir, "old.parquet"), filepath.Join(dir, "delete.parquet")
+	f.eng.exec(t, fmt.Sprintf("COPY (SELECT * FROM (VALUES (NULL::INT,'keep'),(0,'remove'),(42,'%s')) t(old_id,email)) TO '%s' (FORMAT parquet,FIELD_IDS {old_id:1,email:2})", storedEmail, data))
+	f.eng.exec(t, fmt.Sprintf("COPY (SELECT 0::BIGINT AS new_id) TO '%s' (FORMAT parquet,FIELD_IDS {new_id:1})", del))
+	file := func(path string, kind iceberg.ManifestEntryContent, n int64) *iceberg.DataFileBuilder {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, kind, path, iceberg.ParquetFile, nil, nil, nil, n, st.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	tx := tbl.NewTransaction()
+	if err := tx.AddDataFiles(f.ctx, []iceberg.DataFile{file(data, iceberg.EntryContentData, 3).Build()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx = f.load("crm.people").NewTransaction()
+	if err := tx.NewRowDelta(nil).AddDeletes(file(del, iceberg.EntryContentEqDeletes, 1).EqualityFieldIDs([]int{1}).Build()).Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.tag(policy.ColumnTag{Schema: "crm", Table: "people", Column: "email", Value: "email"})
+	f.completed(f.erase(byEmail))
+	rows, err := f.load("crm.people").Scan().ToArrowTable(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Release()
+	if rows.NumRows() != 1 || !rows.Column(0).Data().Chunk(0).IsNull(0) || rows.Column(1).Data().Chunk(0).ValueStr(0) != "keep" {
+		t.Fatalf("wrong surviving row: %v", rows)
+	}
+	f.clean(storedEmail)
+}

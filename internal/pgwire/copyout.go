@@ -213,18 +213,16 @@ func (s *Server) copyToCommand(ctx context.Context, sess *session, user auth.Use
 		if q.SimpleQuery {
 			defer sess.release(ps) //nolint:errcheck
 		}
-		relist := s.shareCatalog(sess)
-		err := s.recheck(ctx, sess, st)
-		relist()
-		if err != nil {
-			return err
-		}
 		start := time.Now()
 		var n int64
-		releaseCatalog := s.catalogRunLock(sess, st)
-		defer releaseCatalog()
-		err = sess.runCancelable(ctx, q.Query, func(ctx context.Context) error {
-			var err error
+		err := sess.runCancelable(ctx, q.Query, func(ctx context.Context) error {
+			defer s.catalogRunLock(sess, st)()
+			relist := s.shareCatalog(sess)
+			err := s.recheck(ctx, sess, st)
+			relist()
+			if err != nil {
+				return err
+			}
 			n, err = c.write(ctx, st, w)
 			return err
 		})

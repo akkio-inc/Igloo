@@ -170,7 +170,8 @@ type Pass struct {
 	// failed means some table could not be loaded or the Store could not
 	// be updated, so the pass cannot tell a dropped clone from one it did
 	// not see.
-	failed bool
+	failed  bool
+	settled bool
 }
 
 // Begin starts a pass. A nil Guard gives a pass that only keeps tables'
@@ -222,7 +223,8 @@ func (p *Pass) Settle(ctx context.Context) {
 	if p.missing {
 		p.relist(ctx)
 	}
-	if r, ok := p.g.store.(interface{ Rebuilt() }); ok && !p.failed {
+	p.settled = !p.failed
+	if r, ok := p.g.store.(interface{ Rebuilt() }); ok && p.settled {
 		r.Rebuilt()
 	}
 }
@@ -312,6 +314,11 @@ func deleteHeld(ctx context.Context, held func(context.Context) error, files []s
 
 // needed returns the files under loc that clones of tbl reference.
 func (p *Pass) needed(ctx context.Context, tbl *table.Table, loc string) (fileSet, error) {
+	// A partial inventory cannot rule out additional readers, even when
+	// the lookup succeeds or returns some known clones.
+	if (!p.settled || p.failed) && !p.g.store.Authoritative() {
+		return nil, ErrUnsure
+	}
 	shares, err := p.g.store.Sharers(ctx, loc)
 	if err != nil {
 		return nil, fmt.Errorf("list the table's clones: %w", err)

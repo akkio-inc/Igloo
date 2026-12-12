@@ -9,6 +9,7 @@ import (
 	"io"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -230,6 +231,17 @@ func TestMergedRowsKeepUp(t *testing.T) {
 		}
 	}
 	t.Logf("%d rows on %d cores and %d threads: %s %s, sorted by DuckDB %s", files*perFile, runtime.GOMAXPROCS(0), threads, way, best["read"], best["sorted"])
+	// The race detector instruments the Go merge but not DuckDB's
+	// native sort. Exercise both paths and verify every row count above
+	// in either build, but compare throughput only at production speed.
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "-race" && setting.Value == "true" {
+				t.Log("race instrumentation active; timings are diagnostic only")
+				return
+			}
+		}
+	}
 	if best["read"] > best["sorted"]*5/4 {
 		t.Errorf("rows read %s took %s, over a quarter longer than DuckDB's sort of them, %s", way, best["read"], best["sorted"])
 	}

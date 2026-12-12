@@ -181,6 +181,24 @@ func readAllEqualityDeleteFiles(ctx context.Context, fs iceio.IO, schema *iceber
 	return perTask, nil
 }
 
+// equalityColumn prefers the physical field ID even when a later rename
+// has reused the old name. Only ID-less files can fall back to names.
+func equalityColumn(schema *arrow.Schema, id int, name string) (int, error) {
+	hasIDs := false
+	for i, f := range schema.Fields() {
+		if fid := getFieldID(f); fid != nil {
+			hasIDs = true
+			if *fid == id {
+				return i, nil
+			}
+		}
+	}
+	if indices := schema.FieldIndices(name); !hasIDs && len(indices) == 1 {
+		return indices[0], nil
+	}
+	return 0, fmt.Errorf("missing equality field %d (%q)", id, name)
+}
+
 // readEqualityDeleteFile reads a single equality delete file and returns
 // the set of encoded delete keys and the column names used.
 func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *iceberg.Schema, dataFile iceberg.DataFile, fieldIDs []int) (set[string], []string, error) {
@@ -212,12 +230,10 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 		}
 
 		colNames[i] = name
-		indices := tbl.Schema().FieldIndices(name)
-		if len(indices) == 0 {
-			return nil, nil, fmt.Errorf("equality delete column %q not found in delete file %s", name, dataFile.FilePath())
+		colIndices[i], err = equalityColumn(tbl.Schema(), fid, name)
+		if err != nil {
+			return nil, nil, fmt.Errorf("delete file %s: %w", dataFile.FilePath(), err)
 		}
-
-		colIndices[i] = indices[0]
 	}
 
 	// Build the set of encoded delete keys by iterating aligned batches.
@@ -356,27 +372,43 @@ type colEncoder func(buf *bytes.Buffer, row int)
 // makeColEncoder returns a colEncoder for the given Arrow array that writes
 // values directly from the raw typed backing slice when possible.
 func makeColEncoder(arr arrow.Array) colEncoder {
+	encode := valueEncoder(arr)
+	if arr.NullN() == 0 {
+		return encode
+	}
+	return func(buf *bytes.Buffer, row int) {
+		if arr.IsNull(row) {
+			buf.WriteByte(0)
+			return
+		}
+		encode(buf, row)
+	}
+}
+
+// Use a common lossless width for both sides of Iceberg's int-to-long
+// and float-to-double promotions, before the final scan projection.
+func valueEncoder(arr arrow.Array) colEncoder {
 	switch a := arr.(type) {
 	case *array.Int8:
 		vals := a.Int8Values()
 
 		return func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			buf.WriteByte(byte(vals[row]))
+			bufPutUint64(buf, uint64(vals[row]))
 		}
 	case *array.Int16:
 		vals := a.Int16Values()
 
 		return func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			bufPutUint16(buf, uint16(vals[row]))
+			bufPutUint64(buf, uint64(vals[row]))
 		}
 	case *array.Int32:
 		vals := a.Int32Values()
 
 		return func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			bufPutUint32(buf, uint32(vals[row]))
+			bufPutUint64(buf, uint64(vals[row]))
 		}
 	case *array.Int64:
 		vals := a.Int64Values()
@@ -390,7 +422,7 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 
 		return func(buf *bytes.Buffer, row int) {
 			buf.WriteByte(1)
-			bufPutUint32(buf, math.Float32bits(vals[row]))
+			bufPutUint64(buf, math.Float64bits(float64(vals[row])))
 		}
 	case *array.Float64:
 		vals := a.Float64Values()
@@ -440,12 +472,6 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		rawBytes := a.ValueBytes()
 
 		return func(buf *bytes.Buffer, row int) {
-			if a.IsNull(row) {
-				buf.WriteByte(0)
-
-				return
-			}
-
 			buf.WriteByte(1)
 			start, end := offsets[row], offsets[row+1]
 			bufPutUint32(buf, uint32(end-start))
@@ -456,12 +482,6 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		rawBytes := a.ValueBytes()
 
 		return func(buf *bytes.Buffer, row int) {
-			if a.IsNull(row) {
-				buf.WriteByte(0)
-
-				return
-			}
-
 			buf.WriteByte(1)
 			start, end := offsets[row], offsets[row+1]
 			bufPutUint32(buf, uint32(end-start))
@@ -472,12 +492,6 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		rawBytes := a.ValueBytes()
 
 		return func(buf *bytes.Buffer, row int) {
-			if a.IsNull(row) {
-				buf.WriteByte(0)
-
-				return
-			}
-
 			buf.WriteByte(1)
 			start, end := offsets[row], offsets[row+1]
 			bufPutUint32(buf, uint32(end-start))
@@ -488,12 +502,6 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		rawBytes := a.ValueBytes()
 
 		return func(buf *bytes.Buffer, row int) {
-			if a.IsNull(row) {
-				buf.WriteByte(0)
-
-				return
-			}
-
 			buf.WriteByte(1)
 			start, end := offsets[row], offsets[row+1]
 			bufPutUint32(buf, uint32(end-start))
@@ -501,12 +509,6 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		}
 	case *array.Boolean:
 		return func(buf *bytes.Buffer, row int) {
-			if a.IsNull(row) {
-				buf.WriteByte(0)
-
-				return
-			}
-
 			buf.WriteByte(1)
 			if a.Value(row) {
 				buf.WriteByte(1)
@@ -516,12 +518,6 @@ func makeColEncoder(arr arrow.Array) colEncoder {
 		}
 	case *array.FixedSizeBinary:
 		return func(buf *bytes.Buffer, row int) {
-			if a.IsNull(row) {
-				buf.WriteByte(0)
-
-				return
-			}
-
 			buf.WriteByte(1)
 			buf.Write(a.Value(row))
 		}
@@ -555,12 +551,11 @@ func processEqualityDeletesColumnar(ctx context.Context, eqDeleteSets []*equalit
 		for _, eqDel := range eqDeleteSets {
 			encoders := make([]colEncoder, len(eqDel.colNames))
 			for i, name := range eqDel.colNames {
-				indices := r.Schema().FieldIndices(name)
-				if len(indices) == 0 {
-					return nil, fmt.Errorf("equality delete column %q not found in data record", name)
+				idx, err := equalityColumn(r.Schema(), eqDel.fieldIDs[i], name)
+				if err != nil {
+					return nil, err
 				}
-
-				encoders[i] = makeColEncoder(r.Column(indices[0]))
+				encoders[i] = makeColEncoder(r.Column(idx))
 			}
 
 			for row := 0; row < numRows; row++ {
@@ -580,9 +575,11 @@ func processEqualityDeletesColumnar(ctx context.Context, eqDeleteSets []*equalit
 			}
 		}
 
-		mask := array.NewBooleanData(array.NewData(
+		data := array.NewData(
 			arrow.FixedWidthTypes.Boolean, numRows,
-			[]*memory.Buffer{nil, maskBuf}, nil, 0, 0))
+			[]*memory.Buffer{nil, maskBuf}, nil, 0, 0)
+		mask := array.NewBooleanData(data)
+		data.Release()
 		defer mask.Release()
 
 		filtered, err := compute.Filter(ctx,

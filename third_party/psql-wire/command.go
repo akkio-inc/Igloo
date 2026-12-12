@@ -95,7 +95,7 @@ func isExtendedQueryMessage(t types.ClientMessage) bool {
 // Responses for the given message type are written back to the client.
 // This method keeps consuming messages until the client issues a close message
 // or the connection is terminated.
-func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *buffer.Reader, writer *buffer.Writer) (err error) {
+func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *buffer.Reader, writer *buffer.Writer, c *serverConn) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			srv.logger.Error("panic while handling client command", "panic", r, "stack", string(debug.Stack()))
@@ -117,15 +117,19 @@ func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *
 
 	defer srv.Close()
 
-	for {
-		if err = srv.consumeSingleCommand(ctx, reader, writer, conn); err != nil {
+	for srv.setActive(c, false) {
+		if err = srv.consumeSingleCommand(ctx, reader, writer, conn, c); err != nil {
 			return err
 		}
 	}
+	return nil
 }
 
-func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Reader, writer *buffer.Writer, conn net.Conn) error {
+func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Reader, writer *buffer.Writer, conn net.Conn, c *serverConn) error {
 	t, length, err := reader.ReadTypedMsg()
+	if !srv.setActive(c, true) {
+		return io.EOF
+	}
 	if err == io.EOF {
 		return err
 	}
@@ -146,16 +150,6 @@ func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Rea
 		return err
 	}
 
-	// We hold closingMu for reading while checking closing + adding to the
-	// wait group, so that Close cannot finish wg.Wait before we are tracked.
-	srv.closingMu.RLock()
-	if srv.closing.Load() {
-		srv.closingMu.RUnlock()
-		return nil
-	}
-	srv.wg.Add(1)
-	srv.closingMu.RUnlock()
-	defer srv.wg.Done()
 	srv.logger.Debug("<- incoming command", slog.Int("length", length), slog.String("type", t.String()))
 	err = srv.handleCommand(ctx, conn, t, reader, writer)
 	if errors.Is(err, io.EOF) {
@@ -311,6 +305,18 @@ func (srv *Session) handleSimpleQuery(ctx context.Context, reader *buffer.Reader
 		return err
 	}
 
+	// A simple Query replaces both unnamed objects, even for empty SQL.
+	if srv.Portals != nil {
+		if err := srv.Portals.Delete(ctx, ""); err != nil {
+			return srv.WriteError(ctx, writer, err)
+		}
+	}
+	if srv.Statements != nil {
+		if err := srv.dropStatement(ctx, ""); err != nil {
+			return srv.WriteError(ctx, writer, err)
+		}
+	}
+
 	srv.logger.Debug("incoming simple query", slog.String("query", query))
 
 	// NOTE: If a completely empty (no contents other than whitespace) query
@@ -399,16 +405,15 @@ func (srv *Session) handleParse(ctx context.Context, reader *buffer.Reader, writ
 		parameterOIDs[i] = oid
 	}
 
-	existing, err := srv.Statements.Get(ctx, name)
-	if err != nil {
-		if srv.ParallelPipeline.Enabled {
+	if name == "" {
+		if err := srv.dropStatement(ctx, name); err != nil {
 			return srv.drainQueueAndWriteError(ctx, writer, err)
 		}
-		return srv.WriteError(ctx, writer, err)
-	}
-
-	if existing != nil {
-		srv.Portals.DeleteByStatement(ctx, existing) //nolint:errcheck
+	} else if existing, err := srv.Statements.Get(ctx, name); err != nil {
+		return srv.drainQueueAndWriteError(ctx, writer, err)
+	} else if existing != nil {
+		return srv.drainQueueAndWriteError(ctx, writer, psqlerr.WithCode(
+			fmt.Errorf("prepared statement %q already exists", name), codes.DuplicatePreparedStatement))
 	}
 
 	if srv.ParallelPipeline.Enabled {
@@ -567,59 +572,51 @@ func (srv *Session) handleBind(ctx context.Context, reader *buffer.Reader, write
 		return err
 	}
 
-	parameters, err := srv.readParameters(ctx, reader)
-	if err != nil {
-		return err
-	}
-
-	formats, err := srv.readColumnTypes(reader)
-	if err != nil {
-		return err
-	}
-
-	if srv.ParallelPipeline.Enabled {
-		return srv.bindPipelined(ctx, writer, name, statement, parameters, formats)
-	}
-
 	stmt, err := srv.Statements.Get(ctx, statement)
 	if err != nil {
-		return err
+		return srv.drainQueueAndWriteError(ctx, writer, err)
 	}
-
 	if stmt == nil {
-		// Report it and discard until Sync, as PostgreSQL does, rather than
-		// end the connection. (Patched in Igloo's copy; see IGLOO_PATCHES.md.)
-		return srv.WriteError(ctx, writer, psqlerr.WithCode(
+		return srv.drainQueueAndWriteError(ctx, writer, psqlerr.WithCode(
 			fmt.Errorf("prepared statement %q does not exist", statement), codes.InvalidSQLStatementName))
 	}
 
-	err = srv.Portals.Bind(ctx, name, stmt, parameters, formats)
-	if err != nil {
-		return err
+	parameters, err := srv.readParameters(ctx, reader)
+	if err == nil && len(parameters) != len(stmt.parameters) {
+		err = fmt.Errorf("bind message supplies %d parameters, but prepared statement %q requires %d",
+			len(parameters), statement, len(stmt.parameters))
 	}
-
+	var formats []FormatCode
+	if err == nil {
+		formats, err = srv.readColumnTypes(reader)
+	}
+	if err == nil && !validFormatCount(len(formats), len(stmt.columns)) {
+		err = fmt.Errorf("bind message has %d result formats but query has %d columns", len(formats), len(stmt.columns))
+	}
+	if err != nil {
+		return srv.drainQueueAndWriteError(ctx, writer, psqlerr.WithCode(err, codes.ProtocolViolation))
+	}
+	if name != "" {
+		if portal, err := srv.Portals.Get(ctx, name); err != nil {
+			return srv.drainQueueAndWriteError(ctx, writer, err)
+		} else if portal != nil {
+			return srv.drainQueueAndWriteError(ctx, writer, psqlerr.WithCode(
+				fmt.Errorf("portal %q already exists", name), codes.DuplicateCursor))
+		}
+	}
+	if err := srv.Portals.Bind(ctx, name, stmt, parameters, formats); err != nil {
+		return srv.drainQueueAndWriteError(ctx, writer, err)
+	}
+	if srv.ParallelPipeline.Enabled {
+		srv.ResponseQueue.Enqueue(NewBindCompleteEvent())
+		return nil
+	}
 	writer.Start(types.ServerBindComplete)
 	return writer.End()
 }
 
-// bindPipelined handles Bind in parallel pipeline mode
-func (srv *Session) bindPipelined(ctx context.Context, writer *buffer.Writer, name, statement string, parameters []Parameter, formats []FormatCode) error {
-	stmt, err := srv.Statements.Get(ctx, statement)
-	if err != nil {
-		return srv.drainQueueAndWriteError(ctx, writer, err)
-	}
-
-	if stmt == nil {
-		return srv.drainQueueAndWriteError(ctx, writer, NewErrUnkownStatement(statement))
-	}
-
-	err = srv.Portals.Bind(ctx, name, stmt, parameters, formats)
-	if err != nil {
-		return srv.drainQueueAndWriteError(ctx, writer, err)
-	}
-
-	srv.ResponseQueue.Enqueue(NewBindCompleteEvent())
-	return nil
+func validFormatCount(n, values int) bool {
+	return n == 0 || n == 1 || n == values
 }
 
 // readParameters attempts to read all incoming parameters from the given
@@ -665,6 +662,9 @@ func (srv *Session) readParameters(ctx context.Context, reader *buffer.Reader) (
 
 	srv.logger.Debug("reading parameters values", slog.Uint64("length", uint64(length)))
 
+	if !validFormatCount(len(formats), int(length)) {
+		return nil, fmt.Errorf("bind message has %d parameter formats but %d parameters", len(formats), length)
+	}
 	parameters := make([]Parameter, length)
 	for i := 0; i < int(length); i++ {
 		length, err := reader.GetInt32()
@@ -746,6 +746,20 @@ func (srv *Session) handleExecute(ctx context.Context, reader *buffer.Reader, wr
 	return nil
 }
 
+// dropStatement stops all row iterators while the prepared plan is still alive.
+func (srv *Session) dropStatement(ctx context.Context, name string) error {
+	stmt, err := srv.Statements.Get(ctx, name)
+	if err != nil || stmt == nil {
+		return err
+	}
+	if srv.Portals != nil {
+		if err := srv.Portals.DeleteByStatement(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return srv.Statements.Delete(ctx, name)
+}
+
 // handleClose handles the Close message (extended query protocol).
 // The Close message tells the server to close a prepared statement or portal.
 // https://www.postgresql.org/docs/current/protocol-message-formats.html
@@ -764,13 +778,14 @@ func (srv *Session) handleClose(ctx context.Context, reader *buffer.Reader, writ
 
 	switch types.CloseMessage(d[0]) {
 	case types.CloseStatement:
-		stmt, _ := srv.Statements.Get(ctx, name)
-		srv.Statements.Delete(ctx, name) //nolint:errcheck
-		if stmt != nil {
-			srv.Portals.DeleteByStatement(ctx, stmt) //nolint:errcheck
-		}
+		err = srv.dropStatement(ctx, name)
 	case types.ClosePortal:
-		srv.Portals.Delete(ctx, name) //nolint:errcheck
+		err = srv.Portals.Delete(ctx, name)
+	default:
+		err = psqlerr.WithCode(errors.New("unknown close target"), codes.ProtocolViolation)
+	}
+	if err != nil {
+		return srv.drainQueueAndWriteError(ctx, writer, err)
 	}
 
 	if srv.ParallelPipeline.Enabled {
@@ -997,6 +1012,6 @@ func (srv *Session) writeQueuedResponse(ctx context.Context, writer *buffer.Writ
 }
 
 func (srv *Session) Close() {
-	srv.Statements.Close()
 	srv.Portals.Close()
+	srv.Statements.Close()
 }

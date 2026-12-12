@@ -13,6 +13,14 @@ import (
 	"github.com/jeroenrinzema/psql-wire/pkg/types"
 )
 
+// CommandError observes statement and protocol failures before ReadyForQuery.
+func CommandError(fn func(context.Context, error)) OptionFn {
+	return func(srv *Server) error {
+		srv.CommandError = fn
+		return nil
+	}
+}
+
 // TxStatusFn returns the PostgreSQL transaction status byte ('I', 'T', or 'E')
 // of the current session. It is invoked by the server just before sending a
 // ReadyForQuery message so the client (and any connection pooler in between)

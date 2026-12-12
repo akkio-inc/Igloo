@@ -119,6 +119,16 @@ func (s *Server) swapIn(ctx context.Context, sess *session, r tableReplace) erro
 	}
 	target, terr := s.newTableTarget(ctx, sess, r.target)
 	staging := r.staging[len(r.staging)-1]
+	// A rename whose reply was lost is ours only if the destination
+	// has the staged table's identity.
+	var stagedTable *table.Table
+	if s.ddl != nil && terr == nil {
+		var err error
+		stagedTable, err = s.ddl.LoadTable(ctx, target.Schema, staging)
+		if err != nil {
+			return fmt.Errorf("identify the staged table %s before replacement: %w", quoteName(r.staging), err)
+		}
+	}
 	// exists asks the catalog, not DuckDB's copy of it, whether the table
 	// name is in the target's schema; sure is false when it cannot tell.
 	exists := func(name string) (there, sure bool) {
@@ -157,7 +167,10 @@ func (s *Server) swapIn(ctx context.Context, sess *session, r tableReplace) erro
 		// Dropped all the same.
 	}
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+		}
 		if err = exec(ctx, rename); err == nil {
 			return nil
 		}
@@ -169,22 +182,23 @@ func (s *Server) swapIn(ctx context.Context, sess *session, r tableReplace) erro
 			return unsure("after dropping the old table, renaming the new one", err,
 				quoteName(r.staging)+" or, if the rename went through, as "+quoteName(r.target))
 		case !staged && placed:
-			// Renamed all the same.
+			current, lerr := s.ddl.LoadTable(ctx, target.Schema, target.Table)
+			if lerr != nil {
+				return unsure("checking the renamed table", lerr, quoteName(r.target))
+			}
+			if current.Metadata().TableUUID() != stagedTable.Metadata().TableUUID() {
+				return fmt.Errorf("another writer created %s during replacement: %w", quoteName(r.target), err)
+			}
 			s.forgetStaging(ctx, sess, r, target)
 			return nil
 		case !staged:
 			return fmt.Errorf("renaming the new table %s to %s failed: %w; neither is in the catalog any more, so another session dropped the new table",
 				quoteName(r.staging), quoteName(r.target), err)
 		case placed:
-			// Another session made a table of the name in between: the
-			// last replace wins.
-			if derr := exec(ctx, drop); derr != nil {
-				if gone, _ := dropped(derr); !gone {
-					return renameFailed(r, derr)
-				}
-			}
+			// Our staging table still exists. The occupied name belongs
+			// to another writer, even on the last rename attempt.
+			return renameFailed(r, fmt.Errorf("another writer created the destination: %w", err))
 		}
-		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
 	}
 	return renameFailed(r, err)
 }

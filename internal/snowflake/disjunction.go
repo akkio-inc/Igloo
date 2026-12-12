@@ -20,7 +20,7 @@ func markDisjunction(n *node, target []*node, kind string, values []string, buil
 	var key strings.Builder
 	columns := [][]*node{target}
 	if len(target) == 1 && target[0].isGroup('(') {
-		// SEARCH((a), ...) coalesces NULL to empty text; SEARCH(a, ...) does not.
+		// A tuple has one matching predicate per column, in this order.
 		key.WriteByte('(')
 		columns = splitArgs(target[0].kids)
 	}

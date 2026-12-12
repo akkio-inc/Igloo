@@ -125,7 +125,9 @@ type Engine struct {
 	bg           *Engine
 	bgErr        error
 	bgAt         time.Time
-	bgStop       chan struct{}
+	bgClosed     bool
+	bgStop       context.CancelFunc
+	bgBalances   sync.WaitGroup // balanceMemory and synchronous balances
 	bgUsers      atomic.Int64
 	bgWake       chan struct{}
 	// bgLowering says bgLowers runs a lowering of the background DuckDB's limit
@@ -709,13 +711,18 @@ func (e *Engine) Close() error {
 		e.stopCredentials()
 	}
 	e.bgMu.Lock()
-	if e.bg != nil {
-		close(e.bgStop)
-		e.bgLowers.Wait()
-		err = e.bg.Close()
-		e.bg = nil
-	}
+	e.bgClosed = true
+	bg := e.bg
+	e.bg = nil
 	e.bgMu.Unlock()
+	if bg != nil {
+		// No new balances can start. Let those in flight finish scheduling
+		// limit changes before waiting for the changes themselves.
+		e.bgStop()
+		e.bgBalances.Wait()
+		e.bgLowers.Wait()
+		err = bg.Close()
+	}
 	e.stopFileCache(e.log)
 	if e.prefetcher != nil {
 		e.prefetcher.Close()

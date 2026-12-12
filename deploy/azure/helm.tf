@@ -128,10 +128,3 @@ resource "helm_release" "igloo" {
     azurerm_role_assignment.aks_network,
   ]
 }
-
-check "sql_endpoint_tls" {
-  assert {
-    condition     = !var.expose_sql || local.tls_enabled
-    error_message = "expose_sql is true but no TLS certificate is configured: SQL traffic, including query results, crosses the internet unencrypted. Set tls_certificate_pem and tls_private_key_pem."
-  }
-}

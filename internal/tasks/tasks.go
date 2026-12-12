@@ -96,7 +96,10 @@ var (
 
 // Job is a task, pipe, materialized view or alert.
 type Job struct {
-	Kind string
+	// Generation identifies this stored definition across replacements,
+	// including a drop and re-create with the same owner and due time.
+	Generation int64
+	Kind       string
 	// Name is a task's, pipe's or alert's name, or a materialized view's
 	// schema.table.
 	Name  string
@@ -113,7 +116,7 @@ type Job struct {
 	// schedule, or is suspended.
 	NextRun   time.Time
 	CreatedAt time.Time
-	// LastRun is the latest run recorded, if any. Jobs and Job fill it in.
+	// LastRun is the latest run of this generation, if any. Jobs and Job fill it in.
 	LastRun *Run
 	// Refresh is what a materialized view or dynamic table keeps between
 	// refreshes, as its runner encodes it: its options, and what its last
@@ -121,11 +124,27 @@ type Job struct {
 	Refresh string
 }
 
+type generationKey struct{ kind, name string }
+
+// WithGeneration scopes Job, Claim, SetState, SetSchedule and SetRefresh to
+// this definition. A runner rechecking Job after replacement gets ErrNotFound.
+// The scheduler supplies this context to every runner.
+func WithGeneration(ctx context.Context, j Job) context.Context {
+	return context.WithValue(ctx, generationKey{j.Kind, strings.ToLower(j.Name)}, j.Generation)
+}
+
+func generation(ctx context.Context, kind, name string) int64 {
+	g, _ := ctx.Value(generationKey{kind, strings.ToLower(name)}).(int64)
+	return g
+}
+
 // Run is one run of a job.
 type Run struct {
-	ID   string
-	Kind string
-	Name string
+	// Generation links this history entry to the definition it ran.
+	Generation int64
+	ID         string
+	Kind       string
+	Name       string
 	// User is the owner the job ran as.
 	User    string
 	Trigger string
@@ -186,6 +205,9 @@ type Store interface {
 	SetState(ctx context.Context, kind, name, state string, next time.Time) error
 	// SetSchedule changes a job's schedule and next run.
 	SetSchedule(ctx context.Context, kind, name, schedule, timezone string, next time.Time) error
+	// SetRefreshSchedule changes the refresh settings and schedule together
+	// and advances the generation, provided j still names the current generation.
+	SetRefreshSchedule(ctx context.Context, j Job) error
 	// SetRefresh changes a job's Refresh.
 	SetRefresh(ctx context.Context, kind, name, refresh string) error
 	DropJob(ctx context.Context, kind, name string) error

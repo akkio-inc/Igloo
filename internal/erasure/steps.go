@@ -1,10 +1,12 @@
 package erasure
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"path"
@@ -623,27 +625,61 @@ func (s *Service) clones(ctx context.Context, r *Request, sources []loaded) ([]T
 	if err != nil {
 		return nil, err
 	}
-	var out []Table
-	for len(sources) > 0 {
-		var found []loaded
-		for _, src := range sources {
-			for i := 0; i < len(others); i++ {
-				o := others[i]
-				t, err := s.related(ctx, src, o)
-				if err != nil {
-					return nil, err
+	// A tagged clone is both a source and a destination. Revisit a
+	// destination whenever it learns another field, including when the
+	// field arrives via a clone of a clone.
+	all := slices.Clone(sources)
+	for _, tbl := range others {
+		all = append(all, loaded{tbl: tbl})
+	}
+	queue := slices.Clone(sources)
+	var added []*Table
+	for len(queue) > 0 {
+		src := queue[0]
+		queue = queue[1:]
+		for i := range all {
+			dst := &all[i]
+			if src.tbl.Metadata().TableUUID() == dst.tbl.Metadata().TableUUID() {
+				continue
+			}
+			t, err := s.related(ctx, src, dst.tbl)
+			if err != nil {
+				return nil, err
+			}
+			if t == nil {
+				continue
+			}
+			if dst.t == nil {
+				dst.t = t
+				added = append(added, t)
+			} else {
+				// A local tag may have named this field before a rename.
+				// Compare resolved IDs and matching rules, not aliases.
+				known := make(map[Column]bool)
+				for _, f := range fields(dst.tbl, dst.t) {
+					key := f.Column
+					key.Name, key.FieldID = "", f.id
+					known[key] = true
 				}
-				if t == nil {
+				before := len(dst.t.Columns)
+				for _, c := range t.Columns {
+					key := c
+					key.Name = ""
+					if !known[key] {
+						dst.t.Columns = append(dst.t.Columns, c)
+						known[key] = true
+					}
+				}
+				if len(dst.t.Columns) == before {
 					continue
 				}
-				out = append(out, *t)
-				found = append(found, loaded{&out[len(out)-1], o})
-				others = slices.Delete(others, i, i+1)
-				i--
 			}
+			queue = append(queue, *dst)
 		}
-		// Clones of clones, and their sources, share files too.
-		sources = found
+	}
+	out := make([]Table, len(added))
+	for i, t := range added {
+		out[i] = *t
 	}
 	return out, nil
 }
@@ -667,7 +703,7 @@ func (s *Service) related(ctx context.Context, src loaded, other *table.Table) (
 	}
 	for _, c := range src.t.Columns {
 		if f, ok := other.Schema().FindFieldByNameCaseInsensitive(c.Name); ok {
-			c.Name = f.Name
+			c.Name, c.FieldID = f.Name, f.ID
 			t.Columns = append(t.Columns, c)
 		}
 	}
@@ -700,12 +736,12 @@ func sameFields(src loaded, other *table.Table) []Column {
 		c := f.Column
 		for _, sc := range append([]*iceberg.Schema{other.Schema()}, other.Metadata().Schemas()...) {
 			if n, ok := sc.FindColumnName(f.id); ok {
-				c.Name = n
+				c.Name, c.FieldID = n, f.id
+				if !slices.Contains(out, c) {
+					out = append(out, c)
+				}
 				break
 			}
-		}
-		if !slices.Contains(out, c) {
-			out = append(out, c)
 		}
 	}
 	return out
@@ -1472,14 +1508,14 @@ func (s *Service) purge(ctx context.Context, r *Request) error {
 		cols := scanColumns(fields(l.tbl, l.t), r.Subjects)
 		young := o.young
 		maps.DeleteFunc(young, func(p string, _ time.Time) bool { return going.has(p) })
-		matched, err := s.matchingFiles(ctx, r.salt, parquet(slices.Collect(maps.Keys(young))), cols)
+		matched, err := s.matchingOrphans(ctx, l.tbl, r.salt, slices.Collect(maps.Keys(young)), cols)
 		if err != nil {
 			return err
 		}
 		for p := range matched {
 			later(young[p])
 		}
-		unsure, err := s.matchingFiles(ctx, r.salt, parquet(slices.DeleteFunc(o.unsure, going.has)), cols)
+		unsure, err := s.matchingOrphans(ctx, l.tbl, r.salt, slices.DeleteFunc(o.unsure, going.has), cols)
 		if err != nil {
 			return err
 		}
@@ -2023,9 +2059,71 @@ func oddKey(p string) bool {
 	return strings.Contains(p, "/../") || strings.Contains(p, "/./") || strings.Contains(p, "//")
 }
 
-// parquet keeps the Parquet files of paths.
-func parquet(paths []string) []string {
-	return slices.DeleteFunc(paths, func(p string) bool { return !strings.HasSuffix(p, ".parquet") })
+// Only recognize metadata inside this table's metadata directory. A name
+// alone cannot exempt an incomplete file, or a Parquet file in disguise.
+func icebergMetadata(p string, header []byte, rest io.Reader) bool {
+	if string(header) == "Obj\x01" {
+		return true
+	}
+	r := io.MultiReader(bytes.NewReader(header), rest)
+	if path.Base(p) == "version-hint.text" {
+		b, err := io.ReadAll(io.LimitReader(r, 32))
+		if err != nil || len(b) == 32 {
+			return false
+		}
+		_, err = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+		return err == nil
+	}
+	if h := bytes.TrimSpace(header); len(h) > 0 && h[0] != '{' {
+		return false
+	}
+	_, err := table.ParseMetadata(r)
+	return err == nil
+}
+
+// matchingOrphans also examines files with temporary or missing suffixes.
+// Treat an unrecognized or incomplete file as a possible match until it
+// disappears or is old enough to remove.
+func (s *Service) matchingOrphans(ctx context.Context, tbl *table.Table, salt string, paths []string, cols []scanColumn) (map[string]int64, error) {
+	var parquet, unknown []string
+	var fsys iceio.IO
+	for _, p := range paths {
+		if strings.EqualFold(path.Ext(p), ".parquet") {
+			parquet = append(parquet, p)
+			continue
+		}
+		if fsys == nil {
+			var err error
+			if fsys, err = tbl.FS(ctx); err != nil {
+				return nil, err
+			}
+		}
+		f, err := fsys.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		var header [4]byte
+		n, readErr := io.ReadFull(f, header[:])
+		metadata := within(p, strings.TrimSuffix(tbl.Location(), "/")+"/metadata") && icebergMetadata(p, header[:n], f)
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		switch {
+		case readErr == nil && string(header[:]) == "PAR1":
+			parquet = append(parquet, p)
+		case metadata:
+		default:
+			unknown = append(unknown, p)
+		}
+	}
+	matches, err := s.matchingFiles(ctx, salt, parquet, cols)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range unknown {
+		matches[p] = 1
+	}
+	return matches, nil
 }
 
 // delete deletes files from object storage and records it. It deletes
@@ -2581,7 +2679,7 @@ func (s *Service) verifyTable(ctx context.Context, r *Request, lt loaded, m *mat
 	// Purge keeps the files under the locations in kept, which a table it
 	// cannot read may reference (see purge): they do not send it there.
 	left := slices.DeleteFunc(append(slices.Collect(maps.Keys(o.young)), o.unsure...), func(p string) bool { return under(p, kept) })
-	orphans, err := s.matchingFiles(ctx, r.salt, parquet(left), cols)
+	orphans, err := s.matchingOrphans(ctx, tbl, r.salt, left, cols)
 	if err != nil {
 		return err
 	}

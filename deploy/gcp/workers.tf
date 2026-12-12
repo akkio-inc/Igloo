@@ -47,17 +47,21 @@ locals {
   # The chart's values for each kind of worker. Autopilot caps emptyDir
   # volumes at the pod's ephemeral-storage request, so spill, read cache and
   # 1Gi for /tmp and logs are requested.
+  worker_ephemeral_gib = {
+    for kind, k in local.worker_kinds : kind => tonumber(trimsuffix(k.spill, "Gi")) + tonumber(trimsuffix(k.cache, "Gi")) + local.ephemeral_overhead_gib
+  }
+
   worker_chart_values = {
     for kind, k in local.worker_kinds : kind => {
       resources = {
         requests = {
           cpu                 = k.cpu
           memory              = k.memory
-          "ephemeral-storage" = "${trimsuffix(k.spill, "Gi") + trimsuffix(k.cache, "Gi") + 1}Gi"
+          "ephemeral-storage" = "${local.worker_ephemeral_gib[kind]}Gi"
         }
         limits = {
           memory              = k.memory
-          "ephemeral-storage" = "${trimsuffix(k.spill, "Gi") + trimsuffix(k.cache, "Gi") + 1}Gi"
+          "ephemeral-storage" = "${local.worker_ephemeral_gib[kind]}Gi"
         }
       }
       duckdb       = { spillVolume = { sizeLimit = k.spill } }

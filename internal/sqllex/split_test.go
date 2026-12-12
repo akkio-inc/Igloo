@@ -6,6 +6,7 @@ import (
 )
 
 func TestSplit(t *testing.T) {
+	const continued = "SELECT E'one'\n'it\\'s; ok'"
 	cases := []struct {
 		script string
 		want   []Statement
@@ -16,6 +17,7 @@ func TestSplit(t *testing.T) {
 		{"SELECT ';', \"a;b\" -- c;d\nFROM t; SELECT $$x;y$$",
 			[]Statement{{"SELECT ';', \"a;b\" -- c;d\nFROM t", 0}, {"SELECT $$x;y$$", 33}}},
 		{"SELECT /* ; */ 1", []Statement{{"SELECT /* ; */ 1", 0}}},
+		{continued + "; SELECT 42;", []Statement{{continued, 0}, {"SELECT 42", len(continued) + 2}}},
 		// Empty statements and comments alone are dropped.
 		{";; -- nothing\n; /* x */", nil},
 		{"-- first\nSELECT 1;", []Statement{{"-- first\nSELECT 1", 0}}},

@@ -249,33 +249,33 @@ variable "igloo_memory" {
 }
 
 variable "spill_size" {
-  description = "Local disk per igloo pod for queries larger than memory. Requested alongside igloo_cache_size and 1 GiB for /tmp and logs as ephemeral storage, which Autopilot caps at 122 GiB on the general-purpose class (boot disk), or Local SSD capacity less what GKE reserves when local_ssd_machine_family is set."
+  description = "Local disk per igloo pod for queries larger than memory. Requested alongside igloo_cache_size and 1 GiB for /tmp and logs as ephemeral storage, which Autopilot caps at 10 GiB on the general-purpose class (boot disk), or Local SSD capacity less what GKE reserves when local_ssd_machine_family is set."
   type        = string
-  default     = "50Gi"
+  default     = "5Gi"
 
   validation {
     condition     = can(regex("^[0-9]+(Mi|Gi)$", var.spill_size))
-    error_message = "spill_size must be a quantity in Mi or Gi, e.g. \"50Gi\"."
+    error_message = "spill_size must be a quantity in Mi or Gi, e.g. \"5Gi\"."
   }
 }
 
 variable "igloo_cache_size" {
-  description = "Local disk per igloo pod for the read cache. Requested alongside spill_size and 1 GiB for /tmp and logs as ephemeral storage, which Autopilot caps at 122 GiB total unless local_ssd_machine_family is set."
+  description = "Local disk per igloo pod for the read cache. Requested alongside spill_size and 1 GiB for /tmp and logs as ephemeral storage, which Autopilot caps at 10 GiB total unless local_ssd_machine_family is set."
   type        = string
-  default     = "50Gi"
+  default     = "4Gi"
 
   validation {
     condition     = can(regex("^[0-9]+(Mi|Gi)$", var.igloo_cache_size))
-    error_message = "igloo_cache_size must be a quantity in Mi or Gi, e.g. \"50Gi\"."
+    error_message = "igloo_cache_size must be a quantity in Mi or Gi, e.g. \"4Gi\"."
   }
 
   validation {
     condition = var.local_ssd_machine_family != "" || (
-      try(endswith(var.spill_size, "Gi") ? tonumber(trimsuffix(var.spill_size, "Gi")) * 1024 : tonumber(trimsuffix(var.spill_size, "Mi")), 0) +
-      try(endswith(var.igloo_cache_size, "Gi") ? tonumber(trimsuffix(var.igloo_cache_size, "Gi")) * 1024 : tonumber(trimsuffix(var.igloo_cache_size, "Mi")), 0) +
-      1024 <= 122 * 1024
+      sum([for size in [var.spill_size, var.igloo_cache_size] :
+        try(endswith(size, "Gi") ? tonumber(trimsuffix(size, "Gi")) * 1024 : tonumber(trimsuffix(size, "Mi")), 0)
+      ]) <= (local.autopilot_boot_limit_gib - local.ephemeral_overhead_gib) * 1024
     )
-    error_message = "spill_size + igloo_cache_size + 1Gi must not exceed Autopilot's 122Gi boot-disk ephemeral-storage cap unless local_ssd_machine_family is set."
+    error_message = "spill_size + igloo_cache_size + 1Gi must not exceed Autopilot's 10Gi boot-disk ephemeral-storage cap unless local_ssd_machine_family is set."
   }
 }
 
@@ -351,24 +351,32 @@ variable "workers_memory" {
 }
 
 variable "workers_spill_size" {
-  description = "Spill volume of each worker. Autopilot provisions spill and read cache as the pod's ephemeral storage, on the node's boot disk, at most about 122 GiB together."
+  description = "Spill volume of each worker. Autopilot provisions spill and read cache as the pod's ephemeral storage, on the node's boot disk, at most 9 GiB together plus 1 GiB for logs and temporary files."
   type        = string
-  default     = "80Gi"
+  default     = "5Gi"
 
   validation {
     condition     = can(regex("^[0-9]+Gi$", var.workers_spill_size))
-    error_message = "workers_spill_size must be a quantity in Gi, e.g. \"80Gi\"."
+    error_message = "workers_spill_size must be a quantity in Gi, e.g. \"5Gi\"."
   }
 }
 
 variable "workers_cache_size" {
   description = "Read cache volume of each worker, on the same ephemeral storage as its spill."
   type        = string
-  default     = "28Gi"
+  default     = "4Gi"
 
   validation {
     condition     = can(regex("^[0-9]+Gi$", var.workers_cache_size))
-    error_message = "workers_cache_size must be a quantity in Gi, e.g. \"28Gi\"."
+    error_message = "workers_cache_size must be a quantity in Gi, e.g. \"4Gi\"."
+  }
+
+  validation {
+    condition = try(
+      tonumber(trimsuffix(var.workers_spill_size, "Gi")) + tonumber(trimsuffix(var.workers_cache_size, "Gi"))
+      <= local.autopilot_boot_limit_gib - local.ephemeral_overhead_gib, false
+    )
+    error_message = "Worker spill, cache and 1Gi for temporary files and logs must fit in Autopilot's 10Gi boot-disk limit."
   }
 }
 
@@ -436,22 +444,30 @@ variable "large_worker_memory" {
 variable "large_worker_spill_size" {
   description = "Spill volume of the large worker, on its ephemeral storage like the workers'. A statement auto mode sends to the large worker is one that fits in its memory."
   type        = string
-  default     = "80Gi"
+  default     = "5Gi"
 
   validation {
     condition     = can(regex("^[0-9]+Gi$", var.large_worker_spill_size))
-    error_message = "large_worker_spill_size must be a quantity in Gi, e.g. \"80Gi\"."
+    error_message = "large_worker_spill_size must be a quantity in Gi, e.g. \"5Gi\"."
   }
 }
 
 variable "large_worker_cache_size" {
   description = "Read cache volume of the large worker."
   type        = string
-  default     = "28Gi"
+  default     = "4Gi"
 
   validation {
     condition     = can(regex("^[0-9]+Gi$", var.large_worker_cache_size))
-    error_message = "large_worker_cache_size must be a quantity in Gi, e.g. \"28Gi\"."
+    error_message = "large_worker_cache_size must be a quantity in Gi, e.g. \"4Gi\"."
+  }
+
+  validation {
+    condition = try(
+      tonumber(trimsuffix(var.large_worker_spill_size, "Gi")) + tonumber(trimsuffix(var.large_worker_cache_size, "Gi"))
+      <= local.autopilot_boot_limit_gib - local.ephemeral_overhead_gib, false
+    )
+    error_message = "Worker spill, cache and 1Gi for temporary files and logs must fit in Autopilot's 10Gi boot-disk limit."
   }
 }
 
@@ -504,7 +520,7 @@ variable "sql_allowed_cidrs" {
 }
 
 variable "tls_certificate" {
-  description = "PEM certificate (chain) for the SQL endpoint. Strongly recommended with expose_sql. Leave null to serve SQL without TLS."
+  description = "PEM certificate (chain) for the SQL endpoint. Required with expose_sql. Leave null to serve SQL without TLS."
   type        = string
   default     = null
   sensitive   = true
@@ -527,8 +543,11 @@ variable "tls_private_key" {
   }
 
   validation {
-    condition     = (var.tls_private_key == null) == (var.tls_certificate == null)
-    error_message = "Set tls_certificate and tls_private_key together, or neither."
+    condition = (
+      (var.tls_private_key == null && var.tls_certificate == null && !var.expose_sql) ||
+      (var.tls_private_key != null && var.tls_certificate != null)
+    )
+    error_message = "Set tls_certificate and tls_private_key together. Both are required when expose_sql is true."
   }
 }
 

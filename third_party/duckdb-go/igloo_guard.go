@@ -29,9 +29,9 @@ func (conn *Conn) guard(call func()) {
 
 // guard runs call through the call guard of the rows' connection, if any.
 func (r *rows) guard(call func()) {
-	if r.stmt == nil || r.stmt.conn == nil {
+	if r.conn == nil {
 		call()
 		return
 	}
-	r.stmt.conn.guard(call)
+	r.conn.guard(call)
 }

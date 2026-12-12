@@ -60,8 +60,8 @@ type Bucketing struct {
 	// Column is the column bucketed, as the table names it; N the buckets.
 	Column string
 	N      int
-	// sourceID is the column's field ID.
-	sourceID int
+	// The source column and the current spec's partition field.
+	sourceID, fieldID int
 	// UUIDHash, for a column of UUIDs, is how the table's files hash them: uuidSpec
 	// or uuidDuckDB, or "" when that cannot be told.
 	UUIDHash string
@@ -73,10 +73,9 @@ const (
 	uuidDuckDB = "duckdb"
 )
 
-// maxUUIDSamples is how many data files uuidHash looks at: the two hashes put a
-// value in the same one of N buckets with a chance of 1/N, so a few tell them
-// apart, and more only cost time reading manifests.
-const maxUUIDSamples = 64
+func (b Bucketing) knownUUIDHash() bool {
+	return b.UUIDHash == uuidSpec || b.UUIDHash == uuidDuckDB
+}
 
 // maxUUIDFooters is how many data files' footers uuidHash reads, a request or
 // two each, where their manifest entries hold no bounds.
@@ -122,7 +121,9 @@ func uuidHash(ctx context.Context, tbl *table.Table, snap *table.Snapshot, b Buc
 	if err != nil {
 		return ""
 	}
-	var samples []uuidSample
+	// One writer's convention cannot vouch for any other file. A
+	// missing or ambiguous bound disables the shortcut for this snapshot.
+	var convention string
 	footers := 0
 	for _, m := range manifests {
 		if m.ManifestContent() != iceberg.ManifestContentData {
@@ -144,19 +145,20 @@ func uuidHash(ctx context.Context, tbl *table.Table, snap *table.Snapshot, b Buc
 			lowest, ok := df.LowerBoundValues()[b.sourceID]
 			if !ok {
 				if footers++; footers > maxUUIDFooters {
-					return uuidHashOf(b.N, samples)
+					return ""
 				}
 				if lowest, ok = footerLowest(fs, df.FilePath(), b.sourceID); !ok {
-					continue
+					return ""
 				}
 			}
-			samples = append(samples, uuidSample{bucket: buckets[0], lowest: lowest})
-			if len(samples) == maxUUIDSamples {
-				return uuidHashOf(b.N, samples)
+			hash := uuidHashOf(b.N, []uuidSample{{bucket: buckets[0], lowest: lowest}})
+			if hash == "" || convention != "" && hash != convention {
+				return ""
 			}
+			convention = hash
 		}
 	}
-	return uuidHashOf(b.N, samples)
+	return convention
 }
 
 // footerLowest returns the lowest value of the column of Iceberg field ID id
@@ -221,7 +223,7 @@ func icebergBuckets(ctx context.Context, tbl *table.Table, snap *table.Snapshot)
 		if !ok {
 			continue
 		}
-		out = append(out, Bucketing{Column: name, N: b.NumBuckets, sourceID: f.SourceIDs[0]})
+		out = append(out, Bucketing{Column: name, N: b.NumBuckets, sourceID: f.SourceIDs[0], fieldID: f.FieldID})
 	}
 	if len(out) == 0 || snap == nil {
 		return uuidHashes(ctx, tbl, snap, out)
@@ -374,7 +376,7 @@ func (pl *planner) bucketKeyed(c *candidate) {
 			smallest = b.N
 		}
 		if columnType(t, b.Column) == "UUID" {
-			if b.UUIDHash == "" || uuid != "" && uuid != b.UUIDHash {
+			if !b.knownUUIDHash() || uuid != "" && uuid != b.UUIDHash {
 				ok = false
 				why = append(why, fmt.Sprintf("%s hashes its UUIDs in a way that cannot be told or differs from another's", t))
 			}
@@ -473,10 +475,13 @@ func (pl *planner) bucketSplit(c *candidate) {
 				}
 			}
 		}
-		groups = append(groups, determined(e, c.scope)...)
+		groups = append(groups, determinedAll(e, c.scope)...)
 	}
 	single := len(list(c.sel, "group_sets")) <= 1
 	for _, b := range u.table.Buckets {
+		if columnType(u.table, b.Column) == "UUID" && !b.knownUUIDHash() {
+			continue
+		}
 		col := itemColumn{u.item, strings.ToLower(b.Column)}
 		whole := single && slices.Contains(groups, col)
 		if !whole && !distinctsFix(pl, c, col) || b.N < max(pl.opts.workers, 1) {
@@ -531,7 +536,7 @@ func (pl *planner) bucketJoin(c *candidate) bool {
 				if vt != typ && !(slices.Contains(intTypes, vt) && slices.Contains(intTypes, typ)) {
 					ok = false
 				}
-				if typ == "UUID" && (b.UUIDHash == "" || vb.UUIDHash != b.UUIDHash) {
+				if typ == "UUID" && (!b.knownUUIDHash() || vb.UUIDHash != b.UUIDHash) {
 					ok = false
 				}
 				ks = append(ks, &keyed{use: v, item: v.item, keys: []string{ic.name}, casts: []string{cast}, bucketed: true, bucket: j})
@@ -796,11 +801,14 @@ func (e *execution) bucketGroups(s *Stage, count int) ([][]int, map[string][][]F
 			if in.Exchange.Buckets != count {
 				return nil, nil, fmt.Errorf("stage %d reads tables by %d buckets beside exchange %d, written to %d", s.ID, count, in.Exchange.ID, in.Exchange.Buckets)
 			}
-			for p, b := range e.exchanges[in.Exchange.ID].partBytes {
+			x := e.exchanges[in.Exchange.ID]
+			x.mu.Lock()
+			for p, b := range x.partBytes {
 				if p < n {
 					bytes[p] += b
 				}
 			}
+			x.mu.Unlock()
 		}
 		if in.Table == nil || !in.Bucketed {
 			continue
@@ -816,7 +824,7 @@ func (e *execution) bucketGroups(s *Stage, count int) ([][]int, map[string][][]F
 		}
 		files[in.View] = byBucket
 	}
-	tasks := min(n, max(2*totalSlots(e.ws)<<e.smaller, 1))
+	tasks := min(n, max(2*totalSlots(e.workers())<<e.smaller, 1))
 	order := make([]int, n)
 	for i := range order {
 		order[i] = i

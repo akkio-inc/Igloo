@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/sso"
@@ -63,14 +64,15 @@ type Options struct {
 
 // Handler serves SCIM. It is safe for concurrent use.
 type Handler struct {
-	users    auth.Store
-	accounts auth.AccountStore
-	scim     auth.SCIMStore
-	tokens   *auth.TokenChecker
-	sso      *sso.Service
-	changed  func(string)
-	log      *slog.Logger
-	mux      *http.ServeMux
+	legacyPatch sync.Mutex // serializes patches for third-party stores without ModifySCIMUser
+	users       auth.Store
+	accounts    auth.AccountStore
+	scim        auth.SCIMStore
+	tokens      *auth.TokenChecker
+	sso         *sso.Service
+	changed     func(string)
+	log         *slog.Logger
+	mux         *http.ServeMux
 }
 
 // New returns a handler for opts, which needs every field but Changed and

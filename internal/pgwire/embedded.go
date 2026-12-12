@@ -244,6 +244,10 @@ func (e *EmbeddedSession) guarded(fn func() error) error {
 // User is the session's user as of its last role check.
 func (e *EmbeddedSession) User() auth.User { return e.sess.currentUser() }
 
+// InTransaction reports whether a transaction is open, including an
+// aborted block still waiting for COMMIT or ROLLBACK.
+func (e *EmbeddedSession) InTransaction() bool { return e.sess.inTx }
+
 // Close ends the session and releases its DuckDB connection.
 func (e *EmbeddedSession) Close() error {
 	return e.srv.closeSession(context.WithValue(context.Background(), sessionKey{}, e.sess))

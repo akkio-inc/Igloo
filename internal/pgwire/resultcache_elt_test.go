@@ -133,3 +133,9 @@ func TestResultCacheFollowsShadowingTables(t *testing.T) {
 		t.Errorf("after a table of the name was made earlier on the search path: %d rows, want 5", n)
 	}
 }
+
+func TestCachedPreparedSearchPath(t *testing.T) {
+	env := startRefreshServer(t, func(o *Options) { o.ResultCacheSize = 64 << 20 })
+	mustExec(t, env.admin, "CREATE SCHEMA lake.second_schema")
+	checkPreparedSearchPath(t, env.testServer.admin(t, pgx.QueryExecModeCacheStatement), "lake.public", "lake.second_schema")
+}

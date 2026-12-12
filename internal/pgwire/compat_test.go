@@ -108,6 +108,7 @@ func TestRewriteCatalogQuery(t *testing.T) {
 		"LEFT JOIN pg_catalog.pg_description d ON (d.classoid = 'pg_class'::regclass)": "LEFT JOIN pg_description d ON (d.classoid = 1259)",
 		// dbt-postgres's view dependencies.
 		"join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class' :: pg_catalog.regclass": "join pg_depend d on d.classid = 2618 and d.refclassid = 1259",
+		`SELECT E'pg_class'::regclass, E'it\'s'::regclass, 'o''brien'::regclass`:                                      `SELECT 1259, pg_regclass(E'it\'s'), pg_regclass('o''brien')`,
 		// SQLAlchemy's reflection.
 		"ON d.classoid = CAST($2 AS REGCLASS) WHERE x = CAST(CAST(a.attrelid AS pg_catalog.regclass) AS TEXT)": "ON d.classoid = pg_regclass($2::VARCHAR) WHERE x = CAST(pg_regclass(a.attrelid) AS TEXT)",
 		"SELECT CAST(f('a)', ')') AS regclass), 'CAST(x AS regclass)' FROM pg_catalog.pg_class":                "SELECT pg_regclass(f('a)', ')')), 'CAST(x AS regclass)' FROM pg_class",
@@ -124,6 +125,31 @@ func TestRewriteCatalogQuery(t *testing.T) {
 	for in, want := range cases {
 		if got := rewriteCatalogQuery(in); got != want {
 			t.Errorf("rewriteCatalogQuery(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+func TestCompatibilityRewritesRespectQuotedText(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		`'current_setting($1)'`,
+		`'it''s $1::regclass and ''pg_class''::regclass'`,
+		`E'it\'s current_setting($1) and $1::regclass'`,
+		`E'one'
+'it\'s current_setting($1) and $1::regclass'`,
+		`$$current_setting('server_version_num'), 'pg_class'::regclass$$`,
+		`$q$current_setting($1), $2::regclass$q$`,
+		`"current_setting($1) and 'pg_class'::regclass"`,
+		`U&"current_setting('server_version_num') and $1::regclass"`,
+		`1 /* 'pg_class'::regclass /* current_setting($1) */ */`,
+		"1 -- current_setting($1), $1::regclass\r",
+	} {
+		// A fake match must neither change the text nor hide a real match.
+		prefix := "SELECT " + text + ", "
+		query := prefix + `'pg_class'::regclass, $2::pg_catalog.regclass, current_setting($1::text), current_setting('server_version_num'), current_setting('TimeZone')`
+		want := prefix + `1259, pg_regclass($2::VARCHAR), pg_setting($1::VARCHAR), pg_setting('server_version_num'), current_setting('TimeZone')`
+		if got := rewriteCatalogQuery(rewriteCurrentSetting(query)); got != want {
+			t.Errorf("rewriting %q\n got %q\nwant %q", query, got, want)
 		}
 	}
 }
@@ -245,6 +271,15 @@ func TestShowPostgresSettings(t *testing.T) {
 			"default_table_access_method").Scan(&version, &method, &zone2)
 		if err != nil || version != "150000" || method != "heap" || zone2 == "" {
 			t.Errorf("%s: current_setting: %q %q %q %v", name, version, method, zone2, err)
+		}
+		const quoted = `SELECT 'current_setting($1)', $$'pg_class'::regclass$$,
+			E'one'
+			'it\'s; ok', 'pg_class'::regclass`
+		var setting, cast, continued string
+		var oid int
+		err = conn.QueryRow(context.Background(), quoted).Scan(&setting, &cast, &continued, &oid)
+		if err != nil || setting != "current_setting($1)" || cast != "'pg_class'::regclass" || continued != "oneit's; ok" || oid != 1259 {
+			t.Errorf("%s: quoted text: %q %q %q %d %v", name, setting, cast, continued, oid, err)
 		}
 		// DuckDB's own SHOW still describes tables.
 		if _, err := conn.Exec(context.Background(), "SHOW TABLES"); err != nil {

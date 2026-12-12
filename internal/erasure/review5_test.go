@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/duckdb/duckdb-go/v2"
@@ -712,5 +713,59 @@ func TestConflictingDeleteIsCheckedAgain(t *testing.T) {
 		if beta := tableOf(t, got, "crm.beta"); beta.BlockedAt != StepDelete {
 			t.Errorf("crm.beta: %+v", beta)
 		}
+	}
+}
+
+func TestManifestDecimalIdentityFilter(t *testing.T) {
+	f := newFixture(t)
+	const name = "crm.prices"
+	loc := filepath.Join(f.warehouse(), "crm", "prices")
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "price", Type: iceberg.DecimalTypeOf(5, 2)})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "price", Transform: iceberg.IdentityTransform{}})
+	meta, err := table.NewMetadata(sc, &spec, table.UnsortedSortOrder, loc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := table.New(ident(name), meta, f.cat.write(t, loc, meta), localFS, f.cat)
+	f.cat.tables[name] = tbl
+	values := []int64{-99999, -100, 0, 100, 99999}
+	var files []iceberg.DataFile
+	for _, v := range values {
+		d := iceberg.Decimal{Scale: 2, Val: decimal128.FromI64(v)}
+		path := filepath.Join(loc, fmt.Sprintf("%d.parquet", v))
+		f.eng.exec(t, fmt.Sprintf("COPY (SELECT CAST('%s' AS DECIMAL(5,2)) AS price) TO '%s' (FORMAT parquet, FIELD_IDS {price:1})", d, path))
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, path, iceberg.ParquetFile, map[int]any{1000: d}, nil, nil, 1, st.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, b.Build())
+	}
+	tx := tbl.NewTransaction()
+	if err := tx.AddDataFiles(f.ctx, files, nil); err != nil {
+		t.Fatal(err)
+	}
+	tbl, err = tx.Commit(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range values {
+		d := iceberg.Decimal{Scale: 2, Val: decimal128.FromI64(v)}
+		scan := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("price"), d)))
+		tasks, err := scan.PlanFiles(f.ctx)
+		if err != nil || len(tasks) != 1 || tasks[0].File.FilePath() != files[i].FilePath() {
+			t.Fatalf("%s: %v, %v", d, tasks, err)
+		}
+		rows, err := scan.ToArrowTable(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows.NumRows() != 1 {
+			t.Errorf("price %s returned %d rows", d, rows.NumRows())
+		}
+		rows.Release()
 	}
 }

@@ -3,8 +3,10 @@ locals {
 
   admin_password_command = "kubectl --namespace ${var.namespace} get secret ${local.admin_secret_name} --output jsonpath='{.data.password}' | base64 --decode"
 
-  sql_host = var.expose_sql ? coalesce(azurerm_public_ip.sql[0].fqdn, azurerm_public_ip.sql[0].ip_address) : "127.0.0.1"
-  sql_port = var.expose_sql ? 5432 : 5433
+  # igloo.fullname appends the chart name unless the release already includes it.
+  sql_service = strcontains(var.release_name, "igloo") ? var.release_name : "${var.release_name}-igloo"
+  sql_host    = var.expose_sql ? coalesce(azurerm_public_ip.sql[0].fqdn, azurerm_public_ip.sql[0].ip_address) : "127.0.0.1"
+  sql_port    = var.expose_sql ? 5432 : 5433
 }
 
 output "resource_group_name" {
@@ -106,7 +108,7 @@ output "next_steps" {
          psql "host=${local.sql_host} port=${local.sql_port} user=${var.admin_user} dbname=igloo%{if local.tls_enabled} sslmode=require%{endif}"
     %{else}
     3. Forward the SQL port (Igloo is not exposed outside the cluster) and connect:
-         kubectl --namespace ${var.namespace} port-forward service/${var.release_name} ${local.sql_port}:5432
+         kubectl --namespace ${var.namespace} port-forward service/${local.sql_service} ${local.sql_port}:5432
          psql "host=${local.sql_host} port=${local.sql_port} user=${var.admin_user} dbname=igloo"
     %{endif}
   EOT

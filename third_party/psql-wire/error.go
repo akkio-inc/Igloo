@@ -82,6 +82,9 @@ func WriteUnterminatedError(writer *buffer.Writer, err error) error {
 // ErrorResponse and sets `discardUntilSync` (ReadyForQuery comes from Sync).
 // In simple query mode it writes ErrorResponse + ReadyForQuery.
 func (srv *Session) WriteError(ctx context.Context, writer *buffer.Writer, err error) error {
+	if srv.CommandError != nil {
+		srv.CommandError(ctx, err)
+	}
 	if werr := WriteUnterminatedError(writer, err); werr != nil {
 		return werr
 	}

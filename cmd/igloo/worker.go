@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -94,20 +93,27 @@ func serveWorker() error {
 	if err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", cfg.Workers.ListenAddr)
-	if err != nil {
-		return err
-	}
-	errc := make(chan error, 2)
-	go func() { errc <- w.Serve(ln) }()
+	defer w.Close() //nolint:errcheck
+	frontends := newServers()
+	tasks := frontends.add("worker", cfg.Workers.ListenAddr, w.Serve)
+	frontends.drains = append(frontends.drains, func(ctx context.Context) error {
+		// Serve exchange files through the drain, then cancel and join any
+		// requests still running when the grace period runs out.
+		drainErr := w.Drain(ctx)
+		return errors.Join(drainErr, w.Shutdown(ctx))
+	})
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
 	// Cancel the task that has run longest when memory runs low (see
 	// memlimit.Watch), rather than let the kernel kill the worker and every
 	// task on it; its statement fails as out of memory.
 	if plan.Total > 0 {
-		go memlimit.Watch(ctx, plan.Total, w.ShedMemory)
+		frontends.background.Go(func() { memlimit.Watch(runCtx, plan.Total, w.ShedMemory) })
 		// From the limit, not from what DuckDB holds: its tasks' work (see
 		// memlimit.Adapt).
-		go memlimit.Adapt(ctx, plan.Total, plan.DuckDB, func(n int64) error { return eng.SetMemoryLimit(ctx, n) }, nil, log)
+		frontends.background.Go(func() {
+			memlimit.Adapt(runCtx, plan.Total, plan.DuckDB, func(n int64) error { return eng.SetMemoryLimit(runCtx, n) }, nil, log)
+		})
 		log.Info("memory watch is on", "cancels_below", memlimit.Format(memlimit.Low(plan.Total)),
 			"spills_more_below", memlimit.Format(memlimit.High(plan.Total)))
 	}
@@ -115,7 +121,6 @@ func serveWorker() error {
 	// Health, readiness and metrics, unauthenticated as on the server; tasks
 	// are accepted only on the TLS port.
 	var stopping atomic.Bool
-	var httpSrv *http.Server
 	if cfg.HTTPAddr != "" {
 		mux := http.NewServeMux()
 		// Liveness fails only when the worker's DuckDB has been invalidated,
@@ -150,14 +155,8 @@ func serveWorker() error {
 		// Coordinators learn whether a worker is busy from its status, on
 		// the TLS port; nothing here says so.
 		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-		httpSrv = newHealthHTTPServer(cfg.HTTPAddr, mux)
-		go func() {
-			if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-				errc <- fmt.Errorf("http: %w", err)
-			}
-		}()
+		frontends.addHTTP("http", newHealthHTTPServer(cfg.HTTPAddr, mux))
 	}
-	log.Info("igloo worker is ready", "tasks", ln.Addr().String(), "http", cfg.HTTPAddr, "threads", threads, "memory_bytes", memory)
 
 	// On a Spot Instance, AWS says two minutes ahead that it takes the
 	// instance back: the worker takes no more tasks from then on, which
@@ -166,8 +165,8 @@ func serveWorker() error {
 	// for drainTimeout when a signal stops it.
 	notices := make(chan spot.Notice, 1)
 	if cfg.Workers.SpotNotice {
-		go func() {
-			n, err := spot.WatchEC2(ctx, spot.EC2, spotPoll)
+		frontends.background.Go(func() {
+			n, err := spot.WatchEC2(runCtx, spot.EC2, spotPoll)
 			switch {
 			case err == nil:
 				notices <- n
@@ -176,33 +175,28 @@ func serveWorker() error {
 				// limit of 1 keeps from the service.
 				log.Info("not watching for Spot interruptions: no instance metadata", "err", err)
 			}
-		}()
+		})
 	}
 	grace := drainTimeout
 	var reclaimed time.Time
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-	case n := <-notices:
-		grace, reclaimed = n.Grace(spotMargin, shutdownTimeout), n.Time
-		log.Warn("AWS is taking this instance back; finishing the tasks running and taking no more",
-			"action", n.Action, "at", n.Time, "grace", grace.Round(time.Second))
+	if err = frontends.start(); err == nil {
+		log.Info("igloo worker is ready", "tasks", tasks.addr, "http", cfg.HTTPAddr, "threads", threads, "memory_bytes", memory)
+		select {
+		case err = <-frontends.errc:
+		case <-ctx.Done():
+		case n := <-notices:
+			grace, reclaimed = n.Grace(spotMargin, shutdownTimeout), n.Time
+			log.Warn("AWS is taking this instance back; finishing the tasks running and taking no more",
+				"action", n.Action, "at", n.Time, "grace", grace.Round(time.Second))
+		}
 	}
+	stopRun()
 	stopping.Store(true)
 	log.Info("shutting down: taking no more tasks, finishing those running and serving the exchange files on this worker's disk",
 		"for_at_most", grace.Round(time.Second))
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), grace)
 	defer cancelShutdown()
-	_ = w.Drain(shutdownCtx)
-	// What is left of the grace, at least a moment to end the connections.
-	deadline, _ := shutdownCtx.Deadline()
-	stopCtx, cancelStop := context.WithTimeout(context.Background(), max(time.Until(deadline), time.Second))
-	defer cancelStop()
-	if httpSrv != nil {
-		_ = httpSrv.Shutdown(stopCtx)
-	}
-	err = w.Shutdown(stopCtx)
+	err = errors.Join(err, frontends.shutdown(shutdownCtx))
 	if !reclaimed.IsZero() {
 		// Exiting now, the worker would be started again by its supervisor
 		// and take tasks it cannot finish: it stays down until AWS has

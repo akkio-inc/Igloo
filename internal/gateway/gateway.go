@@ -183,18 +183,7 @@ func New(opts Options) *Gateway {
 // starts it for scheduled work, until ctx is done. It closes ln and every
 // open connection before returning.
 func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		g.learnSchedule(ctx)
-		g.suspendWhenIdle(ctx)
-	}()
-	defer func() {
-		g.closeClients()
-		wg.Wait()
-	}()
-	return g.accept(ctx, ln, g.opts.Backend, &wg)
+	return g.serve(ctx, ln, g.opts.Backend, true)
 }
 
 // ServeConsole accepts web console connections on ln and forwards them to
@@ -202,42 +191,44 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 // do; their traffic keeps it running too. Run it alongside Serve, which
 // stops idle compute.
 func (g *Gateway) ServeConsole(ctx context.Context, ln net.Listener) error {
-	var wg sync.WaitGroup
-	defer func() {
-		g.closeClients()
-		wg.Wait()
-	}()
-	return g.accept(ctx, ln, g.opts.ConsoleBackend, &wg)
+	return g.serve(ctx, ln, g.opts.ConsoleBackend, false)
 }
 
 // ServeFlight accepts Arrow Flight SQL connections on ln and forwards them
 // to FlightBackend until ctx is done, as ServeConsole does for the console.
 func (g *Gateway) ServeFlight(ctx context.Context, ln net.Listener) error {
-	var wg sync.WaitGroup
-	defer func() {
-		g.closeClients()
-		wg.Wait()
-	}()
-	return g.accept(ctx, ln, g.opts.FlightBackend, &wg)
+	return g.serve(ctx, ln, g.opts.FlightBackend, false)
 }
 
 // ServeIceberg is ServeConsole for other engines' connections to the
 // Iceberg REST catalog, forwarded to IcebergBackend.
 func (g *Gateway) ServeIceberg(ctx context.Context, ln net.Listener) error {
-	var wg sync.WaitGroup
-	defer func() {
-		g.closeClients()
-		wg.Wait()
-	}()
-	return g.accept(ctx, ln, g.opts.IcebergBackend, &wg)
+	return g.serve(ctx, ln, g.opts.IcebergBackend, false)
 }
 
-// accept forwards connections from ln to backend until ctx is done.
-func (g *Gateway) accept(ctx context.Context, ln net.Listener, backend string, wg *sync.WaitGroup) error {
-	go func() {
+// serve forwards connections until cancellation or a listener failure.
+// Only the SQL listener manages idle compute and scheduled work.
+func (g *Gateway) serve(ctx context.Context, ln net.Listener, backend string, manage bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		g.mu.Lock()
+		clients := g.clientsLocked()
+		g.mu.Unlock()
+		closeClients(clients)
+		wg.Wait()
+	}()
+	if manage {
+		wg.Go(func() {
+			g.learnSchedule(ctx)
+			g.suspendWhenIdle(ctx)
+		})
+	}
+	wg.Go(func() {
 		<-ctx.Done()
 		_ = ln.Close()
-	}()
+	})
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -256,16 +247,13 @@ func (g *Gateway) accept(ctx context.Context, ln net.Listener, backend string, w
 			_ = conn.Close()
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			g.handle(ctx, conn, backend)
-		}()
+		// Account for even a handler that hasn't started when Accept fails.
+		g.track(conn, true)
+		wg.Go(func() { g.handle(ctx, conn, backend) })
 	}
 }
 
 func (g *Gateway) handle(ctx context.Context, client net.Conn, addr string) {
-	g.track(client, true)
 	defer g.track(client, false)
 	defer client.Close() //nolint:errcheck
 	doneWaiting := sync.OnceFunc(g.release)
@@ -554,7 +542,11 @@ func (g *Gateway) suspendIfIdle(ctx context.Context) error {
 		}
 	}
 
-	g.op.Lock()
+	// A concurrent start already rules out suspension. Don't wait for
+	// its independent resume timeout on shutdown.
+	if !g.op.TryLock() {
+		return nil
+	}
 	defer g.op.Unlock()
 	g.mu.Lock()
 	// A client may have connected, or a start begun, while activity was
@@ -564,11 +556,13 @@ func (g *Gateway) suspendIfIdle(ctx context.Context) error {
 		return nil
 	}
 	g.state = stateStopped
+	// Later clients will wait for a fresh start and must stay connected.
+	clients := g.clientsLocked()
 	g.mu.Unlock()
 	g.opts.Metrics.setRunning(false)
 
 	g.opts.Log.Info("stopping idle igloo", "idle", quiet.Round(time.Second))
-	g.closeClients()
+	closeClients(clients)
 	stopCtx, cancel := context.WithTimeout(ctx, g.opts.ResumeTimeout)
 	defer cancel()
 	if err := g.opts.Compute.Stop(stopCtx); err != nil {
@@ -775,13 +769,15 @@ func (g *Gateway) touch() { g.traffic.Store(time.Now().UnixNano()) }
 // quiet is how long it has been since the last client traffic.
 func (g *Gateway) quiet() time.Duration { return time.Since(time.Unix(0, g.traffic.Load())) }
 
-func (g *Gateway) closeClients() {
-	g.mu.Lock()
+func (g *Gateway) clientsLocked() []net.Conn {
 	conns := make([]net.Conn, 0, len(g.clients))
 	for c := range g.clients {
 		conns = append(conns, c)
 	}
-	g.mu.Unlock()
+	return conns
+}
+
+func closeClients(conns []net.Conn) {
 	for _, c := range conns {
 		_ = c.Close()
 	}

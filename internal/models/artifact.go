@@ -177,6 +177,9 @@ func labelText(c *TableCol, i int) string {
 		}
 		return "False"
 	case TypeNumber:
+		if c.Str != nil && c.Str[i] != "" {
+			return c.Str[i]
+		}
 		return strconv.FormatFloat(c.Num[i], 'f', -1, 64)
 	case TypeTime:
 		return c.Time(i).Format("2006-01-02 15:04:05.999999")

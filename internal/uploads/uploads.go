@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -36,7 +38,8 @@ type Upload struct {
 	// Initiated is when it began.
 	Initiated time.Time
 	// id tells it from others of the same Path.
-	id string
+	id   string
+	etag *azcore.ETag // Azure blob as listed, nil if never committed
 }
 
 // Store lists and ends a store's unfinished writes.
@@ -250,7 +253,7 @@ func (s *azureStore) List(ctx context.Context, prefix string) ([]Upload, error) 
 			if b.Properties.LastModified != nil {
 				at = *b.Properties.LastModified
 			}
-			out = append(out, Upload{Path: s.base + *b.Name, Initiated: at, id: *b.Name})
+			out = append(out, Upload{Path: s.base + *b.Name, Initiated: at, id: *b.Name, etag: b.Properties.ETag})
 		}
 	}
 	return out, nil
@@ -259,11 +262,28 @@ func (s *azureStore) List(ctx context.Context, prefix string) ([]Upload, error) 
 // Abort implements Store. Committing no blocks drops those staged, and takes the
 // blob's place, and the delete then takes that.
 func (s *azureStore) Abort(ctx context.Context, u Upload) error {
-	blob := s.client.NewBlockBlobClient(u.id)
-	if _, err := blob.CommitBlockList(ctx, nil, nil); err != nil {
+	client := s.client.NewBlockBlobClient(u.id)
+	guard := &blob.ModifiedAccessConditions{IfMatch: u.etag}
+	if u.etag == nil || *u.etag == "" {
+		// A staged-only blob may have no ETag. Only create it if no
+		// writer has committed anything under this name.
+		anyTag := azcore.ETag("*")
+		guard = &blob.ModifiedAccessConditions{IfNoneMatch: &anyTag}
+	} else if *u.etag == "*" {
+		return errors.New("cannot identify the staged blob version")
+	}
+	res, err := client.CommitBlockList(ctx, nil, &blockblob.CommitBlockListOptions{
+		AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: guard},
+	})
+	if err != nil {
 		return err
 	}
-	_, err := blob.Delete(ctx, nil)
+	if res.ETag == nil || *res.ETag == "" || *res.ETag == "*" {
+		return errors.New("empty block list returned no specific ETag")
+	}
+	_, err = client.Delete(ctx, &blob.DeleteOptions{AccessConditions: &blob.AccessConditions{
+		ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: res.ETag},
+	}})
 	return err
 }
 

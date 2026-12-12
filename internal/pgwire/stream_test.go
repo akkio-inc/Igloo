@@ -660,3 +660,93 @@ func TestStreamFailsReadingMerge(t *testing.T) {
 		t.Fatalf("after it: %d, %v", one, err)
 	}
 }
+
+func TestIndependentLimitedPortals(t *testing.T) {
+	cs := startCatalogServer(t)
+	mustExec(t, cs.admin, "CREATE TABLE memory.main.effects (i INTEGER)")
+	mustExec(t, cs.admin, "ALTER USER igloo SET max_concurrent_statements = 1")
+	defer rowChunks.Store(0)
+	for _, tc := range []struct {
+		name          string
+		chunks        int64
+		format        int16
+		first, second string
+	}{
+		{"text", -1, 0, "1", "2"},
+		{"binary", -1, 1, "\x00\x00\x00\x01", "\x00\x00\x00\x02"},
+		{"chunks", 0, 0, "1", "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rowChunks.Store(tc.chunks)
+			c := rawProtocol(t, cs.testServer.admin(t, pgx.QueryExecModeExec))
+			c.expect('I', "", &pgproto3.Query{String: "SET statement_queued_timeout='300ms'"})
+			c.expect('T', "", &pgproto3.Query{String: "BEGIN; INSERT INTO memory.main.effects VALUES (1)"})
+			c.expect('T', "", &pgproto3.Parse{Name: "s", Query: "SELECT i::INTEGER FROM range(1,5) t(i) ORDER BY i"},
+				&pgproto3.Bind{PreparedStatement: "s", DestinationPortal: "p", ResultFormatCodes: []int16{tc.format}},
+				&pgproto3.Bind{PreparedStatement: "s", DestinationPortal: "q", ResultFormatCodes: []int16{tc.format}}, &pgproto3.Sync{})
+			for _, want := range []string{tc.first, tc.second} {
+				for _, portal := range []string{"p", "q"} {
+					r := c.expect('T', "", &pgproto3.Execute{Portal: portal, MaxRows: 1}, &pgproto3.Sync{})
+					if r.suspended != 1 || len(r.rows) != 1 || r.rows[0] != want {
+						t.Fatalf("portal %s: %+v", portal, r)
+					}
+					if held := cs.srv.workload.Memory(); held.Running != 0 || held.Reserved != 0 {
+						t.Fatalf("suspended portal retained %+v", held)
+					}
+				}
+			}
+			r := c.expect('T', "", &pgproto3.Close{ObjectType: 'P', Name: "p"}, &pgproto3.Close{ObjectType: 'S', Name: "s"}, &pgproto3.Sync{})
+			if r.closed != 2 {
+				t.Fatalf("close replies: %+v", r)
+			}
+			c.expect('T', "", &pgproto3.Query{String: "SELECT 1"})
+			r = c.expect('I', "", &pgproto3.Query{String: "COMMIT"})
+			if len(r.tags) != 1 || r.tags[0] != "COMMIT" {
+				t.Fatalf("after early close: %+v", r)
+			}
+		})
+	}
+	if n := count(t, cs.admin, "SELECT count(*) FROM memory.main.effects"); n != 3 {
+		t.Fatalf("early close lost writes, got %d", n)
+	}
+}
+
+func TestSuspendedPortalDoesNotOwnCacheFill(t *testing.T) {
+	env := startRefreshServer(t, func(o *Options) { o.ResultCacheSize = 64 << 20 })
+	mustExec(t, env.admin, "CREATE TABLE lake.public.sources AS SELECT i FROM range(50) t(i)")
+	c := rawProtocol(t, env.testServer.admin(t, pgx.QueryExecModeExec))
+	c.expect('I', "", &pgproto3.Query{String: "SET statement_timeout='3s'"})
+	c.expect('I', "", &pgproto3.Parse{Name: "s", Query: "SELECT i, count(*) FROM lake.public.sources GROUP BY i ORDER BY i"}, &pgproto3.Sync{})
+	for _, name := range []string{"a", "b"} {
+		r := c.exchange(&pgproto3.Bind{PreparedStatement: "s", DestinationPortal: name}, &pgproto3.Execute{Portal: name, MaxRows: 1}, &pgproto3.Flush{})
+		if len(r.rows) != 1 || r.rows[0] != "0" {
+			t.Fatalf("portal %s: %+v", name, r)
+		}
+		cache := env.srv.results
+		cache.mu.Lock()
+		fills := len(cache.flights)
+		cache.mu.Unlock()
+		if fills != 0 {
+			t.Fatalf("suspended portal retained %d cache fills", fills)
+		}
+	}
+	c.expect('I', "", &pgproto3.Sync{})
+	if n := count(t, env.admin, "SELECT count(*) FROM lake.public.sources"); n != 50 {
+		t.Fatalf("source rows: %d", n)
+	}
+}
+
+func TestLimitedPortalReplacementAndBulkClose(t *testing.T) {
+	c := rawProtocol(t, startServer(t).admin(t, pgx.QueryExecModeExec))
+	c.expect('T', "", &pgproto3.Query{String: "BEGIN"})
+	for _, name := range []string{"", "named"} {
+		c.expect('T', "", &pgproto3.Parse{Name: name, Query: "SELECT * FROM range(4)"}, &pgproto3.Bind{PreparedStatement: name, DestinationPortal: "p"},
+			&pgproto3.Execute{Portal: "p", MaxRows: 1}, &pgproto3.Sync{})
+		if name == "" {
+			c.expect('T', "", &pgproto3.Parse{Query: "SELECT 1"}, &pgproto3.Sync{})
+		} else {
+			c.expect('T', "", &pgproto3.Query{String: "DEALLOCATE ALL"})
+		}
+	}
+	c.expect('I', "", &pgproto3.Query{String: "COMMIT"})
+}

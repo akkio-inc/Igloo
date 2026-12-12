@@ -36,8 +36,8 @@ type Statement struct {
 	sent   atomic.Int64
 
 	mu             sync.Mutex
-	flights        map[string]*flight
-	flightLRU      *list.List // completed flights, front = MRU, values are string keys
+	flights        map[flightKey]*flight
+	flightLRU      *list.List // completed flights, front = MRU, values are flight keys
 	flightBytes    int64
 	maxFlights     int
 	maxFlightBytes int64
@@ -51,9 +51,17 @@ type Statement struct {
 	failed error
 }
 
+// A refresh must reach the provider even if an ordinary row with the
+// same persistent cache key has already been answered.
+type flightKey struct {
+	cacheKey string
+	refresh  bool
+}
+
 // flight is one distinct input's call, which every row that asks for it
 // waits for.
 type flight struct {
+	key   flightKey
 	done  chan struct{}
 	value []byte
 	err   error
@@ -183,10 +191,11 @@ func (s *Statement) do(calls []*call, batch batchRunner, batchSize int) ([][]byt
 	var ownedFlights []*flight
 	s.mu.Lock()
 	for i, c := range calls {
-		f, ok := s.flights[c.key]
+		key := flightKey{c.key, c.refresh}
+		f, ok := s.flights[key]
 		if !ok {
-			f = &flight{done: make(chan struct{})}
-			s.flights[c.key] = f
+			f = &flight{key: key, done: make(chan struct{})}
+			s.flights[key] = f
 			owned = append(owned, c)
 			ownedFlights = append(ownedFlights, f)
 		} else if f.elem != nil && s.flightLRU != nil {
@@ -219,7 +228,8 @@ func (s *Statement) do(calls []*call, batch batchRunner, batchSize int) ([][]byt
 // recordCompletedFlight adds a completed flight to the statement's bounded
 // LRU and evicts the oldest completed flights beyond the entry or byte cap.
 // In-flight entries are never in flightLRU and are never evicted.
-func (s *Statement) recordCompletedFlight(key string, f *flight) {
+func (s *Statement) recordCompletedFlight(f *flight) {
+	key := f.key
 	maxEntries := s.maxFlights
 	if maxEntries <= 0 {
 		maxEntries = defaultStatementMaxFlights
@@ -228,7 +238,7 @@ func (s *Statement) recordCompletedFlight(key string, f *flight) {
 	if maxBytes <= 0 {
 		maxBytes = defaultStatementMaxFlightBytes
 	}
-	size := int64(len(key) + len(f.value))
+	size := int64(len(key.cacheKey) + len(f.value))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.flights[key] != f {
@@ -249,7 +259,7 @@ func (s *Statement) recordCompletedFlight(key string, f *flight) {
 		if back == nil {
 			break
 		}
-		evictKey := back.Value.(string)
+		evictKey := back.Value.(flightKey)
 		s.flightLRU.Remove(back)
 		if ef, ok := s.flights[evictKey]; ok {
 			s.flightBytes -= ef.bytes
@@ -262,10 +272,10 @@ func (s *Statement) recordCompletedFlight(key string, f *flight) {
 // resolve answers the owned calls: from the cache, then from providers,
 // and puts what providers answered in the cache.
 func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner, batchSize int) {
-	finish := func(key string, f *flight, value []byte, err error) {
+	finish := func(f *flight, value []byte, err error) {
 		f.value, f.err = value, err
 		close(f.done)
-		s.recordCompletedFlight(key, f)
+		s.recordCompletedFlight(f)
 	}
 	// The cache first.
 	var misses []int
@@ -286,7 +296,7 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 				s.mu.Lock()
 				s.spend.CacheHits++
 				s.mu.Unlock()
-				finish(c.key, flights[i], e.Value, nil)
+				finish(flights[i], e.Value, nil)
 				continue
 			}
 			misses = append(misses, i)
@@ -310,7 +320,7 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 		}
 		s.mu.Unlock()
 		for _, i := range misses {
-			finish(calls[i].key, flights[i], nil, errDryRun)
+			finish(flights[i], nil, errDryRun)
 		}
 		return
 	}
@@ -359,7 +369,7 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 		}
 		if err := s.reserve(first.b, first.model, est); err != nil {
 			for _, i := range j.idx {
-				finish(calls[i].key, flights[i], nil, err)
+				finish(flights[i], nil, err)
 			}
 			continue
 		}
@@ -403,14 +413,14 @@ func (s *Statement) resolve(calls []*call, flights []*flight, batch batchRunner,
 			for k, i := range j.idx {
 				c := calls[i]
 				if err != nil {
-					finish(c.key, flights[i], nil, err)
+					finish(flights[i], nil, err)
 					continue
 				}
 				var v []byte
 				if k < len(values) {
 					v = values[k]
 				}
-				finish(c.key, flights[i], v, nil)
+				finish(flights[i], v, nil)
 				if s.rt.opts.Cache && v != nil {
 					entMu.Lock()
 					entries = append(entries, CacheEntry{Key: c.key, Function: c.fn, Model: c.b.in.Name + "/" + c.model, Value: v,

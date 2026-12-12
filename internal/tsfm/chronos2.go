@@ -50,9 +50,9 @@ type chronos2Block struct {
 }
 
 type chronos2 struct {
-	name     string
-	cfg      chronos2Config
-	tensors  *modelpack.Tensors
+	name string
+	cfg  chronos2Config
+	*modelMapping
 	shared   []float32
 	inEmbed  residualBlock
 	blocks   []chronos2Block
@@ -70,8 +70,22 @@ func loadChronos2(m *modelpack.Model) (Model, error) {
 	}
 	c := &cfg.Chronos
 	if cfg.DModel <= 0 || cfg.NumHeads <= 0 || cfg.DKV <= 0 || c.PatchSize <= 0 || c.PatchStride != c.PatchSize ||
-		c.OutputPatchSize != c.PatchSize || len(c.Quantiles) == 0 || !slices.IsSorted(c.Quantiles) {
+		c.OutputPatchSize != c.PatchSize || c.MaxOutputPatches < 0 || len(c.Quantiles) == 0 {
 		return nil, fmt.Errorf("model %s: config.json is not a Chronos-2 configuration Igloo runs", m.Name)
+	}
+	for i, q := range c.Quantiles {
+		if q <= 0 || q >= 1 || (i > 0 && q <= c.Quantiles[i-1]) {
+			return nil, fmt.Errorf("model %s: invalid Chronos-2 quantile %v", m.Name, q)
+		}
+	}
+	var unrolled []float64
+	for i := 1; i <= 9; i++ {
+		if q := float64(i) / 10; slices.Contains(c.Quantiles, q) {
+			unrolled = append(unrolled, q)
+		}
+	}
+	if len(unrolled) == 0 {
+		return nil, fmt.Errorf("model %s: Chronos-2 needs at least one decile for continuation", m.Name)
 	}
 	if cfg.Eps == 0 {
 		cfg.Eps = 1e-6
@@ -93,13 +107,13 @@ func loadChronos2(m *modelpack.Model) (Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &weights{t: t}
+	w := &weights{t: t, err: &err}
 	d, inner, ff := cfg.DModel, cfg.NumHeads*cfg.DKV, cfg.DFF
 	vocab := 1
 	if c.UseRegToken {
 		vocab = 2
 	}
-	x := &chronos2{name: m.Name, cfg: cfg, tensors: t, act: act}
+	x := &chronos2{name: m.Name, cfg: cfg, modelMapping: newMapping(t), act: act, unrolled: unrolled}
 	x.shared = w.mat("shared.weight", vocab, d)
 	x.inEmbed = w.residualBlock("input_patch_embedding", 3*c.PatchSize, ff, d, true, act)
 	x.out = w.residualBlock("output_patch_embedding", d, ff, len(c.Quantiles)*c.OutputPatchSize, true, act)
@@ -107,7 +121,7 @@ func loadChronos2(m *modelpack.Model) (Model, error) {
 		return t5Attention{q: w.linear(name+".q", d, inner, false), k: w.linear(name+".k", d, inner, false),
 			v: w.linear(name+".v", d, inner, false), o: w.linear(name+".o", inner, d, false)}
 	}
-	for i := range cfg.NumLayers {
+	for i := 0; i < cfg.NumLayers && err == nil; i++ {
 		bw := w.sub(fmt.Sprintf("encoder.block.%d.layer.", i))
 		x.blocks = append(x.blocks, chronos2Block{
 			ln1: bw.vec("0.layer_norm.weight", d), time: attn(bw, "0.self_attention"),
@@ -116,17 +130,12 @@ func loadChronos2(m *modelpack.Model) (Model, error) {
 		})
 	}
 	x.finalLN = w.vec("encoder.final_layer_norm.weight", d)
-	if w.err != nil {
+	if err != nil {
 		_ = t.Close()
-		return nil, fmt.Errorf("model %s: %w", m.Name, w.err)
+		return nil, fmt.Errorf("model %s: %w", m.Name, err)
 	}
 	for i := 0; i < cfg.DKV; i += 2 {
 		x.invFreq = append(x.invFreq, 1/math.Pow(cfg.RopeTheta, float64(float32(i)/float32(cfg.DKV))))
-	}
-	for _, q := range []float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9} {
-		if slices.Contains(c.Quantiles, q) {
-			x.unrolled = append(x.unrolled, q)
-		}
 	}
 	return x, nil
 }
@@ -139,6 +148,10 @@ func (x *chronos2) MaxHorizon() int   { return 10000 }
 // Forecast forecasts as Chronos2Pipeline.predict does for one univariate
 // series.
 func (x *chronos2) Forecast(series []float32, horizon int, opts Options) (Forecast, error) {
+	if !x.retain() {
+		return Forecast{}, errRetired
+	}
+	defer x.release()
 	if horizon <= 0 || horizon > x.MaxHorizon() {
 		return Forecast{}, fmt.Errorf("%w: %s forecasts 1 to %d steps", ErrInput, x.name, x.MaxHorizon())
 	}
@@ -191,6 +204,9 @@ func (x *chronos2) Forecast(series []float32, horizon int, opts Options) (Foreca
 					vals[s] = row[t]
 				}
 				qs := weightedQuantiles(levels, weights, vals)
+				if len(qs) != nq {
+					return Forecast{}, fmt.Errorf("model %s: invalid Chronos-2 continuation samples", x.name)
+				}
 				for q := range nq {
 					next[q*steps+t] = qs[q]
 				}
@@ -262,6 +278,9 @@ func outer(a, b []float32) []float32 {
 func interpolateQuantile(levels []float32, value func(int) float32, q float32) float32 {
 	// The levels padded with 0 and 1, holding the outermost values.
 	n := len(levels)
+	if n == 0 {
+		return float32(math.NaN())
+	}
 	lv := make([]float32, 0, n+2)
 	at := make([]int, 0, n+2)
 	if levels[0] > 0 {
@@ -297,6 +316,9 @@ func levels32(levels []float64) []float32 {
 // samples: weights normalized in float32, cumulated in float64 as
 // PyTorch's CPU cumsum does, and interpolated in float32.
 func weightedQuantiles(levels []float32, weights []float32, samples []float32) []float32 {
+	if len(samples) == 0 || len(weights) != len(samples) {
+		return nil
+	}
 	idx := make([]int, len(samples))
 	for i := range idx {
 		idx[i] = i
@@ -305,6 +327,9 @@ func weightedQuantiles(levels []float32, weights []float32, samples []float32) [
 	var total float32
 	for _, w := range weights {
 		total += w
+	}
+	if !(total > 0) {
+		return nil
 	}
 	cum := make([]float32, len(samples))
 	sorted := make([]float32, len(samples))

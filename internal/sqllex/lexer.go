@@ -42,6 +42,7 @@ func Segments(query string) []Segment {
 		code = next
 	}
 
+	continuation := -1
 	for i := 0; i < len(query); {
 		c := query[i]
 		switch {
@@ -60,8 +61,11 @@ func Segments(query string) []Segment {
 		case c == '\'':
 			// E'..' allows backslash escapes, but only when the E is a token
 			// of its own: in name'..' the quote starts an ordinary string.
-			escapes := i > 0 && (query[i-1] == 'E' || query[i-1] == 'e') && (i < 2 || !IdentByte(query[i-2]))
+			escapes := i == continuation || HasEscapePrefix(query, i)
 			end := CloseQuote(query, i, '\'', escapes)
+			if escapes {
+				continuation = escapeContinuation(query, end)
+			}
 			emit(i, String, end)
 			i = end
 		case c == '"':
@@ -69,10 +73,7 @@ func Segments(query string) []Segment {
 			emit(i, Ident, end)
 			i = end
 		case c == '-' && strings.HasPrefix(query[i:], "--"):
-			end := len(query)
-			if n := strings.IndexAny(query[i:], "\r\n"); n >= 0 {
-				end = i + n
-			}
+			end := lineCommentEnd(query, i)
 			emit(i, Comment, end)
 			i = end
 		case c == '/' && strings.HasPrefix(query[i:], "/*"):
@@ -99,6 +100,42 @@ func Segments(query string) []Segment {
 		out = append(out, Segment{query[code:], Code})
 	}
 	return out
+}
+
+// HasEscapePrefix reports whether the quote at pos is preceded by an E
+// token. Segments leaves that prefix in the preceding code segment.
+func HasEscapePrefix(query string, pos int) bool {
+	return pos > 0 && (query[pos-1] == 'E' || query[pos-1] == 'e') && (pos < 2 || !IdentByte(query[pos-2]))
+}
+
+func lineCommentEnd(query string, pos int) int {
+	if n := strings.IndexAny(query[pos:], "\r\n"); n >= 0 {
+		return pos + n
+	}
+	return len(query)
+}
+
+// escapeContinuation returns the opening quote of the next part of an
+// escape string, or -1. DuckDB requires a newline between parts and allows
+// line comments, but not block comments. Keep each comment its own segment.
+func escapeContinuation(query string, pos int) int {
+	newline := false
+	for pos < len(query) {
+		switch c := query[pos]; {
+		case c == ' ' || c == '\t' || c == '\f':
+			pos++
+		case c == '\r' || c == '\n':
+			newline = true
+			pos++
+		case strings.HasPrefix(query[pos:], "--"):
+			pos = lineCommentEnd(query, pos)
+		case c == '\'' && newline:
+			return pos
+		default:
+			return -1
+		}
+	}
+	return -1
 }
 
 // dollarTag returns the opening $tag$ at the start of s, or "". A tag is
@@ -253,11 +290,7 @@ func scanUEscape(query string, pos int) (int, byte, bool) {
 			case query[p] == ' ' || query[p] == '\t' || query[p] == '\r' || query[p] == '\n' || query[p] == '\f' || query[p] == '\v':
 				p++
 			case strings.HasPrefix(query[p:], "--"):
-				if n := strings.IndexAny(query[p:], "\r\n"); n >= 0 {
-					p += n
-				} else {
-					p = len(query)
-				}
+				p = lineCommentEnd(query, p)
 			case strings.HasPrefix(query[p:], "/*"):
 				p = CloseComment(query, p)
 			default:

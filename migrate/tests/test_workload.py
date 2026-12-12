@@ -15,6 +15,18 @@ def group(key, text, **kw):
 
 
 class ShapesTest(unittest.TestCase):
+    def test_table_function_arguments_separate_shapes_without_exposing_paths(self):
+        groups = [
+            group("same", f"SELECT * FROM read_files('{path}.parquet') WHERE id = {i}")
+            for i, path in enumerate(("a", "b", "a"))
+        ]
+        shapes = workload.build_shapes(groups, "databricks")
+        self.assertEqual(sorted(s.executions for s in shapes), [1, 2])
+        self.assertEqual(len({s.id for s in shapes}), 2)
+        for s in shapes:
+            self.assertEqual(s.reads[0].name, "READ_FILES")
+            self.assertNotIn(".parquet", repr(s.reads[0].key))
+
     def test_queries_that_differ_in_comments_and_literals_are_one_shape(self):
         groups, _ = snowflake.groups_from_account_usage(fixture("snowflake_account_usage.json"))
         shapes = workload.build_shapes(groups, "snowflake")

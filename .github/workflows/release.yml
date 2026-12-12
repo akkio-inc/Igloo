@@ -393,11 +393,13 @@ jobs:
           # digest: $DIGEST
           \`\`\`
 
-          Helm chart:
+          Try Igloo with bundled PostgreSQL and object storage.
 
           \`\`\`sh
-          helm install igloo $CHART_REPO/igloo --version $VERSION
+          helm install igloo $CHART_REPO/igloo --version $VERSION --set postgresql.enabled=true --set objectStorage.enabled=true
           \`\`\`
+
+          For production, [configure storage and PostgreSQL](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/deploy/helm/igloo/README.md).
 
           Verify the image signature and build provenance:
 

@@ -53,7 +53,7 @@ import (
 // Where they cannot be merged, final sorts them as before.
 func (co *Coordinator) mergeOrdered(ctx context.Context, final node, stages []*Stage, run *execution, settings []setting, dir, qid string, stream bool) {
 	from := child(final, "from_table")
-	if str(final["type"]) != "SELECT_NODE" || str(from["type"]) != "BASE_TABLE" || len(list(final, "group_expressions")) > 0 ||
+	if str(final["type"]) != "SELECT_NODE" || !isStageRef(from) || len(list(final, "group_expressions")) > 0 ||
 		child(final, "qualify") != nil || hasClass(final["select_list"], "WINDOW") || len(list(child(final, "cte_map"), "map")) > 0 {
 		return
 	}

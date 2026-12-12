@@ -539,6 +539,37 @@ func (d *MemoryDirectory) PutSCIMUser(_ context.Context, u SCIMUser) error {
 	return nil
 }
 
+// ModifySCIMUser changes the SCIM attributes, email and login state together.
+func (d *MemoryDirectory) ModifySCIMUser(_ context.Context, name string, change func(*User, *SCIMUser) error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	profile, ok := d.scimUsers[name]
+	if !ok {
+		return ErrSCIMNotFound
+	}
+	before, ok := d.users[name]
+	if !ok {
+		return ErrNotFound
+	}
+	u := before
+	if err := change(&u, &profile); err != nil {
+		return err
+	}
+	if u.Email != before.Email && d.emailTaken(name, u.Email) {
+		return ErrEmailTaken
+	}
+	if enabledAdmin(before) && u.Disabled && d.enabledAdmins() == 1 {
+		return ErrLastAdmin
+	}
+	if u.Disabled && !before.Disabled {
+		before.Epoch++
+	}
+	before.Email, before.Disabled = u.Email, u.Disabled
+	profile.User, profile.Modified = name, time.Now()
+	d.users[name], d.scimUsers[name] = before, profile
+	return nil
+}
+
 func (d *MemoryDirectory) DeleteSCIMUser(_ context.Context, user string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

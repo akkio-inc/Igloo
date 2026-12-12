@@ -3,7 +3,9 @@ package distributed
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -53,12 +55,14 @@ func TestCheckWritten(t *testing.T) {
 		files []shuffleFile
 		rows  int64
 	}{
-		"rows":        {good, 6},
-		"outside":     {[]shuffleFile{{Path: "/w/other/part_0.parquet", Rows: 5}}, 5},
-		"not parquet": {[]shuffleFile{{Path: dir + "/part_0.txt", Rows: 5}}, 5},
-		"negative":    {[]shuffleFile{{Path: dir + "/part_0.parquet", Rows: -5}, {Path: dir + "/part_1.parquet", Rows: 10}}, 5},
-		"size":        {[]shuffleFile{{Path: dir + "/part_0.parquet", Rows: 5, Size: -1}}, 5},
-		"twice":       {[]shuffleFile{{Path: dir + "/part_0.parquet", Rows: 2}, {Path: dir + "/part_0.parquet", Rows: 3}}, 5},
+		"rows":          {good, 6},
+		"empty claim":   {[]shuffleFile{{Path: dir + "/part_0.parquet", Size: 10}}, 0},
+		"wrapped total": {[]shuffleFile{{Path: dir + "/a.parquet", Rows: 1 << 62}, {Path: dir + "/b.parquet", Rows: 1 << 62}}, -1 << 63},
+		"outside":       {[]shuffleFile{{Path: "/w/other/part_0.parquet", Rows: 5}}, 5},
+		"not parquet":   {[]shuffleFile{{Path: dir + "/part_0.txt", Rows: 5}}, 5},
+		"negative":      {[]shuffleFile{{Path: dir + "/part_0.parquet", Rows: -5}, {Path: dir + "/part_1.parquet", Rows: 10}}, 5},
+		"size":          {[]shuffleFile{{Path: dir + "/part_0.parquet", Rows: 5, Size: -1}}, 5},
+		"twice":         {[]shuffleFile{{Path: dir + "/part_0.parquet", Rows: 2}, {Path: dir + "/part_0.parquet", Rows: 3}}, 5},
 	} {
 		if err := checkWritten(dir, c.files, c.rows); !WriteRefused(err) {
 			t.Errorf("%s: %v", name, err)
@@ -405,5 +409,34 @@ func TestWriteCredentials(t *testing.T) {
 	}
 	if got := co.writeCredentials(context.Background(), "s3://b/d/a1"); got != nil {
 		t.Errorf("none to be had: %+v", got)
+	}
+}
+
+func TestCheckCommitOnRetry(t *testing.T) {
+	co := &Coordinator{}
+	l := &fakeLedger{}
+	var ledger ErasureLedger = l
+	co.ledger.Store(&ledger)
+	ex := &Execution{co: co, wrote: true}
+	if err := ex.CheckCommit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// A conflicting commit forced a retry after the footer check.
+	l.latest = time.Now()
+	if err := ex.CheckCommit(t.Context()); !errors.Is(err, ErrErasedBeforeCommit) {
+		t.Fatalf("retry after erasure: %v", err)
+	}
+}
+
+func TestWriteRequiresRowTotal(t *testing.T) {
+	h := newHarness(t, 0, 0, 1)
+	w := h.workers[0]
+	w.beforeTask = func(rw http.ResponseWriter, _ *http.Request) bool {
+		_, _ = io.WriteString(rw, "{\"files\":[]}\n")
+		return false
+	}
+	conn := &worker{addr: h.lns[0].Addr().String()}
+	if _, err := h.co.fetchTask(t.Context(), conn, []byte("{}"), "", nil); err == nil {
+		t.Fatal("accepted an incomplete write as an empty result")
 	}
 }

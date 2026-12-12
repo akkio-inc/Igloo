@@ -1325,3 +1325,96 @@ func TestCursors(t *testing.T) {
 		conn.Close(ctx) //nolint:errcheck
 	}
 }
+
+func TestReturningCountAndMerge(t *testing.T) {
+	ts := startServer(t)
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			conn := ts.admin(t, mode)
+			mustExec(t, conn, `CREATE TEMP TABLE ret(i INTEGER, "Count" INTEGER)`)
+			for _, tc := range []struct {
+				sql, tag string
+				values   []int32
+			}{
+				{`INSERT INTO ret VALUES (1,10),(2,20) RETURNING i AS "Count"`, "INSERT 0 2", []int32{1, 2}},
+				{`UPDATE ret SET i=i+1 WHERE i=1 RETURNING "Count"`, "UPDATE 1", []int32{10}},
+				{`DELETE FROM ret WHERE "Count"=20 RETURNING i AS "Count"`, "DELETE 1", []int32{2}},
+				{`WITH src AS (SELECT 3 AS i) INSERT INTO ret SELECT i,30 FROM src RETURNING i AS "Count"`, "INSERT 0 1", []int32{3}},
+				{`MERGE INTO ret USING (SELECT 4 AS i) s ON ret.i=s.i WHEN NOT MATCHED THEN INSERT VALUES(s.i,40) RETURNING i AS "Count"`, "MERGE 1", []int32{4}},
+			} {
+				rows, err := conn.Query(context.Background(), tc.sql)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+				if err != nil || !slices.Equal(got, tc.values) || rows.CommandTag().String() != tc.tag {
+					t.Fatalf("%s: %v %v %v", tc.sql, got, rows.CommandTag(), err)
+				}
+			}
+			mustExec(t, conn, "INSERT INTO ret SELECT length('RETURNING'),0 /* RETURNING */")
+		})
+	}
+}
+
+func TestHoldableCursorTransaction(t *testing.T) {
+	conn := startServer(t).admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, conn, "BEGIN; DECLARE saved CURSOR WITH HOLD FOR SELECT 42; COMMIT")
+	for _, end := range []string{"ROLLBACK", "COMMIT"} {
+		mustExec(t, conn, "BEGIN; DECLARE pending CURSOR WITH HOLD FOR SELECT 7")
+		if end == "COMMIT" {
+			if _, err := conn.Exec(context.Background(), "SELECT * FROM nonexistent"); err == nil {
+				t.Fatal("expected a failed transaction")
+			}
+		}
+		mustExec(t, conn, end)
+		if _, err := conn.Exec(context.Background(), "FETCH ALL FROM pending"); pgCode(err) != "34000" {
+			t.Fatalf("%s: %v", end, err)
+		}
+	}
+	if _, err := conn.Exec(context.Background(), "DECLARE pending CURSOR WITH HOLD FOR SELECT 7; SELECT * FROM nonexistent"); err == nil {
+		t.Fatal("implicit failure expected")
+	}
+	if _, err := conn.Exec(context.Background(), "FETCH ALL FROM pending"); pgCode(err) != "34000" {
+		t.Fatalf("implicit rollback: %v", err)
+	}
+	if n := count(t, conn, "FETCH ALL FROM saved"); n != 42 {
+		t.Fatalf("previous transaction lost its cursor: %d", n)
+	}
+}
+
+func TestSimpleDeclareReleasesStatement(t *testing.T) {
+	srv, store := newEmbeddedServer(t, nil)
+	es := openAs(t, srv, store, "igloo")
+	run := func(q string) error { return es.Run(context.Background(), q, &collected{}) }
+	if err := run("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	initial := len(es.sess.open)
+	const declare = "DECLARE c CURSOR FOR SELECT * FROM range(10)"
+	for i := range 1000 {
+		if err := run(declare); err != nil {
+			t.Fatal(err)
+		}
+		if err := run("CLOSE c"); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(es.sess.open); n != initial {
+			t.Fatalf("iteration %d: %d statements open, want %d", i, n, initial)
+		}
+	}
+	if err := run(declare); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(declare); codeOf(err) != "42P03" {
+		t.Fatalf("duplicate declaration: %v", err)
+	}
+	if err := run("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("DECLARE d CURSOR FOR SELECT * FROM missing"); err == nil {
+		t.Fatal("expected a failed declaration")
+	}
+	if len(es.sess.open) != initial {
+		t.Fatal("a failed declaration leaked its statement")
+	}
+}

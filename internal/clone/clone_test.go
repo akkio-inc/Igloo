@@ -17,6 +17,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 
+	"github.com/akkio-inc/igloo/internal/catalog"
 	"github.com/akkio-inc/igloo/internal/clone"
 	"github.com/akkio-inc/igloo/internal/clone/clonetest"
 )
@@ -209,9 +210,15 @@ func TestCloneOfEmptyTable(t *testing.T) {
 type failingRegister struct {
 	*clonetest.Catalog
 	registers bool
+	pending   string
+	rejected  bool
 }
 
 func (c *failingRegister) Register(ctx context.Context, ident table.Identifier, metadataLoc string, replace bool) (*table.Table, error) {
+	if c.rejected {
+		return nil, catalog.ErrRegistrationRejected
+	}
+	c.pending = metadataLoc
 	if c.registers {
 		if _, err := c.Catalog.Register(ctx, ident, metadataLoc, replace); err != nil {
 			return nil, err
@@ -249,11 +256,24 @@ func TestCloneRegisteredDespiteError(t *testing.T) {
 	}
 
 	cat.registers = false
+	cat.rejected = true
 	if _, err := m.Clone(ctx, clone.Request{Source: table.Identifier{"prod", "events"}, Target: table.Identifier{"dev", "never"}}); err == nil {
 		t.Fatal("a clone the catalog did not register succeeded")
 	}
 	if recorded, _ := store.Sharers(ctx, src.Location()); len(recorded) != 1 {
 		t.Errorf("the shares of a clone never made are kept: %+v", recorded)
+	}
+	cat.rejected = false
+	target := table.Identifier{"dev", "pending"}
+	if _, err := m.Clone(ctx, clone.Request{Source: src.Identifier(), Target: target}); err == nil {
+		t.Fatal("unknown registration reported success")
+	}
+	late, err := inner.Register(ctx, target, cat.pending, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shares, _ := store.Of(ctx, late.Metadata().TableUUID()); len(shares) != 1 {
+		t.Fatalf("lost shares: %v", shares)
 	}
 }
 

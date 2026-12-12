@@ -55,60 +55,38 @@ func serveGateway() error {
 		Log:              log,
 	})
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		return err
+	frontends := newServers()
+	add := func(name, addr string, serve func(context.Context, net.Listener) error) *endpoint {
+		return frontends.add(name, addr, func(ln net.Listener) error { return serve(ctx, ln) })
 	}
-	errc := make(chan error, 5)
-	go func() { errc <- gw.Serve(ctx, ln) }()
+	sql := add("sql", cfg.ListenAddr, gw.Serve)
 	if cfg.ConsoleBackend != "" {
-		consoleLn, err := net.Listen("tcp", cfg.ConsoleListenAddr)
-		if err != nil {
-			return err
-		}
-		go func() { errc <- gw.ServeConsole(ctx, consoleLn) }()
+		add("console", cfg.ConsoleListenAddr, gw.ServeConsole)
 	}
 	if cfg.FlightBackend != "" {
-		flightLn, err := net.Listen("tcp", cfg.FlightListenAddr)
-		if err != nil {
-			return err
-		}
-		go func() { errc <- gw.ServeFlight(ctx, flightLn) }()
+		add("flight sql", cfg.FlightListenAddr, gw.ServeFlight)
 	}
 	if cfg.IcebergBackend != "" {
-		icebergLn, err := net.Listen("tcp", cfg.IcebergListenAddr)
-		if err != nil {
-			return err
-		}
-		go func() { errc <- gw.ServeIceberg(ctx, icebergLn) }()
+		add("iceberg", cfg.IcebergListenAddr, gw.ServeIceberg)
 	}
-
-	var httpSrv *http.Server
 	if cfg.HTTPAddr != "" {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
 		mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-		httpSrv = newHealthHTTPServer(cfg.HTTPAddr, mux)
-		go func() {
-			if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-				errc <- fmt.Errorf("http: %w", err)
-			}
-		}()
+		frontends.addHTTP("http", newHealthHTTPServer(cfg.HTTPAddr, mux))
 	}
-	log.Info("igloo gateway is ready", "sql", ln.Addr().String(), "backend", cfg.Backend,
-		"console_backend", cfg.ConsoleBackend, "flight_backend", cfg.FlightBackend, "iceberg_backend", cfg.IcebergBackend,
-		"compute", cfg.Compute,
-		"suspend_after", cfg.SuspendAfter, "activity", cfg.ActivityURL)
-
-	select {
-	case err = <-errc:
-	case <-ctx.Done():
-		err = <-errc
+	if err = frontends.start(); err == nil {
+		log.Info("igloo gateway is ready", "sql", sql.addr, "backend", cfg.Backend,
+			"console_backend", cfg.ConsoleBackend, "flight_backend", cfg.FlightBackend, "iceberg_backend", cfg.IcebergBackend,
+			"compute", cfg.Compute, "suspend_after", cfg.SuspendAfter, "activity", cfg.ActivityURL)
+		select {
+		case err = <-frontends.errc:
+		case <-ctx.Done():
+		}
 	}
-	if httpSrv != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}
-	return err
+	// Every gateway listener needs cancellation, even if only one failed.
+	stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return errors.Join(err, frontends.shutdown(shutdownCtx))
 }

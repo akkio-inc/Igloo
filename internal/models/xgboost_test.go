@@ -305,6 +305,60 @@ func TestXGBoostBinaryMatchesPython(t *testing.T) {
 	}
 }
 
+func TestXGBoostLinear(t *testing.T) {
+	// The validation rows have the opposite slope, so the first round
+	// beats every later round. Its coefficients must survive stopping.
+	data := &Table{N: 6, Cols: []*TableCol{
+		{Name: "x", Type: TypeNumber, Num: []float64{-2, -1, 1, 2, -3, 3}, Null: make([]bool, 6)},
+		{Name: "y", Type: TypeNumber, Num: []float64{-4, -2, 2, 4, 6, -6}, Null: make([]bool, 6)},
+		{Name: "held", Type: TypeBool, Str: []string{"false", "false", "false", "false", "true", "true"}, Null: make([]bool, 6)},
+	}}
+	test := only(data.Take([]int{4, 5}), "x", "y")
+	for _, early := range []bool{false, true} {
+		t.Run("early_stopping="+strconv.FormatBool(early), func(t *testing.T) {
+			cfg := map[string]any{"booster": "gblinear", "objective": "reg:squarederror", "eval_metric": "mae",
+				"eta": 0.25, "num_boost_round": 8.0, "nthread": 1.0}
+			train := only(head(data, 4), "x", "y")
+			if early {
+				cfg["data_split_method"], cfg["data_split_col"], cfg["early_stopping_rounds"] = "custom", "held", 2.0
+				train = data
+			}
+			art := xgbTrain(t, train, IglooArgs{Target: "y", Config: cfg})
+			if x := art.XGBoost; early && (x.Best != 0 || x.Rounds != 3) {
+				t.Fatalf("best round %d of %d, want first of three", x.Best, x.Rounds)
+			}
+			blob, sha, err := art.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := DecodeArtifact(blob, sha)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := scoreRows(t, art, "PREDICT", nil, test)
+			after := scoreRows(t, again, "PREDICT", nil, test)
+			if strings.Join(before, "\n") != strings.Join(after, "\n") {
+				t.Fatalf("predictions changed on reload: %v to %v", before, after)
+			}
+			p := field(t, after, "value")
+			want := (math.Abs(p[0]-6) + math.Abs(p[1]+6)) / 2
+			res, err := again.EvaluateOn(test)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Rows) != 1 || res.Rows[0][0] != "mae" || math.Abs(res.Rows[0][1].(float64)-want) > 1e-5 {
+				t.Fatalf("EVALUATE returned %v, want mae %v", res.Rows, want)
+			}
+			if early && math.Abs(again.XGBoost.Eval.metric("mae")-want) > 1e-5 {
+				t.Errorf("validation at best round %v, reloaded model gives %v", again.XGBoost.Eval, want)
+			}
+			if _, err := again.Method("FEATURE_IMPORTANCE"); !InputError(err) || !strings.Contains(err.Error(), "gblinear") || !strings.Contains(err.Error(), "FEATURE_IMPORTANCE") {
+				t.Errorf("expected a gblinear FEATURE_IMPORTANCE diagnostic, got %v", err)
+			}
+		})
+	}
+}
+
 // Early stopping stops where the Python package's does: the validation
 // rows' last metric, log loss, has not improved for 10 rounds; the model
 // keeps the rounds after the best, and predicts with the best's.

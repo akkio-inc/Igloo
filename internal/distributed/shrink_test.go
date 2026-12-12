@@ -215,3 +215,54 @@ func TestShrink(t *testing.T) {
 		t.Error("unretire did not delete unreachable entry from p.retired")
 	}
 }
+
+func TestRetirementFencesWorkAndExpires(t *testing.T) {
+	w, addr, _ := exchangeWorker(t)
+	tr, err := newTransport(testSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compute := &shrinkLog{}
+	p := newPool(PoolOptions{Compute: compute, MaxWorkers: 2, IdleAfter: time.Second}, tr, "test", nil, slog.Default())
+	ctx := t.Context()
+	observed, err := p.status(ctx, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := w.activity.Begin()
+	if _, err := p.retire(ctx, addr, true); err == nil || w.Retiring() {
+		t.Fatal("retired a running worker")
+	}
+	end()
+	w.local.register("q", map[string]int64{"a": 1})
+	if _, err := p.retire(ctx, addr, true); err == nil || w.Retiring() {
+		t.Fatal("retired an exchange holder")
+	}
+	if err := w.local.remove("q"); err != nil {
+		t.Fatal(err)
+	}
+	w.admission.Lock()
+	w.generation++
+	w.admission.Unlock()
+	if _, err := p.setRetirement(ctx, addr, retireRequest{Retire: true, Boot: observed.Boot, Generation: observed.Generation}); err == nil {
+		t.Fatal("accepted a stale idle observation")
+	}
+	if _, err := p.retire(ctx, addr, true); err != nil {
+		t.Fatal(err)
+	}
+	p.retired = map[string]time.Time{addr: time.Now().Add(-retireSettle)}
+	active := &worker{addr: "other", status: workerStatus{Running: 1}}
+	for _, st := range []workerStatus{{Retiring: true, Running: 1}, {Retiring: true, Exchanges: 1}} {
+		p.shrink(ctx, []*worker{active, {addr: addr, status: st}})
+		if len(compute.stopped) > 0 {
+			t.Fatal("stopped an occupied retiring worker")
+		}
+	}
+	p.shrink(ctx, []*worker{active}) // one missed poll
+	w.admission.Lock()
+	w.retireUntil = time.Now().Add(-time.Second)
+	w.admission.Unlock()
+	if st, err := p.status(ctx, addr); err != nil || st.Retiring {
+		t.Fatalf("worker stranded after expiry: %+v, %v", st, err)
+	}
+}

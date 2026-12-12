@@ -24,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/apache/arrow-go/v18/parquet/metadata"
+	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table/internal"
 	"github.com/google/uuid"
@@ -754,6 +755,15 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 		if stats.HasMinMax() {
 			m.lowerBounds[fieldID] = stats.EncodeMin()
 			m.upperBounds[fieldID] = stats.EncodeMax()
+			// Parquet integer statistics are little-endian. Iceberg decimal
+			// bounds, like Parquet fixed-byte decimals, are big-endian.
+			if _, decimal := stats.Descr().LogicalType().(schema.DecimalLogicalType); decimal {
+				switch stats.(type) {
+				case *metadata.Int32Statistics, *metadata.Int64Statistics:
+					slices.Reverse(m.lowerBounds[fieldID])
+					slices.Reverse(m.upperBounds[fieldID])
+				}
+			}
 		}
 	}
 

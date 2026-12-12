@@ -2,6 +2,7 @@ package memlimit
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -97,5 +98,31 @@ func TestWatch(t *testing.T) {
 	case <-sheds:
 	case <-time.After(time.Second):
 		t.Fatal("did not shed again as memory kept running out")
+	}
+}
+
+func TestWatchRecoveryAndCriticalTransitions(t *testing.T) {
+	const total = 32 << 30
+	const mib = 1 << 20
+	// All samples arrive within one cooldown. A partial recovery above
+	// Critical also permits a fresh crossing, even if still below Low.
+	samples := []int64{900, 900, 4096, 900, 510, 32, 600, 32, 32, 4096, 32}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var got []int64
+	watch(ctx, total, time.Millisecond, func() (int64, bool) {
+		if len(samples) == 0 {
+			cancel()
+			return 0, false
+		}
+		left := samples[0]
+		samples = samples[1:]
+		return left * mib, true
+	}, func(n int64) bool {
+		got = append(got, n/mib)
+		return true
+	})
+	if want := []int64{900, 900, 510, 32, 32}; !slices.Equal(got, want) {
+		t.Fatalf("shed with %v MiB left, want %v", got, want)
 	}
 }

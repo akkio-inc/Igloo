@@ -373,7 +373,7 @@ func TestFlattenShapes(t *testing.T) {
 		{`select f.this from t, lateral flatten(input => t.a) as f(seq, key, path, index, value, this)`,
 			`unnest(sf_flatten_this(t.a, 'BOTH')) AS _sf_this`, `CAST(NULL AS JSON) AS "THIS"`},
 		{`select f.whole from t, lateral flatten(input => [1, 2]) as f(s, k, p, i, v, whole)`,
-			`unnest(repeat([json_array(1, 2)], 2)) AS _sf_this`, `CAST(NULL AS JSON) AS "THIS"`},
+			`FROM (SELECT json_array(1, 2) AS _sf_this) AS _sf_flatten_input`, `CAST(NULL AS JSON) AS "THIS"`},
 		{`select * from t, lateral flatten(input => t.a) f`, `unnest(sf_flatten_this(t.a, 'BOTH'))`, `CAST(NULL AS JSON) AS "THIS"`},
 		// A FLATTEN of JSON objects that another reads gets the columns it
 		// builds them from as JSON, unless something else reads them.
@@ -502,8 +502,8 @@ func TestFlattenShapes(t *testing.T) {
 		{`select g.value[0] from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
 		{`select get_path(g.value, '[0]') from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
 		{`select json_extract_path_text(g.value, 'k') from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
-		{`select * from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
-		{`select g.* from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
+		{`select * from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `FROM (SELECT json_array(`, `_sf_fields`},
+		{`select g.* from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `FROM (SELECT json_array(`, `_sf_fields`},
 		{`select value:k from tab m, lateral flatten(input => [object_construct('k', 'a')]) g`, `unnest([coalesce(`, `_sf_fields`},
 		{`select g.val:k from tab m, lateral flatten(input => [object_construct('k', 'a')]) as g(seq, key, path, index, val, this)`, `unnest([coalesce(`, `_sf_fields`},
 		{`select g.value:k from tab m, lateral flatten(input => [object_construct('k', 'a')], outer => true) g`, `unnest([NULL])`, `_sf_fields`},
@@ -1183,4 +1183,14 @@ func TestSemiStructuredColumnsHoldValues(t *testing.T) {
 			t.Errorf("%s\n got %s\nwant %s", c.q, got, c.want)
 		}
 	}
+}
+
+func TestFlattenConstructorEvaluatedOnce(t *testing.T) {
+	conn := session(t)
+	if _, err := conn.ExecContext(t.Context(), "CREATE SEQUENCE increments"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, conn, runCase{sql: `SELECT f.value, f.this FROM TABLE(FLATTEN(
+		INPUT => ARRAY_CONSTRUCT(nextval('increments')))) f`, want: []string{"1|[1]"}})
+	run(t, conn, runCase{sql: "SELECT currval('increments')", want: []string{"1"}})
 }

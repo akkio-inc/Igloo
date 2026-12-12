@@ -497,34 +497,32 @@ func (s *Supervised) predictFrame(f *ml.Frame) ([]float64, error) {
 	n := f.N
 	switch {
 	case s.Trees != nil:
+		if s.classify() {
+			return probabilities(s.Trees, f, len(s.Classes))
+		}
 		p, err := s.Trees.Predict(f)
 		if err != nil {
 			return nil, err
 		}
-		if s.classify() && len(s.Classes) == 2 {
-			out := make([]float64, 2*n)
-			for i := range n {
-				out[i], out[n+i] = 1-p[i], p[i]
-			}
-			return out, nil
-		}
-		return p, nil
+		return p, checkPredictions(p)
 	case len(s.Linear) > 0:
-		if !s.classify() {
-			return s.Linear[0].Predict(f), nil
-		}
-		if len(s.Classes) == 2 {
-			p := s.Linear[0].Predict(f)
-			out := make([]float64, 2*n)
-			for i := range n {
-				out[i], out[n+i] = 1-p[i], p[i]
-			}
-			return out, nil
-		}
 		K := len(s.Classes)
+		if K <= 2 {
+			p := s.Linear[0].Predict(f)
+			if err := checkPredictions(p); err != nil {
+				return nil, err
+			}
+			if s.classify() {
+				return binaryProbabilities(p), nil
+			}
+			return p, nil
+		}
 		out := make([]float64, K*n)
 		for k, l := range s.Linear {
 			copy(out[k*n:(k+1)*n], l.Predict(f))
+		}
+		if err := checkPredictions(out); err != nil {
+			return nil, err
 		}
 		normalizeClasses(out, n, K)
 		return out, nil
@@ -540,7 +538,7 @@ func (s *Supervised) predictFrame(f *ml.Frame) ([]float64, error) {
 				s.netOutputs(o, out, n, i)
 			}
 		})
-		return out, nil
+		return out, checkPredictions(out)
 	}
 	return nil, inputErr("the model holds no predictor")
 }

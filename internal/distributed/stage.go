@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -312,6 +313,7 @@ type execution struct {
 	holders   map[string]bool
 	watching  context.Context
 	stopWatch context.CancelFunc
+	watchers  sync.WaitGroup
 }
 
 // exchangeRun is an exchange while its producers run.
@@ -351,18 +353,17 @@ type jobResult struct {
 
 // run runs every stage, each once the exchanges it reads are complete.
 func (e *execution) run(ctx context.Context, stages []*Stage) error {
+	e.prepare(ctx, stages)
+	defer e.stopWatching()
 	return e.start(ctx, stages)()
 }
 
-// start starts running stages as run does, and returns what waits for them
-// to finish. The exchanges they write are in e.exchanges when it returns.
-func (e *execution) start(ctx context.Context, stages []*Stage) (wait func() error) {
-	e.mu.Lock()
-	e.started = append(e.started, stages...)
-	if e.watching == nil {
-		e.watching, e.stopWatch = context.WithCancel(ctx)
-	}
-	e.mu.Unlock()
+// prepare publishes the entire graph before any stage or holder watch
+// starts. The map and producer list then stay immutable, including between
+// the two waves of a non-speculative probe. A repair in that interval
+// must already see the readers that have yet to start.
+func (e *execution) prepare(ctx context.Context, stages []*Stage) {
+	e.started = stages
 	for _, s := range stages {
 		if s.Out == nil {
 			continue
@@ -375,6 +376,26 @@ func (e *execution) start(ctx context.Context, stages []*Stage) (wait func() err
 		}
 		x.producers++
 	}
+	e.watching, e.stopWatch = context.WithCancel(ctx)
+	// A replan can inherit completed exchanges from the previous run.
+	// Its watches have stopped, so this run takes over their holders.
+	var holders []string
+	for _, x := range e.exchanges {
+		if x.producers == 0 {
+			for _, task := range x.ran {
+				if task.onDisk() {
+					holders = append(holders, task.worker)
+				}
+			}
+		}
+	}
+	for _, addr := range holders {
+		e.watchHolder(addr)
+	}
+}
+
+// start launches one wave of a prepared graph.
+func (e *execution) start(ctx context.Context, stages []*Stage) (wait func() error) {
 	g, gctx := errgroup.WithContext(ctx)
 	for _, s := range stages {
 		g.Go(func() error {
@@ -956,6 +977,23 @@ func (e *execution) overfull() []string {
 	return out
 }
 
+// shufflePartition is shared by COPY and the coordinator. Only a direct
+// partition directory and one of COPY's file names are valid.
+var shuffleName = regexp.MustCompile(`^__b=([0-9]+)/data_[0-9]+\.parquet$`)
+
+func shufflePartition(dir, path string) (int, bool) {
+	name, ok := strings.CutPrefix(path, dir+"/")
+	if !ok || dir == "" {
+		return 0, false
+	}
+	m := shuffleName.FindStringSubmatch(name)
+	if m == nil {
+		return 0, false
+	}
+	part, err := strconv.Atoi(m[1])
+	return part, err == nil && strconv.Itoa(part) == m[1]
+}
+
 // validateReceived validates the columns, file paths, partitions, and row
 // count of a task's exchange output without mutating the exchange.
 func (e *execution) validateReceived(cols []Column, task *taskRequest, head *taskResult, w *worker) ([]string, []Column, error) {
@@ -965,19 +1003,20 @@ func (e *execution) validateReceived(cols []Column, task *taskRequest, head *tas
 		return nil, nil, fmt.Errorf("stages wrote different columns to the exchange of task %d", task.Task)
 	}
 	paths := make([]string, len(head.Files))
+	seen := make(map[string]bool, len(paths))
 	var listed int64
 	for i, f := range head.Files {
 		path := f.Path
-		switch {
-		case f.Partition < 0 || f.Partition >= e.parts:
-			return nil, nil, fmt.Errorf("a worker wrote an unexpected file %s", f.Path)
-		case strings.HasPrefix(f.Path, task.Shuffle+"/"):
-		case task.Local != "" && strings.HasPrefix(f.Path, task.Local+"/"):
-			// On the worker's disk: readers fetch it from there.
+		part, ok := shufflePartition(task.Shuffle+"/"+head.shuffleAttempt, path)
+		if !ok && task.Local != "" {
+			part, ok = shufflePartition(task.Local+"/"+head.shuffleAttempt, path)
 			path = localRef(w.addr, f.Path, f.Size)
-		default:
+		}
+		if !ok || head.shuffleAttempt == "" || part != f.Partition || part < 0 || part >= e.parts ||
+			f.Size < 0 || f.Rows < 0 || head.Rows < 0 || f.Rows > head.Rows-listed || seen[f.Path] {
 			return nil, nil, fmt.Errorf("a worker wrote an unexpected file %s", f.Path)
 		}
+		seen[f.Path] = true
 		paths[i] = path
 		listed += f.Rows
 	}

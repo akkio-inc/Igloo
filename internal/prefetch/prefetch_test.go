@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -338,11 +340,11 @@ func TestAhead(t *testing.T) {
 				entries, _ := os.ReadDir(dir)
 				return len(entries)
 			}
-			// The footer's blocks, then three ahead.
+			// Up to three ahead, including the footer's blocks.
 			waitFor(t, "the first blocks", func() bool { return count() >= 3 })
 			time.Sleep(300 * time.Millisecond)
 			first := count()
-			if first > 5 {
+			if first > 3 {
 				t.Fatalf("%d blocks ahead of a scan that read none", first)
 			}
 			// DuckDB reads them all; the prefetcher goes on.
@@ -368,11 +370,10 @@ func TestBounded(t *testing.T) {
 	saved := boundedAhead
 	boundedAhead = 4 * block
 	defer func() { boundedAhead = saved }()
-	footer := len(expectedBlocks(st.Size(), block, [][2]int64{{st.Size() - footerGuess, st.Size()}}))
 	for _, c := range []struct {
 		room int64
 		want int
-	}{{1 << 40, footer + 4}, {0, 0}} {
+	}{{1 << 40, 4}, {0, 0}} {
 		dir := t.TempDir()
 		p, err := New(Options{Dir: dir, BlockSize: block, Concurrency: 4, Room: func() int64 { return c.room },
 			Open: func(ctx context.Context, _ string) (Object, error) {
@@ -401,10 +402,104 @@ func TestBounded(t *testing.T) {
 			time.Sleep(150 * time.Millisecond)
 		}
 		if n := count(); n != c.want {
-			t.Errorf("room %d: %d blocks read ahead, want %d (with room, the footer's %d and at most 4 more)", c.room, n, c.want, footer)
+			t.Errorf("room %d: %d blocks read ahead, want %d including the footer", c.room, n, c.want)
 		}
 		stop()
 		p.Close()
+	}
+}
+
+func TestFooterBudget(t *testing.T) {
+	local := testFile(t, 16, 16)
+	data, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len(data))
+	var scan Scan
+	for i := range 300 {
+		scan.Files = append(scan.Files, File{Path: fmt.Sprintf("s3://b/%d.parquet", i), Size: size})
+	}
+	saved := minAhead
+	minAhead = 0
+	defer func() { minAhead = saved }()
+	for _, tc := range []struct {
+		name   string
+		mode   tracking
+		budget int64
+		want   int64
+	}{
+		{"bounded", bounded, 4 * size, 4},
+		{"access times", byAccessTime, 4 * size, 4},
+		{"opens", byOpens, 4 * size, 4},
+		{"one footer", bounded, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			p, err := New(Options{Dir: dir, Concurrency: 2, Room: func() int64 { return tc.budget * roomShare },
+				Open: func(context.Context, string) (Object, error) {
+					f, err := os.Open(local)
+					return &localObject{File: f, etag: "v1"}, err
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			withTracking(t, p, tc.mode)
+			// A hit must give back its reservation. Leave the first file
+			// cold when only the first footer can fit.
+			last := tc.want - 1
+			if tc.budget >= size {
+				path := scan.Files[0].Path
+				if err := writeBlock(filepath.Join(dir, BlockName(path, 0, size)), path, "v1", data); err != nil {
+					t.Fatal(err)
+				}
+				last++
+			}
+			stop := p.Start(t.Context(), []Scan{scan})
+			waitFor(t, "all footers within budget", func() bool {
+				return p.alreadyRead(scan.Files[last].Path + "\x00" + readColumns(scan))
+			})
+			time.Sleep(2 * checkReads)
+			stop()
+			if got := testutil.ToFloat64(p.fetched); got != float64(tc.want*size) {
+				t.Errorf("fetched %v bytes for 300 footers, want %d", got, tc.want*size)
+			}
+		})
+	}
+}
+
+func TestFirstFooterSpansReads(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	local := filepath.Join(t.TempDir(), "large-footer.parquet")
+	if _, err := db.Exec(fmt.Sprintf("COPY (SELECT 1) TO '%s' (FORMAT parquet, KV_METADATA {note: '%s'})",
+		local, strings.Repeat("x", 2*footerGuess))); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(Options{Dir: t.TempDir(), Concurrency: 2, BlockSize: 4096, Room: func() int64 { return roomShare },
+		Open: func(context.Context, string) (Object, error) {
+			f, err := os.Open(local)
+			return &localObject{File: f, etag: "v1"}, err
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	withTracking(t, p, bounded)
+	scan := Scan{Files: []File{{Path: local, Size: st.Size()}}}
+	stop := p.Start(t.Context(), []Scan{scan})
+	waitFor(t, "the entire first footer", func() bool { return p.alreadyRead(local + "\x00" + readColumns(scan)) })
+	stop()
+	if got := testutil.ToFloat64(p.fetched); got != float64(st.Size()) || testutil.ToFloat64(p.present) != 0 {
+		t.Errorf("fetched %v bytes, want every block of the %d-byte file exactly once", got, st.Size())
 	}
 }
 
@@ -499,7 +594,8 @@ func TestCacheHTTPFSReadsBlocks(t *testing.T) {
 	}
 	defer p.Close()
 	stop := p.Start(context.Background(), []Scan{{Files: []File{{Path: path, Size: st.Size()}}, FieldIDs: []int32{1}}})
-	want := expectedBlocks(st.Size(), DefaultBlockSize, append(chunkRanges(t, local, "id"), [2]int64{st.Size() - footerGuess, st.Size()}))
+	chunks := chunkRanges(t, local, "id")
+	want := expectedBlocks(st.Size(), DefaultBlockSize, append(chunks, [2]int64{st.Size() - footerGuess, st.Size()}))
 	waitFor(t, "the blocks", func() bool { return len(blockFiles(t, dir, path, etag)) >= len(want) })
 	stop()
 
@@ -525,12 +621,13 @@ func TestCacheHTTPFSReadsBlocks(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	// Where file events tell reads (Linux), they show each block DuckDB
-	// reads, as a file system mounted noatime needs (see openWatch).
+	// DuckDB needs the column and the trailer. Our initial footer guess
+	// may include an extra block that neither DuckDB nor we open on disk.
+	needed := expectedBlocks(st.Size(), DefaultBlockSize, append(chunks, [2]int64{st.Size() - 8, st.Size()}))
 	watch, werr := newOpenWatch(dir)
 	if werr == nil {
 		defer watch.close()
-		for _, b := range blockFiles(t, dir, path, etag) {
+		for _, b := range needed {
 			off, length, _ := strings.Cut(b, "+")
 			o, _ := strconv.ParseInt(off, 10, 64)
 			l, _ := strconv.ParseInt(length, 10, 64)
@@ -545,7 +642,7 @@ func TestCacheHTTPFSReadsBlocks(t *testing.T) {
 		t.Errorf("DuckDB made %d GET requests for blocks the prefetcher had read ahead", g)
 	}
 	if werr == nil {
-		for _, b := range blockFiles(t, dir, path, etag) {
+		for _, b := range needed {
 			off, length, _ := strings.Cut(b, "+")
 			o, _ := strconv.ParseInt(off, 10, 64)
 			l, _ := strconv.ParseInt(length, 10, 64)
@@ -558,7 +655,7 @@ func TestCacheHTTPFSReadsBlocks(t *testing.T) {
 	// too, though cache_httpfs sets a block's access and modification
 	// times both to the time it reads it.
 	if atime, _ := probe(dir); atime {
-		for _, b := range blockFiles(t, dir, path, etag) {
+		for _, b := range needed {
 			off, length, _ := strings.Cut(b, "+")
 			o, _ := strconv.ParseInt(off, 10, 64)
 			l, _ := strconv.ParseInt(length, 10, 64)
@@ -625,6 +722,78 @@ func TestFetchCanceled(t *testing.T) {
 	}
 }
 
+type rangeObject func([]byte, int64) (int, error)
+
+func (r rangeObject) ReadAt(p []byte, off int64) (int, error) { return r(p, off) }
+func (rangeObject) ETag() string                              { return "v1" }
+func (rangeObject) Close() error                              { return nil }
+
+// footerStatement lets tests exercise a footer read with the real workers.
+func footerStatement(t *testing.T, r rangeObject) *statement {
+	t.Helper()
+	p, err := New(Options{Dir: t.TempDir(), Concurrency: 2, Open: func(context.Context, string) (Object, error) {
+		return r, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	t.Cleanup(p.Start(t.Context(), nil))
+	return p.active[0]
+}
+
+func TestOversizedFooter(t *testing.T) {
+	const size = 5 << 30
+	var reads atomic.Int64
+	s := footerStatement(t, func(buf []byte, off int64) (int, error) {
+		reads.Add(1)
+		if off != size-DefaultBlockSize {
+			return 0, fmt.Errorf("unexpected read at %d", off)
+		}
+		binary.LittleEndian.PutUint32(buf[len(buf)-8:], MaxFooterBytes+1)
+		copy(buf[len(buf)-4:], "PAR1")
+		return len(buf), io.EOF
+	})
+	f := &openFile{File: File{Path: "s3://b/large.parquet", Size: size}}
+	if _, _, err := s.columnRanges(f, nil, false); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized footer: %v", err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("made %d range reads, want only the tail", n)
+	}
+}
+
+func TestShortFinalBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    int
+		err  error
+	}{
+		{"empty", 0, io.EOF},
+		{"partial", 7, io.EOF},
+		{"short without error", 7, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := footerStatement(t, func(buf []byte, off int64) (int, error) { return tc.n, tc.err })
+			f := &openFile{File: File{Path: "s3://b/short.parquet", Size: 16}}
+			path := filepath.Join(s.p.opts.Dir, BlockName(f.Path, 0, f.Size))
+			if _, err := s.readThroughCache(f, 0, f.Size); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("cold read: %v", err)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("short block published: %v", err)
+			}
+			// A truncated cache hit forces the direct range read.
+			if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.readThroughCache(f, 0, f.Size); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("fallback read: %v", err)
+			}
+		})
+	}
+}
+
 // blockingObject coordinates an in-flight ReadAt with stop()/Close() to prove
 // stop() waits for in-flight work() pops before finish() closes open objects.
 type blockingObject struct {
@@ -660,7 +829,8 @@ func (o *blockingObject) Close() error {
 	return o.File.Close()
 }
 
-func TestStopWaitsForInFlightFetchAndClearsQueue(t *testing.T) {
+func blockedStatement(t *testing.T, ctx context.Context) (*statement, *blockingObject, func(), func()) {
+	t.Helper()
 	local := testFile(t, 2000, 1000)
 	st, err := os.Stat(local)
 	if err != nil {
@@ -687,19 +857,32 @@ func TestStopWaitsForInFlightFetchAndClearsQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
+	t.Cleanup(p.Close)
 
-	stop := p.Start(context.Background(), []Scan{{
+	stop := p.Start(ctx, []Scan{{
 		Files: []File{{Path: "s3://b/t/data.parquet", Size: st.Size()}},
 		Whole: true,
 	}})
+	t.Cleanup(stop)
+	release := sync.OnceFunc(func() { close(obj.releaseRead) })
+	t.Cleanup(release)
 
 	select {
 	case <-obj.inRead:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for in-flight ReadAt")
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.active[0]
+	if len(s.queue) == 0 {
+		t.Fatal("expected queued blocks behind the blocked read")
+	}
+	return s, obj, release, stop
+}
 
+func TestStopWaitsForInFlightFetchAndClearsQueue(t *testing.T) {
+	s, obj, release, stop := blockedStatement(t, t.Context())
 	stopped := make(chan struct{})
 	go func() {
 		stop()
@@ -719,11 +902,17 @@ func TestStopWaitsForInFlightFetchAndClearsQueue(t *testing.T) {
 		t.Fatal("finish() closed object while fetch ReadAt was still in flight")
 	}
 
-	close(obj.releaseRead)
+	release()
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("stop() did not return after ReadAt completed")
+	}
+	if s.files != nil || s.queue != nil {
+		t.Error("stopped statement still holds files or queued blocks")
+	}
+	if active := s.p.active; len(active) != 0 || cap(active) > 0 && active[:cap(active)][0] != nil {
+		t.Error("active list retained the stopped statement")
 	}
 
 	obj.mu.Lock()
@@ -733,5 +922,106 @@ func TestStopWaitsForInFlightFetchAndClearsQueue(t *testing.T) {
 	}
 	if !obj.closed {
 		t.Error("finish() did not close object after in-flight fetch completed")
+	}
+}
+
+func TestHoldDrainsQueuedAndInFlight(t *testing.T) {
+	ctx, join := TaskContext(t.Context())
+	s, obj, release, _ := blockedStatement(t, ctx)
+	p := s.p
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Hold(func() error {
+			select {
+			case <-s.done:
+			default:
+				return errors.New("purge began before the statement joined")
+			}
+			if !obj.closed || s.queue != nil || s.files != nil {
+				return errors.New("purge began before cleanup")
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-s.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Hold did not cancel the blocked read")
+	}
+	select {
+	case <-done:
+		t.Fatal("Hold returned with a read in flight")
+	default:
+	}
+	// The task owner can stop the statement concurrently with Hold.
+	stopped := make(chan struct{})
+	go func() {
+		join()
+		close(stopped)
+	}()
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-stopped
+	if entries, err := os.ReadDir(p.opts.Dir); err != nil || len(entries) != 0 {
+		t.Fatalf("canceled reads left cache entries %v, %v", entries, err)
+	}
+}
+
+// Pause Start as it derives its context, before the statement registers.
+type pausedContext struct {
+	context.Context
+	pause func()
+}
+
+func (c pausedContext) Done() <-chan struct{} {
+	c.pause()
+	return c.Context.Done()
+}
+
+func TestStartAcrossHoldOrAlreadyCanceled(t *testing.T) {
+	var opens atomic.Int64
+	p, err := New(Options{Dir: t.TempDir(), Concurrency: 1, Open: func(context.Context, string) (Object, error) {
+		opens.Add(1)
+		return nil, errors.New("unexpected open")
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	scans := []Scan{{Files: []File{{Path: "s3://b/purged.parquet", Size: 1024}}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	stop := p.Start(ctx, scans)
+	defer stop()
+	p.mu.Lock()
+	if len(p.active) != 0 {
+		t.Error("registered a statement after its context was canceled")
+	}
+	p.mu.Unlock()
+	paused, resume := make(chan struct{}), make(chan struct{})
+	before := make(chan func(), 1)
+	go func() {
+		before <- p.Start(pausedContext{context.Background(), sync.OnceFunc(func() {
+			close(paused)
+			<-resume
+		})}, scans)
+	}()
+	<-paused
+	var during func()
+	if err := p.Hold(func() error {
+		during = p.Start(t.Context(), scans)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer during()
+	close(resume)
+	defer (<-before)()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.active) != 0 || opens.Load() != 0 {
+		t.Fatalf("admitted stale statements: %d active, %d opens", len(p.active), opens.Load())
 	}
 }

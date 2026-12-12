@@ -76,7 +76,7 @@ func TestTranslate(t *testing.T) {
 		{`SELECT REGEXP_SUBSTR(s, '[0-9]+', 1, 2) AS r, REGEXP_LIKE(s, 'a.*', 'i') AS l FROM t`,
 			`SELECT regexp_extract_all(s, '[0-9]+', 0)[CAST(2 AS BIGINT)] AS "R", regexp_full_match(s, '(?i)a.*') AS "L" FROM t`},
 		{`SELECT * FROM t WHERE SEARCH((s, u), terms)`,
-			`SELECT * FROM t WHERE list_has_any(sf_search_tokens(coalesce(CAST(s AS VARCHAR), '') || ' ' || coalesce(CAST(u AS VARCHAR), '')), sf_search_tokens(terms))`},
+			`SELECT * FROM t WHERE list_transform([sf_search_tokens(terms)], lambda _sf_terms: (list_has_any(sf_search_tokens(CAST(s AS VARCHAR)), _sf_terms) OR list_has_any(sf_search_tokens(CAST(u AS VARCHAR)), _sf_terms)))[1]`},
 		{`SELECT * FROM t WHERE s RLIKE 'b+' AND s NOT RLIKE 'c'`, `SELECT * FROM t WHERE s SIMILAR TO 'b+' AND s NOT SIMILAR TO 'c'`},
 		{`SELECT * FROM t WHERE s ILIKE ANY ('a%', 'b%')`, `SELECT * FROM t WHERE (s ILIKE 'a%' OR s ILIKE 'b%')`},
 		{`SELECT * FROM t WHERE s LIKE ANY ('%a%', '%b%')`, `SELECT * FROM t WHERE (s LIKE '%a%' OR s LIKE '%b%')`},

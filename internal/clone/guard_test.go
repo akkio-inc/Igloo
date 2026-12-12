@@ -383,6 +383,7 @@ func TestNestedNamespaceShareIdentifiers(t *testing.T) {
 		t.Fatalf("Readers: %v, want [org.dev.events]", names)
 	}
 
+	store.Rebuilt() // The store has the only clone.
 	// Pass.Delete without Saw(clone) hits Pass.sharer's fallback LoadTable(shareIdent(sh)).
 	pass := g.Begin()
 	pass.Saw(ctx, src)

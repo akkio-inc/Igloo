@@ -56,6 +56,21 @@ were removed; the code is otherwise unchanged except for these patches:
   of such statements, through `createScalarFuncIn` (`scalar_udf.go`), which is
   `createScalarFunc` with the connection's context store passed in rather
   than taken from a `*sql.Conn`.
+- `context.go`, `connection.go`, `statement.go`, `igloo_stream.go` and
+  `appender.go` route cancellation through `Conn.Interrupt` so a delayed
+  interrupt cannot use a disconnected native handle. Queries and streaming
+  rows share one interrupt loop. Queries and appender flushes defer stopping
+  and joining their interrupt goroutine so it also exits on panic.
+- `statement.go` and `errors.go` return `errActiveRows` when a caller tries
+  to execute or close a statement with open rows. The original rows remain
+  readable, and closing them makes the statement available again.
+  `igloo_safety_test.go` covers these conflicts, panic cleanup and
+  cancellation racing with connection close.
+- `igloo_portal.go`, `rows.go` and `igloo_guard.go` let a caller take
+  ownership of a materialized result with `Stmt.QueryDetachedContext`.
+  Each result retains its native call guard and can be fetched independently
+  after the original statement runs again or closes. `igloo_safety_test.go`
+  exercises two simultaneous results from one statement.
 - `rows.go`, `igloo_stream.go`, `igloo_rowchunk.go`: `rows.closed` makes
   `Close` idempotent, clears `closeChunk`, advances `rowCount` to `chunk.size`,
   and returns `io.EOF` from `advance`, `Next`, `NextChunk` (and `streamRows`

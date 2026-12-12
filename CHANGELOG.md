@@ -9,6 +9,115 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.21] - 2026-12-12
+
+### Changed
+
+- Google Cloud Autopilot deployments default to the 10 GiB general-purpose
+  boot-disk ephemeral-storage limit (with larger capacities available via Local
+  SSD machine families), and both Google Cloud and Azure modules require TLS
+  certificates whenever the SQL endpoint is exposed publicly.
+- In-memory query and login audit history uses a fixed-capacity circular
+  buffer instead of copying the full slice on every write after reaching the
+  10,000-entry limit.
+- Updated the README, documentation pages, deployment guides, and
+  disk-inclusive scale-100 benchmark summaries to match the current release.
+
+### Fixed
+
+- Prepared statements rebind whenever `search_path` or session settings
+  change, preventing queries and updates from targeting the previous schema.
+- Row-limited (`MaxRows`) portals run with independent execution state and
+  panic-safe native interrupt teardown, so overlapping portals no longer crash
+  or leave native DuckDB interrupt loops running after disconnect.
+- Extended-protocol `Parse` rejects multi-statement SQL before execution,
+  implicit transaction boundaries hold across `Sync` and trailing script
+  statements, pre-execution errors mark active transactions failed (`25P02`)
+  including on resumed portals, transaction-scoped portals close on rollback,
+  and early portal closure no longer aborts an active transaction.
+- Fixed the deadlock between catalog locking and workload admission, fixed
+  suspended portals blocking their own connection, revalidated cached prepared
+  statements, excluded quoted volatile functions from the result cache,
+  preserved string literals during compatibility rewrites and multiline escape
+  strings, returned rows for `RETURNING ... AS "Count"` and
+  `MERGE ... RETURNING`, cleared SQL-prepared statements on `DISCARD ALL` and
+  `DEALLOCATE ALL`, and unified graceful shutdown across listeners, active
+  commands, background memory balancing, and engine teardown.
+- Distributed writes recheck the erasure ledger before every commit retry and
+  verify Parquet footers on every declared worker file.
+- Distributed query planning handles `OFFSET` without `LIMIT`, conditional
+  `NULL` grouping keys, `EXISTS (SELECT count(*))`, named `struct_pack`
+  arguments, `UNION` branch type promotion, reference-level column aliases,
+  `DISTINCT ON` ordering, explicit `COLLATE` expressions, generated column-name
+  collisions, mixed-writer UUID bucketing, reordered partition specifications,
+  and volatile join predicates without diverging from single-machine results.
+- Distributed execution adds transfer watchdogs for stalled worker result
+  streams, synchronizes shuffle repair and local-exchange sweeps, isolates
+  per-process scratch directories, caps Parquet footer allocations, fences
+  ID-domain assignment leases with monotonic tokens, and publishes activity
+  counts and timestamps atomically.
+- Maintenance fails closed on physical deletion when in-memory clone discovery
+  is incomplete, and snapshot expiration preserves recent unpublished and
+  rolled-back snapshots while respecting shorter branch-specific retention.
+- Privacy erasure rebuilds dependent materialized views in topological order
+  with upstream snapshot checks, serializes rebuilds against concurrent view
+  replacements, rejects indirect historical `AT (VERSION => ...)` reads,
+  handles uppercase and extensionless Parquet orphans, propagates tagged fields
+  across independently tagged clones, and guards Azure uncommitted-upload
+  cleanup with blob version conditions.
+- Iceberg equality deletes honor Arrow null bitmaps and integer widening by
+  field ID; position deletes honor planned sequence ranges and exact storage
+  keys; decimal partition serialization sign-extends negative values; and
+  Parquet reader initialization closes open handles on error.
+- `CREATE OR REPLACE TABLE` preserves competing tables on a failed final
+  rename; incremental refresh matches full canonical paths and preserves
+  `UNION ALL` output types; concurrent view replacements publish only after
+  local installation; scheduled tasks and alerts check definition generations,
+  update target-lag schedules atomically, and preserve inline `USING CRON`
+  time zones.
+- Multi-row Flight SQL prepared writes run atomically in one transaction,
+  prepared executions use immutable tickets, stream cancellation unblocks
+  stalled sends, and failed transport writes release Arrow record batches.
+- Delta Sharing propagates provider revisions across replicas, retries expired
+  links outside the proxy lock to prevent deadlocks, limits `Prepare` refreshes
+  to actual table references, and retries failed view drops.
+- SCIM user profile patches and concurrent last-administrator deactivations
+  serialize safely; clean-room run finalization retries idempotently;
+  notification delivery history records eventual outcomes through callbacks
+  drained on shutdown; Iceberg REST table creation recovers cleanly if
+  credential vending fails after commit; and console downloads reject quoted
+  temporary catalogs.
+- Native `rb` division preserves full 128-bit `DECIMAL(38,0)` precision and
+  exact large integer quotients; Snowflake `SEARCH` evaluates multi-column
+  predicates per column with Snowflake's default delimiters, `OBJECT_INSERT`
+  honors its update flag and replaces nested values cleanly, recursive
+  `FLATTEN` resolves punctuated keys by node ID, `FLATTEN(ARRAY_CONSTRUCT(...))`
+  evaluates inputs once, and `ARRAY_CONTAINS` matches SQL `NULL` elements.
+- PostgreSQL federation `COPY` cancellation stays interruptible before and
+  after `CopyDone`, Snowflake federation reports ordinary errors instead of
+  misclassifying them as timeouts, Iceberg OAuth token renewal checks
+  credential generations, and connection refresh synchronizes with background
+  sync.
+- Forecasting and ML validate TimesFM and Chronos-2 dimensions and missing
+  transformer weights, prevent infinite loops in `AUC` on `NaN` scores,
+  preserve exact `BIGINT` and `DECIMAL` series and class IDs, step month-end
+  calendars accurately, return zero anomaly score for exact constant-forecast
+  matches, unmap retired model weights, support linear XGBoost evaluation, and
+  time out stalled model downloads.
+- Migration reports redact table-function arguments, truncated SQL, and
+  numeric headings; resolve CTEs and aliases lexically; handle
+  self-referencing table rebuilds, zero comparison budgets, JSON `null` and
+  exact decimals, fast duplicate-float comparisons, capped replay memory,
+  partial Snowflake attribution, and Databricks Pro pricing.
+- Benchmarks pair each run's timing with its own worker count, preserve exact
+  integer fingerprints, fall back on missing worker metrics, and match exact
+  Snowflake warehouse names; Helm checks compute-pool and ServiceAccount name
+  collisions across all rendering paths; Azure outputs the chart's actual
+  service name for custom releases; Compose bucket initialization fails when
+  bucket creation fails; end-to-end test scripts isolate stacks, ports, and
+  image tags by run ownership; and release notes emit a working bundled Helm
+  install command.
+
 ## [1.0.0-rc.20] - 2026-12-07
 
 ### Fixed

@@ -187,7 +187,7 @@ func (rt *Runtime) Begin(ctx context.Context, o StatementOptions) (*Statement, e
 	if len(bindings) == 0 {
 		return nil, ErrOff
 	}
-	s := &Statement{rt: rt, ctx: ctx, opts: o, epoch: epoch, flights: map[string]*flight{}, byModel: map[string]*ModelSpend{}}
+	s := &Statement{rt: rt, ctx: ctx, opts: o, epoch: epoch, flights: map[flightKey]*flight{}, byModel: map[string]*ModelSpend{}}
 	for _, name := range slices.Sorted(maps.Keys(bindings)) {
 		b := bindings[name]
 		if b.in.Enabled && (o.Admin || mayUse(usage, name, o.User, o.Roles)) {

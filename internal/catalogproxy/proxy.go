@@ -789,8 +789,10 @@ func (p *Proxy) landed(ctx context.Context, c *commit, header http.Header) (*res
 			Metadata         json.RawMessage `json:"metadata"`
 		}
 		var meta struct {
+			UUID      string `json:"table-uuid"`
 			Snapshots []struct {
-				ID int64 `json:"snapshot-id"`
+				ID           int64  `json:"snapshot-id"`
+				ManifestList string `json:"manifest-list"`
 			} `json:"snapshots"`
 		}
 		if err := json.Unmarshal(res.body, &load); err != nil {
@@ -799,12 +801,16 @@ func (p *Proxy) landed(ctx context.Context, c *commit, header http.Header) (*res
 		if err := json.Unmarshal(load.Metadata, &meta); err != nil {
 			return nil, fmt.Errorf("loading table %s: %w", t.path, err)
 		}
-		ids := map[int64]bool{}
+		if t.uuid != "" && !strings.EqualFold(t.uuid, meta.UUID) {
+			missing += len(t.snapshots)
+			continue
+		}
+		ids := map[int64]string{}
 		for _, s := range meta.Snapshots {
-			ids[s.ID] = true
+			ids[s.ID] = s.ManifestList
 		}
 		for _, s := range t.snapshots {
-			if ids[s.id] {
+			if loc, ok := ids[s.id]; ok && (s.manifestList == "" || loc == s.manifestList) {
 				found++
 			} else {
 				missing++
@@ -897,6 +903,8 @@ type tableCommit struct {
 	creates bool
 	// newUUID is set for a commit that assigns the table a UUID.
 	newUUID bool
+	// uuid is the table identity asserted or assigned by the commit.
+	uuid string
 	// location is the table's location if the commit sets it.
 	location  string
 	snapshots []snapshot
@@ -926,9 +934,11 @@ func parseCommit(rest string, body []byte) *commit {
 		} `json:"identifier"`
 		Requirements []struct {
 			Type string `json:"type"`
+			UUID string `json:"uuid"`
 		} `json:"requirements"`
 		Updates []struct {
 			Action   string `json:"action"`
+			UUID     string `json:"uuid"`
 			Location string `json:"location"`
 			Snapshot *struct {
 				ID           int64             `json:"snapshot-id"`
@@ -969,6 +979,9 @@ func parseCommit(rest string, body []byte) *commit {
 		}
 		for _, r := range ch.Requirements {
 			t.creates = t.creates || r.Type == "assert-create"
+			if r.Type == "assert-table-uuid" {
+				t.uuid = r.UUID
+			}
 		}
 		for _, u := range ch.Updates {
 			switch u.Action {
@@ -982,6 +995,7 @@ func parseCommit(rest string, body []byte) *commit {
 				}
 			case "assign-uuid":
 				t.newUUID = true
+				t.uuid = u.UUID
 			case "set-location":
 				t.location = u.Location
 			}

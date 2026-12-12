@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	wire "github.com/jeroenrinzema/psql-wire"
 	"github.com/jeroenrinzema/psql-wire/codes"
@@ -26,32 +25,23 @@ import (
 
 // parseScript returns the statements of a simple query that holds several.
 func (s *Server) parseScript(sess *session, parts []sqllex.Statement) wire.PreparedStatements {
-	implicit := !sess.inTx && !slices.ContainsFunc(parts, func(p sqllex.Statement) bool {
-		return transactionChange(p.Text) != 0
-	})
 	stmts := make(wire.PreparedStatements, len(parts))
 	for i, part := range parts {
 		stmts[i] = wire.NewStatement(func(ctx context.Context, w wire.DataWriter, _ []wire.Parameter) error {
-			if implicit && i == 0 {
-				if err := sess.exec(ctx, "BEGIN"); err != nil {
-					return pgError(err)
+			last := i == len(parts)-1
+			// COMMIT and ROLLBACK end just their group. Start afresh for
+			// the next group, including one after an explicit block.
+			if !last && !sess.inTx && transactionChange(part.Text) == 0 {
+				if err := s.beginImplicit(ctx, sess); err != nil {
+					return err
 				}
-				sess.inTx, sess.txFailed, sess.savepoints, sess.changes = true, false, nil, 0
 			}
 			err := s.runScriptStatement(ctx, part.Text, w)
-			if !implicit || err == nil && i < len(parts)-1 {
-				return err
+			if sess.implicit && (last || err != nil) {
+				if end := sess.endTransaction(ctx, err == nil && !sess.txFailed); end != nil {
+					return errors.Join(err, pgError(end))
+				}
 			}
-			end := "COMMIT"
-			if err != nil || sess.txFailed {
-				end = "ROLLBACK"
-			}
-			if eerr := sess.exec(context.WithoutCancel(ctx), end); eerr != nil && err == nil {
-				err = pgError(eerr)
-			}
-			sess.inTx, sess.txFailed, sess.savepoints, sess.changes = false, false, nil, 0
-			sess.txTables.clear()
-			sess.closeCursors(ctx, false)
 			return err
 		})
 	}

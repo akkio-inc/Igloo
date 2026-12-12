@@ -345,13 +345,13 @@ run "defaults" {
       yamldecode(helm_release.igloo[0].values[0]).replicaCount == 2 &&
       yamldecode(helm_release.igloo[0].values[0]).resources.requests.cpu == "2" &&
       yamldecode(helm_release.igloo[0].values[0]).resources.requests.memory == "8Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "101Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "101Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "50Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).cacheVolume.sizeLimit == "50Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "10Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "10Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "5Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).cacheVolume.sizeLimit == "4Gi" &&
       kubernetes_namespace_v1.igloo.metadata[0].labels["pod-security.kubernetes.io/enforce"] == "restricted"
     )
-    error_message = "Default sizing is 2 replicas of 2 CPU / 8Gi with 50Gi spill, 50Gi cache, 101Gi ephemeral storage and restricted PSA."
+    error_message = "Default sizing is 2 replicas of 2 CPU / 8Gi with 5Gi spill, 4Gi cache, 10Gi ephemeral storage and restricted PSA."
   }
 
   assert {
@@ -388,11 +388,13 @@ run "expose_sql" {
 
   variables {
     expose_sql        = true
+    tls_certificate   = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    tls_private_key   = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
     sql_allowed_cidrs = ["203.0.113.0/24", "198.51.100.7/32"]
   }
 
   assert {
-    condition     = yamldecode(helm_release.igloo[0].values[0]).service.type == "LoadBalancer"
+    condition     = yamldecode(helm_release.igloo[0].values[0]).service.type == "LoadBalancer" && yamldecode(helm_release.igloo[0].values[0]).tls.existingSecret != ""
     error_message = "expose_sql must create a LoadBalancer Service."
   }
 
@@ -504,10 +506,10 @@ run "workers_on_spot_with_on_demand_fallback" {
     condition = (
       yamldecode(helm_release.igloo[0].values[0]).workers.resources.requests.cpu == "14" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.resources.limits.memory == "54Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).workers.resources.requests["ephemeral-storage"] == "109Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).workers.resources.limits["ephemeral-storage"] == "109Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).workers.duckdb.spillVolume.sizeLimit == "80Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).workers.cacheVolume.sizeLimit == "28Gi"
+      yamldecode(helm_release.igloo[0].values[0]).workers.resources.requests["ephemeral-storage"] == "10Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).workers.resources.limits["ephemeral-storage"] == "10Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).workers.duckdb.spillVolume.sizeLimit == "5Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).workers.cacheVolume.sizeLimit == "4Gi"
     )
     error_message = "Worker pods must request ephemeral storage for spill, read cache and /tmp, which Autopilot caps their volumes at."
   }
@@ -609,6 +611,8 @@ run "large_worker" {
       yamldecode(helm_release.igloo[0].values[0]).workers.large.instanceType == "n4-highmem-64" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.resources.requests.cpu == "57" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.resources.limits.memory == "435Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).workers.large.resources.requests["ephemeral-storage"] == "10Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).workers.large.resources.limits["ephemeral-storage"] == "10Gi" &&
       yamldecode(helm_release.igloo[0].values[0]).workers.large.nodeSelector == { "cloud.google.com/compute-class" = "igloo-large-worker" } &&
       length(yamldecode(helm_release.igloo[0].values[0]).workers.large.tolerations) == 1
     )
@@ -639,6 +643,7 @@ run "spill_on_local_ssd" {
 
   variables {
     local_ssd_machine_family = "c3"
+    node_selector            = { "cloud.google.com/gke-ephemeral-storage-local-ssd" = "false" }
     spill_size               = "200Gi"
     spot                     = true
   }
@@ -654,10 +659,10 @@ run "spill_on_local_ssd" {
 
   assert {
     condition = (
-      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "251Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "251Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).resources.requests["ephemeral-storage"] == "205Gi" &&
+      yamldecode(helm_release.igloo[0].values[0]).resources.limits["ephemeral-storage"] == "205Gi" &&
       yamldecode(helm_release.igloo[0].values[0]).duckdb.spillVolume.sizeLimit == "200Gi" &&
-      yamldecode(helm_release.igloo[0].values[0]).cacheVolume.sizeLimit == "50Gi"
+      yamldecode(helm_release.igloo[0].values[0]).cacheVolume.sizeLimit == "4Gi"
     )
     error_message = "Ephemeral storage must equal spill_size + igloo_cache_size + 1Gi."
   }

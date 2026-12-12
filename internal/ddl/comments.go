@@ -73,7 +73,15 @@ func (m *Manager) setViewColumnComment(ctx context.Context, t CommentTarget) err
 		return err
 	}
 	if v, ok, err := m.cat.LoadDuckDBView(ctx, t.Schema, t.Name); err == nil && ok {
-		m.views[keyOf(t.Schema, t.Name)] = v
+		k := keyOf(t.Schema, t.Name)
+		installed := m.views[k]
+		if m.failed[k] != nil {
+			installed = catalog.View{}
+		}
+		if !sameView(installed, v) {
+			defer m.gen.Add(1)
+		}
+		return m.reconcileView(ctx, m.conn, installed, v)
 	}
 	return nil
 }

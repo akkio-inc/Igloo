@@ -1,10 +1,12 @@
 package tsfm
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/akkio-inc/igloo/internal/modelpack"
@@ -62,6 +64,163 @@ func testModel(t *testing.T, dir, arch string) *modelpack.Model {
 	return &modelpack.Model{Manifest: modelpack.Manifest{Name: "tiny-" + arch, Architecture: arch, Kind: modelpack.KindForecast}, Dir: dir}
 }
 
+// tinyCopy allows edits without touching the reference model.
+func tinyCopy(t *testing.T, arch string) *modelpack.Model {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join("testdata", "tiny", arch))); err != nil {
+		t.Fatal(err)
+	}
+	return testModel(t, dir, arch)
+}
+
+func writeConfig(t *testing.T, m *modelpack.Model, cfg any) {
+	t.Helper()
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.Path("config.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func editWeights(t *testing.T, m *modelpack.Model, edit func(map[string]modelpack.Tensor)) {
+	t.Helper()
+	b, err := m.ReadFile("model.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := modelpack.ParseTensors(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := make(map[string]modelpack.Tensor)
+	for _, name := range ts.Names() {
+		all[name], err = ts.Get(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit(all)
+	if err := modelpack.WriteTensors(m.Path("model.safetensors"), all); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInvalidBlockWeights(t *testing.T) {
+	for arch, name := range map[string]string{
+		"chronos-bolt": "decoder.block.0.layer.0.SelfAttention.q.weight",
+		"chronos-2":    "encoder.block.0.layer.0.self_attention.q.weight",
+		"timesfm-2.5":  "stacked_xf.0.attn.qkv_proj.weight",
+	} {
+		for _, defect := range []string{"missing", "shape"} {
+			t.Run(arch+"/"+defect, func(t *testing.T) {
+				m := tinyCopy(t, arch)
+				editWeights(t, m, func(all map[string]modelpack.Tensor) {
+					if defect == "missing" {
+						delete(all, name)
+					} else {
+						w := all[name]
+						w.Shape = []int{len(w.Data)}
+						all[name] = w
+					}
+				})
+				if _, err := architectures[arch](m); err == nil || !strings.Contains(err.Error(), name) {
+					t.Fatalf("expected an error naming %s, got %v", name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestTimesFMInvalidDimensions(t *testing.T) {
+	m := tinyCopy(t, "timesfm-2.5")
+	var valid timesfmConfig
+	if err := readConfig(m, &valid); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*timesfmConfig){
+		"extra head":            func(c *timesfmConfig) { c.NumHeads = 3 },
+		"missing head":          func(c *timesfmConfig) { c.NumHeads = 1 },
+		"odd head width":        func(c *timesfmConfig) { c.Hidden, c.HeadDim = 30, 15 },
+		"head product overflow": func(c *timesfmConfig) { c.NumHeads = math.MaxInt/16 + 3 },
+		"patch":                 func(c *timesfmConfig) { c.Patch = 0 },
+		"output":                func(c *timesfmConfig) { c.OutputPatch = 0 },
+		"negative output":       func(c *timesfmConfig) { c.OutputPatch = -c.Patch },
+		"partial patch":         func(c *timesfmConfig) { c.OutputPatch++ },
+		"context":               func(c *timesfmConfig) { c.ContextLimit = c.OutputPatch + c.Patch - 1 },
+		"layers":                func(c *timesfmConfig) { c.NumLayers = 0 },
+		"context overflow":      func(c *timesfmConfig) { c.ContextLimit = math.MaxInt },
+		"projection overflow":   func(c *timesfmConfig) { c.QuantileHorizon = math.MaxInt },
+		"intermediate overflow": func(c *timesfmConfig) { c.Intermediate = math.MaxInt },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := valid
+			change(&cfg)
+			writeConfig(t, m, cfg)
+			if _, err := loadTimesFM(m); err == nil || !strings.Contains(err.Error(), "config.json") {
+				t.Fatalf("expected a configuration error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestChronos2Continuation(t *testing.T) {
+	m := tinyCopy(t, "chronos-2")
+	x, err := loadChronos2(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := x.(*chronos2).cfg
+	defer x.(*chronos2).release()
+	window := cfg.Chronos.OutputPatchSize * cfg.Chronos.MaxOutputPatches
+	for _, horizon := range []int{window - 1, window, window + 1} {
+		f, err := x.Forecast([]float32{1, 2, 3}, horizon, Options{})
+		if err != nil || len(f.Point) != horizon || math.IsNaN(f.Point[horizon-1]) {
+			t.Fatalf("horizon %d: %v, %v", horizon, f.Point, err)
+		}
+	}
+	for i := range cfg.Chronos.Quantiles {
+		cfg.Chronos.Quantiles[i] += 0.001
+	}
+	writeConfig(t, m, cfg)
+	if _, err := loadChronos2(m); err == nil || !strings.Contains(err.Error(), "continuation") {
+		t.Fatalf("accepted quantiles without a continuation path: %v", err)
+	}
+	if qs := weightedQuantiles([]float32{0.5}, nil, nil); len(qs) != 0 {
+		t.Errorf("empty samples gave %v", qs)
+	}
+	if !isNaN32(interpolateQuantile(nil, nil, 0.5)) {
+		t.Error("empty interpolation gave a number")
+	}
+}
+
+type panickingModel struct{ Model }
+
+func (panickingModel) Forecast(series []float32, horizon int, opts Options) (Forecast, error) {
+	if series[0] == 0 {
+		panic("test inference panic")
+	}
+	return Forecast{Point: []float64{1}}, nil
+}
+
+func TestForecastAllRecovers(t *testing.T) {
+	before := active.Load()
+	series := make([][]float32, threads+1)
+	for i := range series {
+		series[i] = []float32{0}
+	}
+	series[threads][0] = 1
+	fs, err := ForecastAll(context.Background(), panickingModel{}, series, 1, Options{})
+	if err == nil || !strings.Contains(err.Error(), "test inference panic") || len(fs[threads].Point) != 1 {
+		t.Fatalf("forecast after panic: %v, %v", fs, err)
+	}
+	if got := active.Load(); got != before {
+		t.Errorf("active forecasts changed from %d to %d", before, got)
+	}
+}
+
 // close reports whether got is within tolerance of want.
 func closeTo(got, want, tol float64) bool {
 	return math.Abs(got-want) <= tol*math.Max(1, math.Abs(want))
@@ -106,6 +265,7 @@ func TestChronosBoltTiny(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.(*chronosBolt).release()
 	fx := readFixture(t, filepath.Join(dir, "expected.json"))
 	for _, c := range fx.Cases {
 		f, err := m.Forecast(c.series(), c.Horizon, Options{})
@@ -122,6 +282,7 @@ func TestChronos2Tiny(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.(*chronos2).release()
 	fx := readFixture(t, filepath.Join(dir, "expected.json"))
 	single := m.(*chronos2).cfg.Chronos.MaxOutputPatches * m.(*chronos2).cfg.Chronos.OutputPatchSize
 	for _, c := range fx.Cases {
@@ -140,6 +301,20 @@ func TestTimesFMTiny(t *testing.T) {
 		t.Fatal(err)
 	}
 	tf := m.(*timesfm)
+	defer tf.release()
+	t.Run("constant history", func(t *testing.T) {
+		series := make([]float32, 64)
+		for i := range series {
+			series[i] = 42
+		}
+		f, err := tf.Forecast(series, 1, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := f.CDF(42, 0); p != 0.5 {
+			t.Errorf("constant TimesFM forecast CDF(42) = %v, want 0.5", p)
+		}
+	})
 	fx := readFixture(t, filepath.Join(dir, "expected.json"))
 	for _, c := range fx.Cases {
 		flags := recommended

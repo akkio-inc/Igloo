@@ -25,6 +25,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	fsql "github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -131,6 +132,48 @@ func (s *Server) Shutdown(ctx context.Context) error {
 type service struct {
 	flight.FlightServer
 	s *Server
+}
+
+// DoGet owns SQL record delivery. Arrow Go v18.9.0 drains queued records
+// on error but misses the record whose write failed. Keep its adapter for
+// metadata and use the public Flight writer for our own execution tickets.
+func (svc *service) DoGet(ticket *flight.Ticket, stream flight.FlightService_DoGetServer) error {
+	handle, ok := ticketHandle(ticket.GetTicket())
+	if !ok {
+		return svc.FlightServer.DoGet(ticket, stream)
+	}
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	schema, chunks, err := sessionFrom(ctx).stream(ctx, handle)
+	if err != nil {
+		return err
+	}
+	return writeResult(stream, schema, chunks, cancel)
+}
+
+func writeResult(stream flight.DataStreamWriter, schema *arrow.Schema, chunks <-chan flight.StreamChunk, cancel context.CancelFunc) error {
+	defer func() {
+		cancel()
+		for chunk := range chunks {
+			if chunk.Data != nil {
+				chunk.Data.Release()
+			}
+		}
+	}()
+	writer := flight.NewRecordWriter(stream, ipc.WithSchema(schema))
+	for chunk := range chunks {
+		if chunk.Err != nil {
+			_ = writer.Close()
+			return chunk.Err
+		}
+		err := writer.WriteWithAppMetadata(chunk.Data, chunk.AppMetadata)
+		chunk.Data.Release()
+		if err != nil {
+			_ = writer.Close()
+			return err
+		}
+	}
+	return writer.Close()
 }
 
 // handshakeMethod is the one call a client makes before it has a session.

@@ -13,6 +13,26 @@ import overmemory
 
 
 class FingerprintTest(unittest.TestCase):
+    def test_generated_reference_records_fingerprint_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d, "ref.json")
+            args = types.SimpleNamespace(suite="tpcds", scale=1, data=d, out=path)
+            duckdb = mock.Mock(__version__="test")
+            duckdb.connect.return_value.execute.return_value.fetchall.return_value = []
+            with mock.patch.dict("sys.modules", duckdb=duckdb):
+                overmemory.cmd_reference(args)
+            self.assertEqual(overmemory.read_reference(path)["fingerprint_version"], 2)
+
+    def test_old_reference_rejected_before_database_work(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(overmemory, "igloo") as connect:
+            path = pathlib.Path(d, "ref.json")
+            for ref in ({}, {"fingerprint_version": 1}, {"fingerprint_version": 3}):
+                path.write_text(json.dumps(ref))
+                for command in (overmemory.cmd_load, overmemory.cmd_run):
+                    with self.assertRaisesRegex(SystemExit, "Regenerate.*overmemory.py reference"):
+                        command(types.SimpleNamespace(reference=path))
+            connect.assert_not_called()
+
     def test_order_and_number_types_do_not_matter(self):
         a = [(1, decimal.Decimal("2.50"), "x", datetime.date(1998, 9, 2)), (2, None, "y", None)]
         b = [(2, None, "y", None), (1.0, 2.5, "x", datetime.date(1998, 9, 2))]
@@ -21,6 +41,14 @@ class FingerprintTest(unittest.TestCase):
     def test_a_sum_in_another_order_matches_to_six_digits(self):
         self.assertEqual(overmemory.fingerprint([(0.1 + 0.2,)]), overmemory.fingerprint([(0.3,)]))
         self.assertNotEqual(overmemory.fingerprint([(1.0001,)]), overmemory.fingerprint([(1.0002,)]))
+
+    def test_large_counts_and_exact_cents(self):
+        for x, y in [(1000000, 1000001), (2**63, 2**63 + 1),
+                     (decimal.Decimal("12345678901234567890123456789.12"),
+                      decimal.Decimal("12345678901234567890123456789.13"))]:
+            self.assertNotEqual(overmemory.fingerprint([(x,)]), overmemory.fingerprint([(y,)]))
+        self.assertEqual(overmemory.fingerprint([(1000001,)]),
+                         overmemory.fingerprint([(decimal.Decimal("1000001.00"),)]))
 
     def test_rows_differ(self):
         self.assertNotEqual(overmemory.fingerprint([(1,), (1,)]), overmemory.fingerprint([(1,)]))

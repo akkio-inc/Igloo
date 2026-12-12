@@ -114,19 +114,23 @@ func scopeUpTo(entries []any, i int, scope map[string]*bool) map[string]*bool {
 // selectNode drops sel's own ORDER BY if its order does not matter, and
 // returns whether the order of the rows its FROM clause reads does.
 func (d *orderDrop) selectNode(sel node, matters bool) bool {
+	for _, m := range list(sel, "modifiers") {
+		mod := m.(node)
+		if str(mod["type"]) == "DISTINCT_MODIFIER" && len(list(mod, "distinct_on_targets")) > 0 {
+			// DISTINCT ON uses its own order to choose a row, or the
+			// input order if it has none, even when its reader reorders.
+			if !hasModifier(sel, "ORDER_MODIFIER") {
+				return true
+			}
+			matters = true
+		}
+	}
 	if !matters {
 		dropOrder(sel)
 	}
 	if orderedCallsIn(sel) || hasModifier(sel, "LIMIT_MODIFIER") && !hasModifier(sel, "ORDER_MODIFIER") ||
 		hasModifier(sel, "LIMIT_PERCENT_MODIFIER") && !hasModifier(sel, "ORDER_MODIFIER") {
 		return true
-	}
-	for _, m := range list(sel, "modifiers") {
-		mod := m.(node)
-		if str(mod["type"]) == "DISTINCT_MODIFIER" && len(list(mod, "distinct_on_targets")) > 0 && !hasModifier(sel, "ORDER_MODIFIER") {
-			// DISTINCT ON keeps each group's first row.
-			return true
-		}
 	}
 	switch {
 	case hasModifier(sel, "ORDER_MODIFIER"), hasModifier(sel, "DISTINCT_MODIFIER"),

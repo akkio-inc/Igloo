@@ -70,7 +70,7 @@ func (s *Server) sessionResetCommand(sess *session, text string) (wire.PreparedS
 				err = pgerror.WithCode(errors.New("DISCARD ALL cannot run inside a transaction block"), codes.ActiveSQLTransaction)
 				break
 			}
-			sess.closeCursors(ctx, true)
+			sess.closeCursors(ctx)
 			if err = sess.deallocateAll(ctx); err == nil {
 				err = s.resetSettings(ctx, sess)
 			}
@@ -196,10 +196,31 @@ func (s *Server) discardTemp(ctx context.Context, sess *session) error {
 func (sess *session) deallocateAll(ctx context.Context) error {
 	if c := sess.statements; c != nil {
 		for name := range c.names {
+			if sess.portals != nil {
+				stmt, err := c.Get(ctx, name)
+				if err != nil {
+					return err
+				}
+				if err := sess.portals.DeleteByStatement(ctx, stmt); err != nil {
+					return err
+				}
+			}
 			if err := c.Delete(ctx, name); err != nil {
 				return err
 			}
 		}
 	}
+	// SQL PREPARE lives in DuckDB. The local map tracks locking hints
+	// only and need not contain all the names on this connection.
+	names, err := queryStrings(ctx, sess, "SELECT name FROM system.main.duckdb_prepared_statements()")
+	if err != nil {
+		return pgError(err)
+	}
+	for _, name := range names {
+		if err := sess.exec(ctx, "DEALLOCATE "+quoteIdent(name)); err != nil {
+			return pgError(err)
+		}
+	}
+	sess.sqlPrepared = nil
 	return nil
 }

@@ -5,7 +5,7 @@ from unittest import mock
 
 from migrate import cli, compare, inventory, replay, statements, workload
 from migrate.igloo import Attempt, IglooTable
-from migrate.sources import Rerun
+from migrate.sources import Meter, Rerun, databricks, snowflake
 
 TABLES = [IglooTable("lake", "sales", "orders", "mirrored", rows=3), IglooTable("lake", "sales", "regions", "mirrored")]
 MAPPER = inventory.Mapper(TABLES, "lake", [])
@@ -38,7 +38,7 @@ class FakeIgloo:
     def conn(self, dialect=None):
         return FakeConn(self.setup)
 
-    def run(self, sql, how, *, search_path, dialect=None, max_rows, count_only=False, warnings=None):
+    def run(self, sql, how, *, search_path, dialect=None, max_rows, count_only=False, write=False, warnings=None):
         self.ran.append((how, sql, search_path, dialect, count_only))
         if any(w in sql for w in self.works) and "IFF(" not in sql:
             d = compare.digest([(i,) for i in range(self.rows)], ["n"])
@@ -98,6 +98,56 @@ class ReplayTest(unittest.TestCase):
         cov = inventory.coverage(s, MAPPER)
         result = replay.Result(s.id, "")
         return s, replay.replay(s, cov, igloo, st or settings(), result)
+
+    def test_scoped_table_bindings_and_explicit_mapping(self):
+        tables = TABLES + [IglooTable("lake", "sales", "mapped", "mirrored")]
+        mapper = inventory.Mapper(tables, "lake", [inventory.Rule.parse("shop.sales.orders=lake.sales.mapped", "lake")])
+        for sql, count in [
+            ("SELECT orders.id FROM orders WHERE EXISTS (WITH orders AS (SELECT 1 id) "
+             "SELECT orders.id FROM orders AS orders)", 2),
+            ("SELECT orders.id FROM orders WHERE id IN (WITH orders AS (SELECT 1 id) SELECT orders.id FROM orders)", 2),
+            ("SELECT * FROM (WITH orders AS (SELECT 1 id) SELECT * FROM orders) a "
+             "JOIN (SELECT * FROM orders) b ON a.id=b.id", 1),
+            ("SELECT * FROM orders o WHERE EXISTS (WITH orders AS (SELECT 1 id) "
+             "SELECT * FROM orders WHERE orders.id=o.id)", 1),
+            ("WITH orders AS (SELECT * FROM orders) SELECT * FROM orders", 1),
+            ("WITH a AS (SELECT * FROM orders), orders AS (SELECT * FROM a) SELECT * FROM orders", 1),
+        ]:
+            with self.subTest(sql=sql):
+                s = shape(sql)
+                self.assertEqual([r.key for r in s.reads], [("shop", "sales", "orders")])
+                self.assertEqual(inventory.coverage(s, inventory.Mapper([], "lake", [])).status, "no data")
+                igloo = FakeIgloo(works=("SELECT",))
+                replay.replay(s, inventory.coverage(s, mapper), igloo, settings(), replay.Result(s.id, ""))
+                rewritten = igloo.ran[0][1]
+                self.assertEqual(rewritten.count("lake.sales.mapped"), count, rewritten)
+                self.assertIn("FROM orders", rewritten)
+
+    def test_rebuild_reads_the_mirror_in_every_dialect(self):
+        for name in ("orders", "SHOP.SALES.orders"):
+            igloo = FakeIgloo(works=("nothing",))
+            s, r = self.run_one(f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM {name}", igloo,
+                                settings(replay_writes=True, native="snowflake"), source_type="CREATE_TABLE_AS_SELECT")
+            self.assertEqual(len(igloo.ran), 3, r.reason)
+            for _, sql, *_ in igloo.ran:
+                self.assertEqual(sql.count("igloo_migrate_scratch"), 1, sql)
+                self.assertTrue(sql.endswith("FROM " + ("orders" if name == "orders" else "lake.sales.orders")), sql)
+            self.assertIn("DROP TABLE IF EXISTS", igloo.setup[0])
+
+    def test_table_activity_once_per_shape_and_physical_table(self):
+        for sql, kind in [("UPDATE orders SET id=o.id FROM orders o", "UPDATE"),
+                          ("CREATE OR REPLACE TABLE orders AS SELECT * FROM orders a JOIN orders b ON a.id=b.id",
+                           "CREATE_TABLE_AS_SELECT")]:
+            s = shape(sql, kind, executions=3, elapsed_ms_total=120)
+            [use] = inventory.table_uses([s], MAPPER, {})
+            self.assertEqual((use.shapes, use.read_by, use.written_by, use.executions, use.elapsed_ms), (1, 1, 1, 3, 120))
+
+    def test_mapping_error_does_not_fall_back_to_a_same_named_table(self):
+        igloo = FakeIgloo(works=("SELECT",))
+        with mock.patch("migrate.sqltext.rename_tables", side_effect=ValueError("no binding")):
+            _, r = self.run_one("SELECT * FROM shop.sales.orders", igloo)
+        self.assertEqual(r.outcome, "not replayed")
+        self.assertFalse(igloo.ran)
 
     def test_unchanged(self):
         igloo = FakeIgloo(works=("SELECT",))
@@ -234,6 +284,38 @@ class ReplayTest(unittest.TestCase):
 
 
 class CompareTest(unittest.TestCase):
+    def test_budget_rechecked_after_cursor_acquisition_crosses_suspension(self):
+        for adapter in (snowflake.Snowflake, databricks.Databricks):
+            with self.subTest(source=adapter.name):
+                self.check_suspension(adapter)
+
+    def check_suspension(self, adapter):
+        s = shape("SELECT 1")
+        s.elapsed_ms_median = 5000
+        src = adapter.__new__(adapter)
+        now = 0.0
+        src.meter = Meter(1, True, 60, 60, src.unit, clock=lambda: now)
+        now = 59.9
+        self.assertGreaterEqual(src.meter.seconds_within(0.02, 60), 5)
+        cur = mock.Mock()
+
+        def acquire():
+            nonlocal now
+            now += 0.2
+            return cur
+
+        src.conn = mock.Mock()
+        src.conn.cursor.side_effect = acquire
+        args = SimpleNamespace(compare=1, source=src.name, source_budget=0.02, timeout=60, max_compare_rows=10)
+        attempt = Attempt("as written", s.text, ok=True, rows=1, checksum="one")
+        result = replay.Result(s.id, "unchanged", attempts=[attempt], comparison={})
+        cli._compare_on_source(args, src, [s], {s.id: result}, {})
+        self.assertIn("source-budget", result.comparison["rerun"]["notes"][0])
+        cur.execute.assert_not_called()
+        cur.close.assert_called_once()
+        self.assertEqual(src.meter.statements["comparison"], 0)
+        self.assertEqual(src.meter.comparison_cost(), 0)
+
     def test_source_budget_below_minimum_statement_timeout(self):
         s = shape("SELECT * FROM orders")
         attempt = Attempt("as written", s.text, ok=True, rows=1, checksum="checksum")
@@ -244,6 +326,27 @@ class CompareTest(unittest.TestCase):
         cli._compare_on_source(args, src, [s], {s.id: result}, {})
         src.rerun.assert_not_called()
         self.assertEqual(result.comparison["rerun"]["verdict"], "not compared")
+
+    def test_zero_budget_forbids_reruns_even_with_minimum_remaining(self):
+        s = shape("SELECT 1")
+        result = replay.Result(s.id, "unchanged", attempts=[Attempt("as written", s.text, ok=True, rows=1,
+                                                                      checksum="one")], comparison={})
+        args = SimpleNamespace(compare=1, source="snowflake", source_budget=0, timeout=60, max_compare_rows=10)
+        src = mock.Mock(unit="credits")
+        src.meter.seconds_within.return_value = 59
+        cli._compare_on_source(args, src, [s], {s.id: result}, {})
+        src.rerun.assert_not_called()
+        self.assertIn("source-budget", result.comparison["rerun"]["notes"][0])
+
+    def test_width_and_column_name_diagnostics(self):
+        s = shape("SELECT 1")
+        a = Attempt("as written", s.text, ok=True, rows=0, checksum="0" * 16, columns=["a"], values=[])
+        rr = Rerun(ok=True, rows=0, checksum=a.checksum, columns=["a", "b"], values=[])
+        out = replay.rerun_check(s, a, rr, {})
+        self.assertEqual(out["verdict"], "columns differ")
+        self.assertEqual(out["notes"], ["column count differs: source 2, Igloo 1"])
+        rr.columns = ["b"]
+        self.assertEqual(replay.rerun_check(s, a, rr, {})["notes"], ["column names differ: b / a"])
 
     def test_history_check(self):
         s = shape("SELECT * FROM orders", rows_last=3)

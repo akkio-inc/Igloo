@@ -203,6 +203,35 @@ func TestUpdateReturnsWarnings(t *testing.T) {
 	}
 }
 
+func TestLoadConfiguredLinearBooster(t *testing.T) {
+	b, m := trained(t, 3, map[string]string{"booster": "gblinear", "objective": "reg:squarederror", "eval_metric": "mae", "nthread": "1"})
+	eval := func(b *Booster) string {
+		t.Helper()
+		line, err := b.Eval(0, []*Matrix{m}, []string{"input"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return line
+	}
+	want := eval(b)
+	model, err := b.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := b.SaveConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := LoadConfiguredBooster(model, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Free()
+	if got := eval(again); got != want || !strings.Contains(got, "input-mae") {
+		t.Errorf("reloaded evaluation %q, want %q with mae", got, want)
+	}
+}
+
 func TestEvalSliceAndScores(t *testing.T) {
 	b, m := trained(t, 12, map[string]string{"objective": "binary:logistic", "eval_metric": "logloss"})
 	line, err := b.Eval(11, []*Matrix{m}, []string{"train"})

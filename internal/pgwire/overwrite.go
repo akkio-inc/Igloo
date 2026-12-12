@@ -265,14 +265,14 @@ func (o *overwritePlan) run(ctx context.Context, query string) (rows int64, err 
 }
 
 // commitAt commits the files at paths, of directory dir, as commit does,
-// after check, if set, of what their footers say. A commit whose answer was
+// checking for erasure on each worker write. A commit whose answer was
 // lost, or that a cancel cut short, may have been made: its files stay if
 // the table holds them; leave says that cannot be told.
-func (o *overwritePlan) commitAt(ctx context.Context, dir string, paths []string, added []iceberg.DataFile, check func([]iceberg.DataFile, iceberg.PartitionSpec) error) (leave bool, err error) {
+func (o *overwritePlan) commitAt(ctx context.Context, dir string, paths []string, added []iceberg.DataFile, checkCommit func(context.Context) error) (leave bool, err error) {
 	r, s := o.r, o.r.s
-	err = o.commit(ctx, paths, added, check)
-	if err == nil {
-		return false, nil
+	err = o.commit(ctx, paths, added, checkCommit)
+	if err == nil || errors.Is(err, distributed.ErrErasedBeforeCommit) {
+		return false, err
 	}
 	bg := context.WithoutCancel(ctx)
 	tbl, lerr := s.ddl.LoadTable(bg, r.schema, r.table)
@@ -448,27 +448,18 @@ const maxOverwriteAttempts = 10
 
 // commit puts the files at paths in the table in place of every data and
 // delete file of its current snapshot, in one snapshot. On a conflict it
-// does so again on the new current snapshot. check, if set, checks what
-// the files' footers say before anything is committed.
-func (o *overwritePlan) commit(ctx context.Context, paths []string, added []iceberg.DataFile, check func([]iceberg.DataFile, iceberg.PartitionSpec) error) error {
+// does so again on the new current snapshot. checkCommit, if set, runs
+// immediately before each publication, including an empty replacement.
+func (o *overwritePlan) commit(ctx context.Context, paths []string, added []iceberg.DataFile, checkCommit func(context.Context) error) error {
 	r, tbl := o.r, o.tbl
 	schemaID := tbl.Schema().ID
 	for attempt := 0; ; attempt++ {
 		tx := tbl.NewTransaction()
 		if added == nil && len(paths) > 0 {
 			var err error
-			if check != nil {
-				added, err = readWritten(ctx, tx, tbl, paths)
-			} else {
-				added, err = tx.DataFiles(ctx, paths)
-			}
+			added, err = tx.DataFiles(ctx, paths)
 			if err != nil {
 				return fmt.Errorf("read the files the refresh wrote: %w", err)
-			}
-			if check != nil {
-				if err := check(added, tbl.Spec()); err != nil {
-					return err
-				}
 			}
 		}
 		data, deletes, err := currentFiles(ctx, tbl)
@@ -478,6 +469,9 @@ func (o *overwritePlan) commit(ctx context.Context, paths []string, added []iceb
 		props := iceberg.Properties{"igloo.operation": "refresh"}
 		switch {
 		case len(data) == 0 && len(deletes) == 0 && len(added) == 0:
+			if checkCommit != nil {
+				return checkCommit(ctx)
+			}
 			return nil
 		case len(data) == 0 && len(deletes) == 0:
 			err = tx.ReplaceDataFilesWithDataFiles(ctx, nil, added, props, table.WithoutAutoNameMapping())
@@ -486,6 +480,11 @@ func (o *overwritePlan) commit(ctx context.Context, paths []string, added []iceb
 		}
 		if err != nil {
 			return err
+		}
+		if checkCommit != nil {
+			if err := checkCommit(ctx); err != nil {
+				return err
+			}
 		}
 		_, err = tx.CommitWithoutRetry(ctx)
 		if err == nil || !errors.Is(err, table.ErrCommitFailed) || attempt+1 >= maxOverwriteAttempts {
@@ -770,7 +769,7 @@ func holdsFiles(ctx context.Context, tbl *table.Table, dir string, files ...iceb
 			}
 			for _, e := range entries {
 				path := e.DataFile().FilePath()
-				if named[path] || strings.HasPrefix(strings.TrimPrefix(path, "file://"), prefix) {
+				if named[path] || dir != "" && strings.HasPrefix(strings.TrimPrefix(path, "file://"), prefix) {
 					return true, nil
 				}
 			}

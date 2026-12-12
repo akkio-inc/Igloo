@@ -373,3 +373,27 @@ func TestEmbeddedSessionFailsOnceParked(t *testing.T) {
 		t.Errorf("close: %v", err)
 	}
 }
+
+func TestEmbeddedInTransaction(t *testing.T) {
+	t.Parallel()
+	srv, store := newEmbeddedServer(t, nil)
+	es := openAs(t, srv, store, "igloo")
+	if es.InTransaction() {
+		t.Fatal("new session has a transaction")
+	}
+	for _, tc := range []struct {
+		query       string
+		fails, open bool
+	}{
+		{"BEGIN", false, true},
+		{"SELECT * FROM no_such_table", true, true},
+		{"COMMIT", false, false},
+		{"BEGIN", false, true},
+		{"ROLLBACK", false, false},
+	} {
+		err := es.Run(t.Context(), tc.query, &collected{})
+		if (err != nil) != tc.fails || es.InTransaction() != tc.open {
+			t.Fatalf("%s: transaction=%v, err=%v", tc.query, es.InTransaction(), err)
+		}
+	}
+}

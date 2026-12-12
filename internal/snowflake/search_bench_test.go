@@ -18,7 +18,7 @@ func benchSearchShortRows(b *testing.B, conn *sql.Conn, rows int, mixed bool) {
 	_, err := conn.ExecContext(b.Context(), `SET threads = 1;
 		CREATE TABLE search_notes AS SELECT i AS id, [(CASE WHEN intl THEN 'relevé ' ELSE 'item ' END) || i,
 			'a few extra words', CASE i % 8
-				WHEN 0 THEN CASE WHEN intl THEN 'RED—FOX' ELSE 'Red_Fox' END
+				WHEN 0 THEN CASE WHEN intl THEN 'RED/FOX' ELSE 'Red_Fox' END
 				WHEN 1 THEN 'BLUE/JAY' WHEN 2 THEN 'snow--goose' WHEN 3 THEN 'sand pip er' ELSE 'red goose' END] AS words
 		FROM (SELECT i, ? AND (i // 8) % 4 = 0 AS intl FROM range(?) r(i)) notes`, mixed, rows)
 	if err != nil {
@@ -48,7 +48,7 @@ func benchSearchNotes(b *testing.B, conn *sql.Conn, rows int, mixed bool) {
 				['inspection', 'survey', 'condition report', 'morning walk', 'access check'][1 + (i // 3) % 5],
 			['dry gravel', 'fallen branches', 'shallow pools', 'loose stones', 'packed soil'][1 + (i // 7) % 5],
 			CASE i % 64
-				WHEN 0 THEN CASE WHEN intl THEN 'TRAIL—SWITCHBACKS' ELSE 'TRAIL_SWITCHBACKS' END || ' beyond the slate footbridge'
+				WHEN 0 THEN CASE WHEN intl THEN 'TRAIL/SWITCHBACKS' ELSE 'TRAIL_SWITCHBACKS' END || ' beyond the slate footbridge'
 				WHEN 1 THEN 'stone / FOOTBRIDGE beside'
 				WHEN 2 THEN 'east trail descends past a footbridge'
 				WHEN 3 THEN 'trail switchbacks beyond the footbridge slate'

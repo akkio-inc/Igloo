@@ -151,6 +151,13 @@ var snowflakeCases = []runCase{
 	{name: "array_construct null", sql: `select array_construct(1, null, 3), array_to_string(array_construct(1, 2.5, 'x', true), '-')`, want: []string{`[1,null,3]|1-2.5-x-true`}},
 	{name: "objects", sql: `select object_construct('a', 1, 'b', null), object_construct_keep_null('a', 1, 'b', null), object_keys(parse_json('{"b":1,"a":2}')), {'x': 1, 'y': 'z'}, object_insert(object_construct('a', 1), 'b', 2), object_construct('b', 1, 'a', 2)`,
 		want: []string{`{"a":1}|{"a":1,"b":null}|["a","b"]|{"x":1,"y":"z"}|{"a":1,"b":2}|{"a":2,"b":1}`}},
+	{name: "object insert duplicate", sql: `select object_insert(parse_json('{"a":1}'), 'a', 2)`, wantErr: "Duplicate field key"},
+	{name: "object insert duplicate null", sql: `select object_insert(parse_json('{"a":null}'), 'a', 2, false)`, wantErr: "Duplicate field key"},
+	{name: "object insert replacement", sql: `select object_insert(parse_json('{"a":{"k":1}}'), 'a', parse_json('{"b":2}'), true),
+		object_insert(parse_json('{"x":1}'), 'b', parse_json('null'), false),
+		object_insert(parse_json('{"x":1}'), 'b', NULL), object_insert(parse_json('{}'), NULL, 'x'),
+		object_insert(parse_json('{"a":1}'), 'a', parse_json('null'), true)`,
+		want: []string{`{"a":{"b":2}}|{"b":null,"x":1}|{"x":1}|{}|{"a":null}`}},
 	{name: "paths", sql: `select v:a.b[1], v:s, v:s::string, v:n, v['a']['b'][0], v:a, v:n > 5, v:s = 'x', v:f > 2, v:s || 'y', upper(v:s), v:nul, v:nul is null, v:missing is null, typeof(v:s), typeof(v:n), v:n + 1, get(v, 's'), get_path(v, 'a.b[0]'), v:"s", v:a:b, coalesce(v:s, 'q'), v:n::number(10,2), v:t::boolean from (select parse_json('{"a":{"b":[1,2]},"s":"x","n":10,"f":2.5,"t":true,"nul":null}') v)`,
 		// A JSON null reaches clients as NULL (Snowflake: null).
 		want: []string{`2|"x"|x|10|1|{"b":[1,2]}|true|true|true|xy|X|NULL|false|true|VARCHAR|INTEGER|11|"x"|1|"x"|[1,2]|x|10.00|true`}},
@@ -173,6 +180,9 @@ var snowflakeCases = []runCase{
 	{name: "flatten recursive", sql: `select key, path, index, value, this from table(flatten(input => parse_json('{"a": 1, "b": [2, {"c": 3}]}'), recursive => true))`,
 		want: []string{`a|a|NULL|1|{"a":1,"b":[2,{"c":3}]}`, `b|b|NULL|[2,{"c":3}]|{"a":1,"b":[2,{"c":3}]}`, `NULL|b[0]|0|2|[2,{"c":3}]`,
 			`NULL|b[1]|1|{"c":3}|[2,{"c":3}]`, `c|b[1].c|NULL|3|{"c":3}`}},
+	{name: "flatten recursive punctuation", sql: `select f.index, f.value, f.this from table(flatten(
+		input => parse_json($$ {"a.b":[4],"a":{"b":[5]},"x[0]":[6],"a\"b":[7]}$$), recursive => true, mode => 'ARRAY')) f`,
+		want: []string{"0|4|[4]", "0|5|[5]", "0|6|[6]", "0|7|[7]"}},
 	{name: "flatten outer", sql: `select t.id, f.key, f.path, f.index, f.value, f.this from (select 1 id, parse_json('[]') arr union all select 2, parse_json('[5]')) t, lateral flatten(input => t.arr, outer => true) f order by 1`,
 		want: []string{`1|NULL||NULL|NULL|[]`, `2|NULL|[0]|0|5|[5]`}},
 	{name: "flatten scalar", sql: `select * from table(flatten(input => parse_json('5')))`, want: nil},

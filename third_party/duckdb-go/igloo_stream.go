@@ -5,7 +5,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
-	"time"
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
 )
@@ -47,7 +46,7 @@ func streamError(ctx context.Context, msg string) error {
 func (s *Stmt) QueryStreamContext(ctx context.Context, nargs []driver.NamedValue) (driver.Rows, error) {
 	cleanupCtx := s.conn.setContext(ctx)
 	var res *mapping.Result
-	if err := runWithCtxInterrupt(ctx, s.conn.conn, func(wctx context.Context) error {
+	if err := runWithCtxInterrupt(ctx, s.conn, func(wctx context.Context) error {
 		if s.closed {
 			return errClosedStmt
 		}
@@ -69,7 +68,7 @@ func (s *Stmt) QueryStreamContext(ctx context.Context, nargs []driver.NamedValue
 	}
 	s.rows = true
 	r := &streamRows{rows: newRowsWithStmt(*res, s), ctx: ctx, cleanup: cleanupCtx}
-	r.stop = interruptUntil(ctx, s.conn.conn)
+	r.stop = interruptUntil(ctx, s.conn)
 	return r, nil
 }
 
@@ -144,34 +143,4 @@ func (r *streamRows) Close() error {
 	err := r.rows.Close()
 	r.cleanup()
 	return err
-}
-
-// interruptUntil interrupts the query on conn, every interruptInterval,
-// from when ctx ends until stop is called. stop waits for the interrupts
-// to end, so that none reaches a query run after it.
-func interruptUntil(ctx context.Context, conn mapping.Connection) (stop func()) {
-	done := make(chan struct{})
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		select {
-		case <-ctx.Done():
-		case <-done:
-			return
-		}
-		t := time.NewTicker(interruptInterval)
-		defer t.Stop()
-		for {
-			mapping.Interrupt(conn)
-			select {
-			case <-done:
-				return
-			case <-t.C:
-			}
-		}
-	}()
-	return func() {
-		close(done)
-		<-finished
-	}
 }

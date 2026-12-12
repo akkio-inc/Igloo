@@ -126,3 +126,37 @@ func TestMaxRefAgeForever(t *testing.T) {
 		t.Errorf("the tag went")
 	}
 }
+
+func TestExpirationKeepsUnpublishedSnapshot(t *testing.T) {
+	ctx := context.Background()
+	cat := clonetest.New(t.TempDir())
+	tbl, err := cat.Create(table.Identifier{"prod", "events"}, clonetest.Schema, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl = clonetest.Append(t, tbl, 0)
+	tbl = clonetest.Append(t, tbl, 1)
+	base := tbl.CurrentSnapshot().SnapshotID
+	tbl = clonetest.Append(t, tbl, 2)
+	staged := tbl.CurrentSnapshot().SnapshotID
+	tbl.CurrentSnapshot().Summary.Properties["wap.id"] = "audit-42"
+	// Roll main back, leaving the new snapshot outside every branch.
+	old := &tbl.Metadata().Snapshots()[0]
+	old.TimestampMs = time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
+	commit := func(updates ...table.Update) {
+		t.Helper()
+		if _, _, err := cat.CommitTable(ctx, tbl.Identifier(), nil, updates); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(table.NewSetSnapshotRefUpdate("main", base, table.BranchRef, 0, 0, 0))
+	maintainer(cat, clone.NewMemoryStore()).RunOnce(ctx)
+	tbl = cat.Load(t, "prod", "events")
+	if tbl.Metadata().SnapshotByID(old.SnapshotID) != nil || tbl.Metadata().SnapshotByID(staged) == nil || tbl.Metadata().SnapshotByID(staged).Summary.Properties["wap.id"] != "audit-42" {
+		t.Fatal("wrong snapshots expired")
+	}
+	commit(table.NewSetSnapshotRefUpdate("main", staged, table.BranchRef, 0, 0, 0))
+	if got := clonetest.IDs(t, cat.Load(t, "prod", "events")); !slices.Equal(got, []int64{0, 1, 2}) {
+		t.Fatal(got)
+	}
+}

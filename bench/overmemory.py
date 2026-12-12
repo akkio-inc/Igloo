@@ -78,27 +78,43 @@ SKEW_QUERIES = {
                      "FROM skew_orders GROUP BY b",
 }
 ANSWER_ROWS = 1000   # answers up to this many rows are kept whole, to show a mismatch's rows
+FINGERPRINT_VERSION = 2
 
 
 def norm(v):
-    """A value as both sides of a comparison see it: numbers to 6 significant
-    digits (a distributed sum of doubles adds in another order), times as
-    ISO text."""
+    """Keep exact digits. Distributed floating-point sums can differ
+    in their last digits because workers add in a different order."""
     if v is None or isinstance(v, bool):
         return v
-    if isinstance(v, (int, float, decimal.Decimal)):
-        x = float(v)
-        if x != x:
-            return "nan"
-        r = float(f"{x:.6g}")
-        return 0.0 if r == 0.0 else r
+    if isinstance(v, float):
+        v = decimal.Decimal(f"{v:.6g}")
+    if isinstance(v, (int, decimal.Decimal)):
+        if not v:
+            return 0.0
+        if isinstance(v, decimal.Decimal) and not v.is_finite():
+            return str(v).lower()
+        return v
     if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
         return v.isoformat()
     return str(v)
 
 
+def _encode(v):
+    # Keep the reference file's JSON number format without routing exact
+    # integers or decimals through a float, even beyond 28 digits.
+    v = norm(v)
+    if isinstance(v, decimal.Decimal):
+        text = format(v, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text if "." in text else text + ".0"
+    if isinstance(v, int) and not isinstance(v, bool):
+        return str(v) + ".0"
+    return json.dumps(v)
+
+
 def normalized(rows):
-    return sorted(json.dumps([norm(v) for v in r]) for r in rows)
+    return sorted("[" + ", ".join(_encode(v) for v in r) + "]" for r in rows)
 
 
 def fingerprint(rows) -> str:
@@ -135,8 +151,15 @@ def cmd_reference(a):
         counts[tb] = con.execute(f"SELECT count(*) FROM {tb}").fetchone()[0]
         con.execute(f"COPY {tb} TO '{data / tb}' (FORMAT parquet, FILE_SIZE_BYTES '256MB', OVERWRITE_OR_IGNORE true)")
         print(f"{tb}: {counts[tb]} rows written", flush=True)
-    ref = {"suite": a.suite, "scale": a.scale, "duckdb": duckdb.__version__, "generated_seconds": round(generated, 1),
-           "tables": counts, "queries": {}}
+    ref = {
+        "suite": a.suite,
+        "scale": a.scale,
+        "duckdb": duckdb.__version__,
+        "generated_seconds": round(generated, 1),
+        "fingerprint_version": FINGERPRINT_VERSION,
+        "tables": counts,
+        "queries": {},
+    }
     for name, sql in suite_queries(con, a.suite).items():
         t = time.perf_counter()
         rows = con.execute(sql).fetchall()
@@ -159,8 +182,18 @@ def igloo(mode: str | None = None, schema: str | None = None):
     return conn
 
 
+def read_reference(path):
+    ref = json.loads(pathlib.Path(path).read_text())
+    if ref.get("fingerprint_version") != FINGERPRINT_VERSION:
+        raise SystemExit(
+            f"{path} has a missing or incompatible fingerprint version. "
+            "Regenerate the file with 'overmemory.py reference'."
+        )
+    return ref
+
+
 def cmd_load(a):
-    ref = json.loads(pathlib.Path(a.reference).read_text())
+    ref = read_reference(a.reference)
     conn = igloo(a.mode)
     conn.execute(f"CREATE SCHEMA IF NOT EXISTS {a.schema}")
     for tb, n in ref["tables"].items():
@@ -324,7 +357,7 @@ def write_checks(a, conn, meta, table: str, key: str) -> list[dict]:
 
 
 def cmd_run(a):
-    ref = json.loads(pathlib.Path(a.reference).read_text())
+    ref = read_reference(a.reference)
     a.hosts = [h for h in a.workers.split(",") if h]
     conn, meta = igloo(a.mode, a.schema), igloo("off", a.schema)
     limit = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]

@@ -437,3 +437,58 @@ type memFile struct{ *bytes.Reader }
 
 func (memFile) Close() error               { return nil }
 func (memFile) Stat() (fs.FileInfo, error) { return nil, errors.New("no file information") }
+
+type oversizedFooter struct{ t *testing.T }
+
+func (r oversizedFooter) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) != 8 || off != 5<<30-8 {
+		r.t.Fatalf("scheduled %d bytes at %d", len(p), off)
+	}
+	binary.LittleEndian.PutUint32(p, 2<<30)
+	copy(p[4:], "PAR1")
+	return 8, nil
+}
+
+func TestOptionalFooterLimit(t *testing.T) {
+	if _, err := parquetFooter(oversizedFooter{t}, 5<<30); err == nil {
+		t.Fatal("accepted a 2 GiB footer")
+	}
+}
+
+func TestRefreshRefusesReorderedBuckets(t *testing.T) {
+	cat := restTable(t, "2", iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int64}, iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.Int64})
+	a := iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "a_bucket", Transform: iceberg.BucketTransform{NumBuckets: 16}}
+	b := iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "b_bucket", Transform: iceberg.BucketTransform{NumBuckets: 8}}
+	set := func(id int, fields ...iceberg.PartitionField) {
+		spec := iceberg.NewPartitionSpecID(id, fields...)
+		if _, _, err := cat.CommitTable(t.Context(), table.Identifier{"s", "t"}, nil, []table.Update{
+			table.NewAddPartitionSpecUpdate(&spec, false), table.NewSetDefaultSpecUpdate(-1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(1, a, b)
+	src := NewIceberg(cat)
+	tab, err := src.Table(t.Context(), "s", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tab.Buckets) != 2 {
+		t.Fatalf("layout %v", tab.Buckets)
+	}
+	set(2, b, a)
+	if err := src.Refresh(t.Context(), tab); !IsUnsupported(err) {
+		t.Fatalf("changed bucket order: %v", err)
+	}
+	fresh, err := src.load(t.Context(), "s", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, layouts := range [][2][]Bucketing{{tab.Buckets, fresh.Buckets}, {fresh.Buckets, tab.Buckets}} {
+		src.files = map[string][]File{}
+		src.files[snapshotKey("meta", 7, layouts[0])] = []File{{Buckets: []int{1, 2}}}
+		if _, ok := src.files[snapshotKey("meta", 7, layouts[1])]; ok {
+			t.Fatal("cache confused ordered bucket vectors")
+		}
+	}
+}

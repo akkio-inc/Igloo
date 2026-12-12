@@ -56,9 +56,9 @@ type t5Attention struct {
 }
 
 type chronosBolt struct {
-	name    string
-	cfg     chronosBoltConfig
-	tensors *modelpack.Tensors
+	name string
+	cfg  chronosBoltConfig
+	*modelMapping
 	shared  []float32 // vocab × d
 	inEmbed residualBlock
 	enc     []t5Block
@@ -124,13 +124,13 @@ func loadChronosBolt(m *modelpack.Model) (Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &weights{t: t}
+	w := &weights{t: t, err: &err}
 	d, inner, ff := cfg.DModel, cfg.NumHeads*cfg.DKV, cfg.DFF
 	vocab := 1
 	if c.UseRegToken {
 		vocab = 2
 	}
-	b := &chronosBolt{name: m.Name, cfg: cfg, tensors: t, act: act}
+	b := &chronosBolt{name: m.Name, cfg: cfg, modelMapping: newMapping(t), act: act}
 	b.shared = w.mat("shared.weight", vocab, d)
 	b.inEmbed = w.residualBlock("input_patch_embedding", 2*c.PatchSize, ff, d, true, act)
 	b.out = w.residualBlock("output_patch_embedding", d, ff, len(c.Quantiles)*c.PredictionLength, true, act)
@@ -138,7 +138,7 @@ func loadChronosBolt(m *modelpack.Model) (Model, error) {
 		return t5Attention{q: w.linear(name+".q", d, inner, false), k: w.linear(name+".k", d, inner, false),
 			v: w.linear(name+".v", d, inner, false), o: w.linear(name+".o", inner, d, false)}
 	}
-	for i := range cfg.NumLayers {
+	for i := 0; i < cfg.NumLayers && err == nil; i++ {
 		bw := w.sub(fmt.Sprintf("encoder.block.%d.layer.", i))
 		b.enc = append(b.enc, t5Block{
 			ln1: bw.vec("0.layer_norm.weight", d), self: attn(bw, "0.SelfAttention"),
@@ -148,7 +148,7 @@ func loadChronosBolt(m *modelpack.Model) (Model, error) {
 	}
 	b.relBias = w.mat("encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", cfg.RelBuckets, cfg.NumHeads)
 	b.encLN = w.vec("encoder.final_layer_norm.weight", d)
-	for i := range cfg.NumDecLayers {
+	for i := 0; i < cfg.NumDecLayers && err == nil; i++ {
 		bw := w.sub(fmt.Sprintf("decoder.block.%d.layer.", i))
 		b.dec = append(b.dec, t5Block{
 			ln1: bw.vec("0.layer_norm.weight", d), self: attn(bw, "0.SelfAttention"),
@@ -158,9 +158,9 @@ func loadChronosBolt(m *modelpack.Model) (Model, error) {
 		})
 	}
 	b.decLN = w.vec("decoder.final_layer_norm.weight", d)
-	if w.err != nil {
+	if err != nil {
 		_ = t.Close()
-		return nil, fmt.Errorf("model %s: %w", m.Name, w.err)
+		return nil, fmt.Errorf("model %s: %w", m.Name, err)
 	}
 	return b, nil
 }
@@ -174,6 +174,10 @@ func (b *chronosBolt) numQuantiles() int  { return len(b.cfg.Chronos.Quantiles) 
 
 // Forecast forecasts as ChronosBoltPipeline.predict does.
 func (b *chronosBolt) Forecast(series []float32, horizon int, opts Options) (Forecast, error) {
+	if !b.retain() {
+		return Forecast{}, errRetired
+	}
+	defer b.release()
 	if horizon <= 0 || horizon > b.MaxHorizon() {
 		return Forecast{}, fmt.Errorf("%w: %s forecasts 1 to %d steps", ErrInput, b.name, b.MaxHorizon())
 	}

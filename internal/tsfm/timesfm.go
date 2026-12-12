@@ -42,9 +42,9 @@ type timesfmLayer struct {
 }
 
 type timesfm struct {
-	name      string
-	cfg       timesfmConfig
-	tensors   *modelpack.Tensors
+	name string
+	cfg  timesfmConfig
+	*modelMapping
 	tokenizer residualBlock
 	layers    []timesfmLayer
 	point     residualBlock
@@ -59,37 +59,55 @@ type timesfmFlags struct {
 
 var recommended = timesfmFlags{normalize: true, flip: true, continuousHead: true, positive: true, fixCrossing: true}
 
+func (c timesfmConfig) validDimensions() bool {
+	// Rotary attention splits each head in half. Check the product by
+	// division to avoid overflow with dimensions from config.json.
+	if c.Hidden <= 0 || c.NumHeads <= 0 || c.HeadDim <= 0 || c.HeadDim%2 != 0 ||
+		c.Hidden%c.NumHeads != 0 || c.Hidden/c.NumHeads != c.HeadDim {
+		return false
+	}
+	// At least one input patch and one complete output patch must fit.
+	if c.Patch <= 0 || c.OutputPatch <= 0 || c.OutputPatch%c.Patch != 0 || len(c.Quantiles) != 9 ||
+		c.QuantileHorizon < c.OutputPatch || c.ContextLimit < c.OutputPatch || c.ContextLimit-c.OutputPatch < c.Patch {
+		return false
+	}
+	rows := c.ContextLimit / c.Patch
+	return fitsFloat32(c.ContextLimit, 2) && fitsFloat32(c.QuantileHorizon, len(c.Quantiles)+1, c.Hidden) &&
+		fitsFloat32(rows, 3, c.Hidden) && fitsFloat32(rows, c.Intermediate) &&
+		fitsFloat32(c.NumLayers, 3, c.Hidden, c.Hidden)
+}
+
 func loadTimesFM(m *modelpack.Model) (Model, error) {
-	var cfg timesfmConfig
+	cfg := timesfmConfig{ContextLimit: 16384}
 	if err := readConfig(m, &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.Hidden <= 0 || cfg.NumHeads <= 0 || cfg.Patch <= 0 || cfg.OutputPatch%cfg.Patch != 0 || len(cfg.Quantiles) != 9 ||
-		cfg.QuantileHorizon < cfg.OutputPatch {
+	if cfg.HeadDim == 0 && cfg.NumHeads > 0 {
+		cfg.HeadDim = cfg.Hidden / cfg.NumHeads
+	}
+	if !cfg.validDimensions() {
 		return nil, fmt.Errorf("model %s: config.json is not a TimesFM 2.5 configuration Igloo runs", m.Name)
 	}
 	if cfg.Eps == 0 {
 		cfg.Eps = 1e-6
 	}
-	if cfg.ContextLimit == 0 {
-		cfg.ContextLimit = 16384
-	}
-	if cfg.HeadDim == 0 {
-		cfg.HeadDim = cfg.Hidden / cfg.NumHeads
-	}
 	t, err := modelpack.OpenTensors(m.Path("model.safetensors"))
 	if err != nil {
 		return nil, err
 	}
-	w := &weights{t: t}
+	w := &weights{t: t, err: &err}
 	md, hd, q := cfg.Hidden, cfg.HeadDim, len(cfg.Quantiles)+1
 	tokHidden := md
 	if s := w.shape("tokenizer.hidden_layer.weight"); len(s) == 2 {
 		tokHidden = s[0]
 	}
-	x := &timesfm{name: m.Name, cfg: cfg, tensors: t}
+	if !fitsFloat32(cfg.ContextLimit/cfg.Patch, tokHidden) {
+		_ = t.Close()
+		return nil, fmt.Errorf("model %s: invalid TimesFM tokenizer dimensions", m.Name)
+	}
+	x := &timesfm{name: m.Name, cfg: cfg, modelMapping: newMapping(t)}
 	x.tokenizer = w.residualBlock("tokenizer", 2*cfg.Patch, tokHidden, md, true, silu)
-	for i := range cfg.NumLayers {
+	for i := 0; i < cfg.NumLayers && err == nil; i++ {
 		lw := w.sub(fmt.Sprintf("stacked_xf.%d.", i))
 		l := timesfmLayer{
 			preAttn: lw.vec("pre_attn_ln.scale", md), postAttn: lw.vec("post_attn_ln.scale", md),
@@ -99,6 +117,9 @@ func loadTimesFM(m *modelpack.Model) (Model, error) {
 			queryLN: lw.vec("attn.query_ln.scale", hd), keyLN: lw.vec("attn.key_ln.scale", hd),
 		}
 		pds := lw.vec("attn.per_dim_scale.per_dim_scale", hd)
+		if err != nil {
+			break
+		}
 		l.scale = make([]float32, hd)
 		r := float32(1.442695041 / math.Sqrt(float64(hd)))
 		for j, v := range pds {
@@ -108,9 +129,9 @@ func loadTimesFM(m *modelpack.Model) (Model, error) {
 	}
 	x.point = w.residualBlock("output_projection_point", md, md, cfg.OutputPatch*q, false, silu)
 	x.quantile = w.residualBlock("output_projection_quantiles", md, md, cfg.QuantileHorizon*q, false, silu)
-	if w.err != nil {
+	if err != nil {
 		_ = t.Close()
-		return nil, fmt.Errorf("model %s: %w", m.Name, w.err)
+		return nil, fmt.Errorf("model %s: %w", m.Name, err)
 	}
 	half := hd / 2
 	x.timescale = make([]float32, half)
@@ -146,6 +167,10 @@ func defaultContext(n int) int {
 // recommended flags, a context of opts.Context (or BigQuery's default) and
 // the horizon rounded up to whole output patches.
 func (x *timesfm) Forecast(series []float32, horizon int, opts Options) (Forecast, error) {
+	if !x.retain() {
+		return Forecast{}, errRetired
+	}
+	defer x.release()
 	if horizon <= 0 || horizon > x.MaxHorizon() {
 		return Forecast{}, fmt.Errorf("%w: %s forecasts 1 to %d steps", ErrInput, x.name, x.MaxHorizon())
 	}
@@ -153,7 +178,7 @@ func (x *timesfm) Forecast(series []float32, horizon int, opts Options) (Forecas
 	if mc <= 0 {
 		mc = defaultContext(len(series))
 	}
-	mc = (mc + x.cfg.Patch - 1) / x.cfg.Patch * x.cfg.Patch
+	mc = (min(mc, x.cfg.ContextLimit) + x.cfg.Patch - 1) / x.cfg.Patch * x.cfg.Patch
 	mh := (horizon + x.cfg.OutputPatch - 1) / x.cfg.OutputPatch * x.cfg.OutputPatch
 	if mc+mh > x.cfg.ContextLimit {
 		mc = (x.cfg.ContextLimit - mh) / x.cfg.Patch * x.cfg.Patch

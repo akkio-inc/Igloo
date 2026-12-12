@@ -23,6 +23,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 
 	"github.com/akkio-inc/igloo/internal/catalog"
+	"github.com/akkio-inc/igloo/internal/prefetch"
 )
 
 // Source finds the data files of catalog tables.
@@ -58,6 +59,9 @@ type Deletes struct {
 	// Positions are position delete files: Parquet files whose file_path
 	// and pos columns list the deleted rows of this and other data files.
 	Positions []string `json:"positions,omitempty"`
+	// PositionPeers are distinct snapshot keys with the same URI spelling
+	// after decoding. The worker may be reading only one of them.
+	PositionPeers []string `json:"position_peers,omitempty"`
 	// Vectors are deletion vectors (Iceberg format version 3): blobs of
 	// Puffin files that mark the positions of the file's deleted rows.
 	Vectors []Vector `json:"vectors,omitempty"`
@@ -285,6 +289,7 @@ func (s *Iceberg) startLoad(key, schema, name string, version uint64) *tableLoad
 func copyTable(t *Table) *Table {
 	c := *t
 	c.Columns = slices.Clone(t.Columns)
+	c.Buckets = slices.Clone(t.Buckets)
 	return &c
 }
 
@@ -304,6 +309,9 @@ func (s *Iceberg) Refresh(ctx context.Context, t *Table) error {
 	}
 	if !slices.EqualFunc(fresh.Columns, h.columns, sameColumn) {
 		return unsupported("the columns of %s changed", t)
+	}
+	if !slices.Equal(fresh.Buckets, t.Buckets) {
+		return unsupported("the bucket layout of %s changed", t)
 	}
 	if fresh.Unsupported != "" {
 		return unsupported("table %s: %s", t, fresh.Unsupported)
@@ -384,7 +392,7 @@ func (s *Iceberg) Files(ctx context.Context, t *Table) ([]File, error) {
 	if h.snap == nil {
 		return nil, nil
 	}
-	key := h.tbl.MetadataLocation() + "#" + strconv.FormatInt(h.snap.SnapshotID, 10)
+	key := snapshotKey(h.tbl.MetadataLocation(), h.snap.SnapshotID, t.Buckets)
 	s.mu.Lock()
 	files, ok := s.files[key]
 	st := s.stats[key]
@@ -420,6 +428,9 @@ func (s *Iceberg) Files(ctx context.Context, t *Table) ([]File, error) {
 		}
 		if n := len(task.DeleteFiles) + len(task.DeletionVectorFiles) + len(task.EqualityDeleteFiles); n > 0 {
 			f.Deletes = &Deletes{}
+		}
+		if len(task.DeleteFiles) != 0 {
+			f.Deletes.PositionPeers = task.PositionPeers
 		}
 		for _, d := range task.DeleteFiles {
 			if format := strings.ToUpper(string(d.FileFormat())); format != "PARQUET" {
@@ -752,6 +763,17 @@ func rowsAtMost(open func(path string) (icebergio.File, error), f File, id int, 
 	return rows, true
 }
 
+// File.Buckets is positional. Include the ordered transforms even when
+// two plans happen to read the same snapshot and metadata location.
+func snapshotKey(location string, snapshot int64, buckets []Bucketing) string {
+	var key strings.Builder
+	fmt.Fprintf(&key, "%s#%d", location, snapshot)
+	for _, b := range buckets {
+		fmt.Fprintf(&key, "/%d:%d:%d:%q:%q", b.sourceID, b.fieldID, b.N, b.Column, b.UUIDHash)
+	}
+	return key.String()
+}
+
 // parquetFooter reads the Parquet footer of r, of size bytes.
 func parquetFooter(r io.ReaderAt, size int64) (*metadata.FileMetaData, error) {
 	if size < 12 {
@@ -765,6 +787,9 @@ func parquetFooter(r io.ReaderAt, size int64) (*metadata.FileMetaData, error) {
 		return nil, errors.New("not a Parquet file")
 	}
 	n := int64(binary.LittleEndian.Uint32(tail))
+	if n > prefetch.MaxFooterBytes {
+		return nil, errors.New("Parquet footer too large for optional statistics")
+	}
 	if n+8 > size {
 		return nil, errors.New("a footer longer than its file")
 	}

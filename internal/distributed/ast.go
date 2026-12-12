@@ -146,7 +146,7 @@ func printKey(n node) ([sha256.Size]byte, bool) {
 
 // printAnew prints n through DuckDB, as print does.
 func (p *parser) printAnew(n node) (string, error) {
-	n, err := p.crossAsInner(stripTopK(n))
+	n, err := p.crossAsInner(stripPlannerMarks(n))
 	if err != nil {
 		return "", err
 	}
@@ -167,6 +167,28 @@ func (p *parser) printAnew(n node) (string, error) {
 		return "", errors.New("the generated query does not parse back to the planned one")
 	}
 	return text, nil
+}
+
+// stripPlannerMarks removes planner metadata from the tree printed as SQL.
+func stripPlannerMarks(n node) node {
+	marked := false
+	walk(n, func(m node) bool {
+		_, top := m[topKMark]
+		_, ranked := m[rankedMark]
+		marked = marked || top || ranked || isStageRef(m)
+		return !marked
+	})
+	if !marked {
+		return n
+	}
+	c := clone(n).(node)
+	walk(c, func(m node) bool {
+		delete(m, topKMark)
+		delete(m, rankedMark)
+		delete(m, stageRefMark)
+		return true
+	})
+	return c
 }
 
 // crossAsInner returns a copy of n with its cross joins written as inner

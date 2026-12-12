@@ -1080,30 +1080,42 @@ func (p *Plan) pinned(ctx context.Context, pins []Pin) (node, error) {
 				return n, false, err
 			}
 			sel := list(n["select_list"])
-			// A star passes it on as it does the view's other columns.
-			if !slices.ContainsFunc(sel, func(s any) bool {
+			// Union casts bind user columns by position. Keep the sign out of
+			// every matching star, then project it once after all user columns.
+			for _, s := range sel {
 				sn := s.(node)
-				return str(sn["class"]) == "STAR" && (str(sn["relation_name"]) == "" || strings.EqualFold(str(sn["relation_name"]), alias))
-			}) {
-				c, err := p.expr(ctx, quoteIdent(alias)+".__igloo_sign")
-				if err != nil {
-					return nil, false, err
+				if str(sn["class"]) == "STAR" && (str(sn["relation_name"]) == "" || strings.EqualFold(str(sn["relation_name"]), alias)) {
+					sn["exclude_list"] = append(list(sn["exclude_list"]), "__igloo_sign")
 				}
-				n["select_list"] = append(sel, c)
 			}
+			c, err := p.expr(ctx, quoteIdent(alias)+".__igloo_sign")
+			if err != nil {
+				return nil, false, err
+			}
+			n["select_list"] = append(sel, c)
 			return n, true, nil
 		case "SET_OPERATION_NODE":
 			start := i
 			left, right := n["left"].(node), n["right"].(node)
 			nl, nr := leaves(left), leaves(right)
-			switch {
-			case changed >= start && changed < start+nl:
-				kept, signed, err := query(left)
+			if changed >= start && changed < start+nl+nr {
+				// Resolve this boundary while both original branches are intact.
+				cols, err := p.unionColumns(ctx, n)
+				if err != nil {
+					return nil, false, err
+				}
+				branch := left
+				if changed >= start+nl {
+					i = start + nl
+					branch = right
+				}
+				kept, signed, err := query(branch)
 				i = start + nl + nr
+				if err != nil {
+					return nil, false, err
+				}
+				kept, err = p.castBranch(ctx, kept, cols, signed)
 				return kept, signed, err
-			case changed >= start+nl && changed < start+nl+nr:
-				i = start + nl
-				return query(right)
 			}
 			l, ls, err := query(left)
 			if err != nil {

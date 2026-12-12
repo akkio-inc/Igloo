@@ -67,10 +67,11 @@ func TestSpotInterruption(t *testing.T) {
 		now := time.Now()
 		shutdownAt.Store(&now)
 		sctx, stop := context.WithTimeout(context.Background(), n.Grace(500*time.Millisecond, 0))
+		// Reclamation happens at the announced time independently of
+		// Shutdown, which now joins even this uncooperative handler.
+		time.AfterFunc(time.Until(n.Time), func() { close(gone) })
 		_ = h.workers[1].Shutdown(sctx)
 		stop()
-		time.Sleep(time.Until(n.Time))
-		close(gone)
 	}()
 
 	// Worker 1's first task is running when AWS announces the interruption,

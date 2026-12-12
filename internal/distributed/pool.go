@@ -77,9 +77,13 @@ type pool struct {
 	// beats watches the workers running tasks (see heartbeats).
 	beats *heartbeats
 
-	mu        sync.Mutex
-	workers   []*worker
-	refreshed time.Time
+	// demand covers the final idle check and stop, without holding mu
+	// across a compute call. retirement serializes removal with take-back.
+	demand     sync.Mutex
+	retirement chan struct{}
+	mu         sync.Mutex
+	workers    []*worker
+	refreshed  time.Time
 	// down are workers that failed recently, by address, until when.
 	down map[string]time.Time
 	// used is when this coordinator last ran a task, or a statement that
@@ -138,10 +142,11 @@ func newPool(opts PoolOptions, t *transport, version string, metrics *Metrics, l
 		opts.IdleAfter = 10 * time.Minute
 	}
 	p := &pool{
-		opts:    opts,
-		version: version,
-		log:     log,
-		metrics: metrics,
+		opts:       opts,
+		retirement: make(chan struct{}, 1),
+		version:    version,
+		log:        log,
+		metrics:    metrics,
 		client: &http.Client{Transport: &http.Transport{
 			TLSClientConfig:     t.client,
 			MaxIdleConnsPerHost: 16,
@@ -365,18 +370,20 @@ func (p *pool) startEstimate() time.Duration {
 // returns the ones ready. It waits for a start only when wait is set,
 // and then for at most StartTimeout.
 func (p *pool) ensure(ctx context.Context, want int, wait bool) ([]*worker, error) {
-	ws := p.ready(ctx)
-	if len(ws) < want && p.unretire(ctx, want-len(ws)) > 0 {
-		// Retired workers not stopped yet serve again, sooner than new ones
-		// start.
-		ws = p.usable(p.refresh(ctx))
+	start := time.Now()
+	startup, cancel := context.WithTimeout(ctx, p.opts.StartTimeout)
+	defer cancel()
+	ws := p.ready(startup)
+	if len(ws) < want && p.unretire(startup, want-len(ws)) > 0 {
+		if fresh := p.usable(p.refresh(startup)); startup.Err() == nil || len(fresh) > 0 {
+			ws = fresh
+		}
 	}
 	if len(ws) >= want || !p.canStart() {
 		return ws, nil
 	}
 	want = min(want, p.opts.MaxWorkers)
-	start := time.Now()
-	if err := p.scale(ctx, want); err != nil {
+	if err := p.scale(startup, want); err != nil {
 		if len(ws) > 0 {
 			return ws, nil
 		}
@@ -385,12 +392,12 @@ func (p *pool) ensure(ctx context.Context, want int, wait bool) ([]*worker, erro
 	if !wait {
 		return ws, nil
 	}
-	// The deadline bounds the wait, not the checks: a check cut short by
-	// it would find no worker at all.
-	deadline, cancel := context.WithTimeout(ctx, p.opts.StartTimeout)
-	defer cancel()
 	for {
-		ws = p.usable(p.refresh(ctx))
+		// A deadline partway through a poll need not lose workers that
+		// already answered a complete poll.
+		if fresh := p.usable(p.refresh(startup)); startup.Err() == nil || len(fresh) > 0 {
+			ws = fresh
+		}
 		if len(ws) >= want {
 			p.mu.Lock()
 			p.startTook = time.Since(start)
@@ -398,7 +405,7 @@ func (p *pool) ensure(ctx context.Context, want int, wait bool) ([]*worker, erro
 			return ws, nil
 		}
 		select {
-		case <-deadline.Done():
+		case <-startup.Done():
 			if len(ws) > 0 {
 				return ws, nil
 			}
@@ -447,6 +454,8 @@ func (p *pool) touch() {
 // failed, which ran on the coordinator for half an hour with every worker
 // idle, had them stopped under it.
 func (p *pool) keep() (release func()) {
+	p.demand.Lock()
+	defer p.demand.Unlock()
 	p.mu.Lock()
 	p.busy++
 	p.mu.Unlock()
@@ -513,6 +522,8 @@ func (p *pool) stopIdle(ctx context.Context, ws []*worker) (stopped bool) {
 		return false
 	}
 	after := p.idleAfter()
+	p.demand.Lock()
+	defer p.demand.Unlock()
 	p.mu.Lock()
 	last := p.used
 	if p.scaledAt.After(last) {
@@ -525,11 +536,13 @@ func (p *pool) stopIdle(ctx context.Context, ws []*worker) (stopped bool) {
 		return false
 	}
 	busy := slices.ContainsFunc(ws, func(w *worker) bool {
-		return w.status.Running > 0 || time.Duration(w.status.IdleSeconds*float64(time.Second)) < after
+		return w.status.Running > 0 || w.status.Exchanges > 0 || time.Duration(w.status.IdleSeconds*float64(time.Second)) < after
 	})
 	if busy || (len(ws) == 0 && scaled == 0) {
 		return false
 	}
+	ctx, cancel := context.WithTimeout(ctx, p.opts.StartTimeout)
+	defer cancel()
 	err := p.opts.Compute.Scale(ctx, 0)
 	p.metrics.compute("stop", err)
 	if err != nil {
@@ -570,6 +583,12 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 	if !ok || p.opts.Warm < 0 {
 		return
 	}
+	select {
+	case p.retirement <- struct{}{}:
+		defer func() { <-p.retirement }()
+	case <-ctx.Done():
+		return
+	}
 	if len(ws) == 0 {
 		p.mu.Lock()
 		clear(p.retired)
@@ -600,10 +619,12 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 		switch at, mine := p.retired[w.addr]; {
 		case st.Retiring && mine && now.Sub(at) >= retireGiveUp:
 			stale = append(stale, w.addr)
+		case st.Running > 0 || st.Exchanges > 0:
+			busy++
 		case st.Retiring && mine && now.Sub(at) >= retireSettle:
 			settled = append(settled, RetiredWorker{Addr: w.addr, ID: st.ID, Instance: st.Instance})
 		case st.Retiring:
-		case st.Running > 0 || time.Duration(st.IdleSeconds*float64(time.Second)) < after:
+		case time.Duration(st.IdleSeconds*float64(time.Second)) < after:
 			busy++
 		case st.Cache != "" && (!strings.Contains(st.Cache, "/kept/") || st.Erased >= erased):
 			idle = append(idle, w)
@@ -631,6 +652,13 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 		// has not used them for idleAfter either.
 		return
 	}
+	// Confirm admission is still closed on each selected process and it
+	// holds no work or exchanges. A missing status is not evidence of idle.
+	settled = slices.DeleteFunc(settled, func(r RetiredWorker) bool {
+		st, err := p.status(ctx, r.Addr)
+		return err != nil || !st.Retiring || st.Running != 0 || st.Exchanges != 0 ||
+			strings.Contains(st.Cache, "/kept/") && st.Erased < erased
+	})
 	if len(settled) > 0 {
 		switch stopped, err := shrinker.Shrink(ctx, settled, len(ws)); {
 		case err != nil:
@@ -649,7 +677,7 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 	// The warm ones are the least idle; the others retire.
 	slices.SortFunc(idle, func(a, b *worker) int { return cmp.Compare(a.status.IdleSeconds, b.status.IdleSeconds) })
 	for _, w := range idle[min(p.opts.Warm, len(idle)):] {
-		if _, err := p.retire(ctx, w.addr, true); err != nil {
+		if _, err := p.setRetirement(ctx, w.addr, retireRequest{Retire: true, Boot: w.status.Boot, Generation: w.status.Generation}); err != nil {
 			p.log.Warn("could not retire an idle worker", "worker", w.addr, "err", err)
 			continue
 		}
@@ -662,6 +690,12 @@ func (p *pool) shrink(ctx context.Context, ws []*worker) {
 // unretire takes back up to n workers this pool retired that still answer,
 // and returns how many it took back.
 func (p *pool) unretire(ctx context.Context, n int) int {
+	select {
+	case p.retirement <- struct{}{}:
+		defer func() { <-p.retirement }()
+	case <-ctx.Done():
+		return 0
+	}
 	p.mu.Lock()
 	var addrs []string
 	for addr := range p.retired {
@@ -693,10 +727,14 @@ func (p *pool) unretire(ctx context.Context, n int) int {
 // retire retires the worker at addr, or takes it back, and returns its
 // status after.
 func (p *pool) retire(ctx context.Context, addr string, retire bool) (workerStatus, error) {
+	return p.setRetirement(ctx, addr, retireRequest{Retire: retire})
+}
+
+func (p *pool) setRetirement(ctx context.Context, addr string, request retireRequest) (workerStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
 	var st workerStatus
-	body, err := json.Marshal(retireRequest{Retire: retire})
+	body, err := json.Marshal(request)
 	if err != nil {
 		return st, err
 	}

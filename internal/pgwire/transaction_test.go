@@ -5,8 +5,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/duckdb/duckdb-go/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 // TestTransactionsAsInPostgres checks the transaction behavior that
@@ -47,10 +49,15 @@ func TestSavepoints(t *testing.T) {
 		// As in PostgreSQL, a name used twice is released newest first.
 		mustExec(t, conn, "RELEASE SAVEPOINT a")
 		mustExec(t, conn, "RELEASE a")
+		mustExec(t, conn, "SAVEPOINT recover_release")
 		if c := code("RELEASE a"); c != "3B001" {
 			t.Errorf("%s: releasing a released savepoint: %q", name, c)
 		}
 		// A change since the savepoint cannot be undone.
+		if c := code("SAVEPOINT b"); c != "25P02" {
+			t.Fatalf("%s: failed RELEASE left block usable: %q", name, c)
+		}
+		mustExec(t, conn, "ROLLBACK TO recover_release")
 		mustExec(t, conn, "SAVEPOINT b")
 		mustExec(t, conn, "INSERT INTO marks VALUES (2)")
 		if c := code("ROLLBACK TO b"); c != "0A000" || conn.PgConn().TxStatus() != 'E' {
@@ -139,5 +146,82 @@ func TestTransactionsAsInPostgres(t *testing.T) {
 		if n := count(t, conn, "SELECT count(*) FROM ledger"); n != before+1 {
 			t.Errorf("%s: %d rows, want %d", name, n, before+1)
 		}
+	}
+}
+
+func TestImplicitTransactionBoundaries(t *testing.T) {
+	ts := startServer(t)
+	admin := ts.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "CREATE TABLE ledger (i INTEGER)")
+	c := rawProtocol(t, ts.admin(t, pgx.QueryExecModeExec))
+	c.expect('I', "42P01", &pgproto3.Query{String: "BEGIN; INSERT INTO ledger VALUES (1); COMMIT; INSERT INTO ledger VALUES (2); SELECT * FROM missing"})
+	c.expect('I', "42P01", &pgproto3.Query{String: "BEGIN; INSERT INTO ledger VALUES (3); ROLLBACK; INSERT INTO ledger VALUES (4); SELECT * FROM missing"})
+	if n := count(t, admin, "SELECT sum(i)::BIGINT FROM ledger"); n != 1 {
+		t.Fatalf("after simple groups: %d", n)
+	}
+
+	r := c.expect('I', "", &pgproto3.Parse{Name: "tx", Query: "SELECT current_transaction_id()::VARCHAR"},
+		&pgproto3.Bind{PreparedStatement: "tx"}, &pgproto3.Execute{},
+		&pgproto3.Parse{Query: "SELECT current_transaction_id()::VARCHAR"},
+		&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if len(r.rows) != 2 || r.rows[0] != r.rows[1] {
+		t.Fatalf("separate transactions before Sync: %+v", r)
+	}
+	next := c.expect('I', "", &pgproto3.Bind{PreparedStatement: "tx"}, &pgproto3.Execute{}, &pgproto3.Sync{})
+	if len(next.rows) != 1 || next.rows[0] == r.rows[0] {
+		t.Fatalf("transaction ID reused after Sync: %v, %v", r.rows, next.rows)
+	}
+	write := &pgproto3.Bind{PreparedStatement: "write"}
+	exec := &pgproto3.Execute{}
+	c.expect('I', "", &pgproto3.Parse{Name: "write", Query: "INSERT INTO ledger VALUES (5)"},
+		&pgproto3.Parse{Name: "fail", Query: "SELECT 'bad'::INTEGER"}, &pgproto3.Sync{})
+	r = c.exchange(write, exec, &pgproto3.Bind{PreparedStatement: "fail"}, exec, &pgproto3.Sync{})
+	if r.code == "" || r.status != 'I' || len(r.tags) != 1 {
+		t.Fatalf("failed extended batch: %+v", r)
+	}
+	c.expect('I', "26000", write, exec, &pgproto3.Bind{PreparedStatement: "missing"}, &pgproto3.Sync{})
+	if n := count(t, admin, "SELECT count(*) FROM ledger"); n != 1 {
+		t.Fatalf("failed batches left %d rows", n)
+	}
+	c.expect('I', "", write, exec, write, exec, &pgproto3.Sync{})
+	if n := count(t, admin, "SELECT count(*) FROM ledger"); n != 3 {
+		t.Fatalf("successful batch left %d rows", n)
+	}
+}
+
+func TestTransactionFailsBeforeExecution(t *testing.T) {
+	ts := startServer(t)
+	admin := ts.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "CREATE TABLE ledger (i INTEGER)")
+	c := rawProtocol(t, ts.admin(t, pgx.QueryExecModeExec))
+	c.expect('I', "", &pgproto3.Parse{Name: "typed", Query: "SELECT $1::INTEGER"}, &pgproto3.Sync{})
+	for _, tc := range []struct {
+		code string
+		msgs []pgproto3.FrontendMessage
+	}{
+		{"22P02", []pgproto3.FrontendMessage{&pgproto3.Bind{PreparedStatement: "typed", Parameters: [][]byte{[]byte("bad")}}, &pgproto3.Execute{}, &pgproto3.Sync{}}},
+		{"26000", []pgproto3.FrontendMessage{&pgproto3.Bind{PreparedStatement: "absent"}, &pgproto3.Sync{}}},
+		{"34000", []pgproto3.FrontendMessage{&pgproto3.Execute{Portal: "missing"}, &pgproto3.Sync{}}},
+		{"42601", []pgproto3.FrontendMessage{&pgproto3.Parse{Query: "SELECT 1; SELECT 2"}, &pgproto3.Sync{}}},
+		{"0A000", []pgproto3.FrontendMessage{&pgproto3.Query{String: "LISTEN nothing"}}},
+	} {
+		c.expect('T', "", &pgproto3.Query{String: "BEGIN; INSERT INTO ledger VALUES (1)"})
+		c.expect('E', tc.code, tc.msgs...)
+		c.expect('E', "25P02", &pgproto3.Query{String: "SELECT 1"})
+		r := c.expect('I', "", &pgproto3.Query{String: "COMMIT"})
+		if len(r.tags) != 1 || r.tags[0] != "ROLLBACK" {
+			t.Fatalf("commit after %s: %+v", tc.code, r)
+		}
+	}
+	if n := count(t, admin, "SELECT count(*) FROM ledger"); n != 0 {
+		t.Fatalf("%d rows survived failed blocks", n)
+	}
+}
+
+func TestUnexecutedTransactionEndKeepsBlock(t *testing.T) {
+	sess := &session{inTx: true, savepoints: []savepoint{{name: "keep"}}}
+	sess.observe(&statement{stmtType: duckdb.STATEMENT_TYPE_TRANSACTION, query: "COMMIT"}, errCanceledBeforeRun)
+	if !sess.inTx || !sess.txFailed || len(sess.savepoints) != 1 {
+		t.Fatal("a canceled COMMIT lost the live transaction")
 	}
 }

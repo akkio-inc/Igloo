@@ -128,6 +128,8 @@ func (s *Service) abortUploads(ctx context.Context, r *Request, tables []loaded)
 	n := 0
 	for store, list := range found {
 		for _, u := range list {
+			// Keep the discovery condition on u. A failed precondition must
+			// stop this pass so the next attempt lists the new version.
 			if err := store.Abort(ctx, u); err != nil {
 				errs = append(errs, fmt.Errorf("abort the upload of %s: %w", base(u.Path), err))
 				continue

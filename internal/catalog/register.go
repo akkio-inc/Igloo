@@ -15,6 +15,10 @@ import (
 	"github.com/apache/iceberg-go/table"
 )
 
+// ErrRegistrationRejected means the catalog could not have installed
+// the metadata. Transport failures and post-registration loads never carry it.
+var ErrRegistrationRejected = errors.New("registration rejected")
+
 // Register adds the table whose metadata file is at metadataLoc to the
 // catalog as ident, as the Iceberg REST register endpoint does. With
 // replace, a table already called ident is replaced in the same step; the
@@ -23,7 +27,7 @@ import (
 func (c *Client) Register(ctx context.Context, ident table.Identifier, metadataLoc string, replace bool) (*table.Table, error) {
 	prefix, err := c.prefix(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRegistrationRejected, err)
 	}
 	body, err := json.Marshal(map[string]any{
 		"name":              icecat.TableNameFromIdent(ident),
@@ -31,7 +35,7 @@ func (c *Client) Register(ctx context.Context, ident table.Identifier, metadataL
 		"overwrite":         replace,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRegistrationRejected, err)
 	}
 	ns := strings.Join(icecat.NamespaceFromIdent(ident), "\x1f")
 	endpoint := strings.TrimSuffix(c.uri, "/") + "/v1/" + url.PathEscape(prefix) + "/namespaces/" + url.PathEscape(ns) + "/register"
@@ -41,9 +45,11 @@ func (c *Client) Register(ctx context.Context, ident table.Identifier, metadataL
 	}
 	switch {
 	case status == http.StatusConflict:
-		return nil, fmt.Errorf("%w: %s", icecat.ErrTableAlreadyExists, strings.Join(ident, "."))
+		return nil, fmt.Errorf("%w: %w: %s", ErrRegistrationRejected, icecat.ErrTableAlreadyExists, strings.Join(ident, "."))
 	case status == http.StatusNotFound:
-		return nil, fmt.Errorf("%w: %s", icecat.ErrNoSuchNamespace, ns)
+		return nil, fmt.Errorf("%w: %w: %s", ErrRegistrationRejected, icecat.ErrNoSuchNamespace, ns)
+	case status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusUnauthorized || status == http.StatusUnprocessableEntity:
+		return nil, fmt.Errorf("%w: %w", ErrRegistrationRejected, &apiError{status: status, body: string(data)})
 	case status < 200 || status > 299:
 		return nil, &apiError{status: status, body: string(data)}
 	}

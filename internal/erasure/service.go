@@ -1277,6 +1277,7 @@ func (r *Request) redo(step string) {
 	if at <= slices.Index(steps, StepViews) {
 		// So may views refreshed since the views step began.
 		r.ViewsSince = time.Time{}
+		r.ViewBuilds = nil
 	}
 	for i := range r.Tables {
 		for _, s := range steps[at:] {

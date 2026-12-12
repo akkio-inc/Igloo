@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/duckdb/duckdb-go/v2"
 
+	"github.com/akkio-inc/igloo/internal/ai"
 	"github.com/akkio-inc/igloo/internal/modelpack"
+	"github.com/akkio-inc/igloo/internal/tsfm"
 	"github.com/akkio-inc/igloo/internal/tsforecast/tsforecasttest"
 )
 
@@ -219,3 +222,73 @@ func TestParseOptionsAndFrequencyValidation(t *testing.T) {
 }
 
 func itoa64(v int64) string { return strconv.FormatInt(v, 10) }
+
+func TestMonthEndLayout(t *testing.T) {
+	for _, start := range []int{29, 30, 31} {
+		var ts []int64
+		for i, d := range []int{start, 28, start, min(start, 30)} {
+			ts = append(ts, time.Date(2026, time.January+time.Month(i), d, 0, 0, 0, 0, time.UTC).UnixMicro())
+		}
+		g, err := Layout(ts, []float64{1, 2, 3, 4}, nil)
+		if err != nil || !slices.Equal(g.Values, []float32{1, 2, 3, 4}) || g.Points != 4 {
+			t.Fatalf("January %d: grid %+v, err %v", start, g, err)
+		}
+		// The hosted context begins in February. March must still align
+		// with January's original anchor.
+		s, err := hostedSeries(&job{grid: g, context: g.Values, from: 4, opts: Options{Context: 3}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range s.Values {
+			if got := s.At(ai.Step{Months: 1}, i).UnixMicro(); got != ts[i+1] || g.At(i+1) != got {
+				t.Errorf("January %d: hosted %v, local %v", start, time.UnixMicro(got), time.UnixMicro(g.At(i+1)))
+			}
+		}
+	}
+}
+
+type constantBackend struct{ levels []float64 }
+
+func (b constantBackend) model(name string) (string, bool) { return name, true }
+func (b constantBackend) run(_ context.Context, jobs []*job) ([]tsfm.Forecast, []error) {
+	fs := make([]tsfm.Forecast, len(jobs))
+	for i, j := range jobs {
+		f := tsfm.Forecast{Levels: b.levels, Point: make([]float64, j.horizon)}
+		for k := range f.Point {
+			f.Point[k] = float64(j.context[len(j.context)-1])
+		}
+		for range f.Levels {
+			f.Quantiles = append(f.Quantiles, f.Point)
+		}
+		fs[i] = f
+	}
+	return fs, make([]error, len(jobs))
+}
+
+func TestConstantForecastAnomalyScores(t *testing.T) {
+	var history, targets []any
+	for k, y := range []float64{42, 42, 42, 41, 42, 43} {
+		p := map[string]any{"t": time.UnixMicro(day(k)), "y": y}
+		if k < 3 {
+			history = append(history, p)
+		} else {
+			targets = append(targets, p)
+		}
+	}
+	for _, levels := range [][]float64{{0.5}, {0.1, 0.5, 0.9}} {
+		out, err := detectRows(t.Context(), constantBackend{levels}, [][]any{{"flat", history, targets, "{}"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := out[0].([]any)
+		if len(rows) != 3 {
+			t.Fatalf("got %v", rows)
+		}
+		for i, want := range []float64{0.9998, 0, 0.9998} {
+			row := rows[i].(map[string]any)
+			if math.Abs(row["probability"].(float64)-want) > 1e-10 || row["is_anomaly"] != (want > 0.95) {
+				t.Fatalf("levels %v: %+v", levels, row)
+			}
+		}
+	}
+}

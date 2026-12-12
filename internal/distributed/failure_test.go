@@ -692,6 +692,11 @@ func TestExecutionErrorKeepsWorkers(t *testing.T) {
 // coordinator should keep, run on one machine.
 func TestLimitOverflow(t *testing.T) {
 	h := newHarness(t, 0.01, 3, 2)
+	// A large offset is not itself a finite limit. It imposes no top-N
+	// memory requirement on a worker.
+	if !h.check("SELECT l_orderkey FROM lineitem ORDER BY 1 OFFSET 9223372036854775807") {
+		t.Error("treated OFFSET alone as a worker limit")
+	}
 	for _, q := range []string{
 		`SELECT l_orderkey, l_linenumber FROM lineitem WHERE l_quantity > 10 ORDER BY l_orderkey, l_linenumber LIMIT 9223372036854775807 OFFSET 5`,
 		`SELECT l_orderkey FROM lineitem ORDER BY 1 LIMIT 2000000`,
@@ -1129,4 +1134,208 @@ func TestFootprintKeepsAStatementHere(t *testing.T) {
 	if d.e.memory || d.e.spills || d.onWorkers {
 		t.Errorf("after a run here too: short of memory %v, spills %v, on workers %v (%s)", d.e.memory, d.e.spills, d.onWorkers, d.reason)
 	}
+}
+
+// A worker can serve status while a single response hangs. The retry fits
+// only if the first destination's partial charge is released.
+func TestStalledResultRetriesWithinSpool(t *testing.T) {
+	defer func(d time.Duration) { stallTimeout = d }(stallTimeout)
+	stallTimeout = 300 * time.Millisecond
+	h := newHarness(t, 0.001, 1, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ws := h.co.pool.ready(ctx)
+	if len(ws) != 2 {
+		t.Fatal("workers not ready")
+	}
+	first := h.workers[0]
+	second := h.workers[1]
+	if ws[0].addr != h.lns[0].Addr().String() {
+		first, second = second, first
+	}
+	stalled := make(chan struct{})
+	first.beforeTask = func(rw http.ResponseWriter, r *http.Request) bool {
+		_, _ = io.Copy(io.Discard, r.Body)
+		fmt.Fprint(rw, "{\"rows\":1}\n123456")
+		rw.(http.Flusher).Flush()
+		close(stalled)
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
+		return false
+	}
+	second.beforeTask = func(rw http.ResponseWriter, r *http.Request) bool {
+		_, _ = io.Copy(io.Discard, r.Body)
+		fmt.Fprint(rw, "{\"rows\":1}\n")
+		// The full stream takes longer than the inactivity timeout.
+		for range 4 {
+			fmt.Fprint(rw, "ab")
+			rw.(http.Flusher).Flush()
+			time.Sleep(110 * time.Millisecond)
+		}
+		return false
+	}
+	path := filepath.Join(t.TempDir(), "result")
+	sp := &spool{limit: 10}
+	sp.used.Store(2) // another task
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.co.dispatch(ctx, &taskRequest{Query: "q"}, ws, 0, path, sp)
+		done <- err
+	}()
+	select {
+	case <-stalled:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := h.co.pool.status(ctx, ws[0].addr); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "abababab" || sp.used.Load() != 10 {
+		t.Fatalf("result %q, err %v, retained %d", data, err, sp.used.Load())
+	}
+}
+
+func TestStartupDeadlineCoversScaleAndDiscovery(t *testing.T) {
+	tr, err := newTransport(testSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	opts := PoolOptions{MaxWorkers: 2, StartTimeout: 75 * time.Millisecond, Compute: StartStop{
+		Start: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+	}}
+	p := newPool(opts, tr, "test", nil, slog.Default())
+	before := time.Now()
+	if _, err := p.ensure(ctx, 1, true); !errors.Is(err, context.DeadlineExceeded) || time.Since(before) > time.Second {
+		t.Fatalf("blocked scale: %v in %s", err, time.Since(before))
+	}
+	w, addr, _ := exchangeWorker(t)
+	block := make(chan struct{})
+	defer close(block)
+	w.beforeStatus = func() { <-block }
+	opts.Addresses = []string{addr}
+	opts.Compute = &fakeCompute{}
+	p = newPool(opts, tr, "test", nil, slog.Default())
+	before = time.Now()
+	if _, err := p.ensure(ctx, 1, true); err == nil || time.Since(before) > time.Second {
+		t.Fatalf("blocked discovery: %v in %s", err, time.Since(before))
+	}
+}
+
+func TestStopIdleSerializesDemand(t *testing.T) {
+	tr, err := newTransport(testSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, finish := make(chan struct{}), make(chan struct{})
+	compute := StartStop{Stop: func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-finish:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	p := newPool(PoolOptions{MaxWorkers: 1, IdleAfter: time.Second, Compute: compute}, tr, "test", nil, slog.Default())
+	stopped := make(chan bool, 1)
+	go func() { stopped <- p.stopIdle(t.Context(), []*worker{{status: workerStatus{IdleSeconds: 60}}}) }()
+	<-started
+	kept := make(chan func(), 1)
+	go func() { kept <- p.keep() }()
+	select {
+	case release := <-kept:
+		release()
+		close(finish)
+		t.Fatal("admitted a new statement while stopping its workers")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(finish)
+	if !<-stopped {
+		t.Fatal("did not stop")
+	}
+	(<-kept)()
+}
+
+func TestWorkerShutdownJoinsCanceledHandlers(t *testing.T) {
+	w, addr, client := exchangeWorker(t)
+	entered, left := make(chan struct{}), make(chan struct{})
+	w.beforeTask = func(_ http.ResponseWriter, r *http.Request) bool {
+		close(entered)
+		<-r.Context().Done()
+		close(left)
+		return false
+	}
+	go func() {
+		resp, err := client.Post("https://"+addr+tasksPath, "application/json", strings.NewReader("{}"))
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no task")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := w.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("shutdown: %v", err)
+	}
+	select {
+	case <-left:
+	default:
+		t.Fatal("shutdown returned before cancellation finished")
+	}
+	if _, err := os.Stat(w.opts.TempDir); !os.IsNotExist(err) {
+		t.Errorf("worker scratch remains: %v", err)
+	}
+}
+
+func TestScratchIsPrivate(t *testing.T) {
+	h := newHarness(t, 0.001, 1, 1)
+	worker := h.workers[0]
+	check := func(dir string, open func() (string, func() error, error)) {
+		t.Helper()
+		path := filepath.Join(dir, "live")
+		if err := os.WriteFile(path, []byte("active"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		other, closeOther, err := open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other == dir {
+			t.Fatal("shared scratch directory")
+		}
+		if err := closeOther(); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "active" {
+			t.Fatalf("lost live file: %v", err)
+		}
+	}
+	check(worker.opts.TempDir, func() (string, func() error, error) {
+		opts := worker.opts
+		opts.TempDir = filepath.Dir(filepath.Dir(opts.TempDir))
+		w, err := NewWorker(opts, h.log)
+		if err != nil {
+			return "", nil, err
+		}
+		return w.opts.TempDir, w.Close, nil
+	})
+	check(h.co.dir, func() (string, func() error, error) {
+		co, err := NewCoordinator(h.co.opts, h.log)
+		if err != nil {
+			return "", nil, err
+		}
+		return co.dir, co.Close, nil
+	})
 }

@@ -2,6 +2,8 @@ package erasure
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -9,7 +11,7 @@ import (
 	"github.com/akkio-inc/igloo/internal/tasks"
 )
 
-// maxHops bounds how far lineage follows tables written from tables.
+// maxHops bounds history searches. Live view dependencies have no hop limit.
 const maxHops = 3
 
 // writeTarget matches the start of a statement that writes a table, and
@@ -34,9 +36,27 @@ func (s *Service) downstream(ctx context.Context, r *Request) ([]Downstream, err
 		ours[strings.ToLower(t.Name)] = true
 		frontier = append(frontier, t.Name)
 	}
+	// Take one job inventory for the traversal, regardless of chain depth.
+	type jobWrite struct{ target, statement, via string }
+	var jobs []jobWrite
+	if s.opts.Jobs != nil {
+		for _, k := range []struct{ kind, via string }{{tasks.KindMaterializedView, "materialized view"}, {tasks.KindDynamicTable, "dynamic table"}, {tasks.KindTask, "task"}} {
+			list, err := s.opts.Jobs.Store().Jobs(ctx, k.kind)
+			if err != nil {
+				return nil, err
+			}
+			for _, j := range list {
+				target := j.Name
+				if k.kind == tasks.KindTask {
+					target = s.target(j.Statement)
+				}
+				jobs = append(jobs, jobWrite{target, j.Statement, k.via})
+			}
+		}
+	}
 	found := map[string]*Downstream{}
 	var order []string
-	for hop := 0; hop < maxHops && len(frontier) > 0; hop++ {
+	for hop := 0; len(frontier) > 0; hop++ {
 		var next []string
 		add := func(target string, from []string, via string) {
 			// A statement that names the table it writes, as all do,
@@ -58,7 +78,7 @@ func (s *Service) downstream(ctx context.Context, r *Request) ([]Downstream, err
 			order = append(order, key)
 			next = append(next, target)
 		}
-		if s.opts.Lineage != nil {
+		if hop < maxHops && s.opts.Lineage != nil {
 			full := make([]string, len(frontier))
 			short := make([]string, len(frontier))
 			for i, t := range frontier {
@@ -89,27 +109,14 @@ func (s *Service) downstream(ctx context.Context, r *Request) ([]Downstream, err
 				}
 			}
 		}
-		if s.opts.Jobs != nil {
-			for _, k := range []struct{ kind, via string }{{tasks.KindMaterializedView, "materialized view"}, {tasks.KindDynamicTable, "dynamic table"}, {tasks.KindTask, "task"}} {
-				kind, via := k.kind, k.via
-				jobs, err := s.opts.Jobs.Store().Jobs(ctx, kind)
-				if err != nil {
-					return nil, err
-				}
-				for _, j := range jobs {
-					var from []string
-					for _, t := range frontier {
-						if names(j.Statement, t) {
-							from = append(from, t)
-						}
-					}
-					target := j.Name
-					if kind == tasks.KindTask {
-						target = s.target(j.Statement)
-					}
-					add(target, from, via)
+		for _, j := range jobs {
+			var from []string
+			for _, t := range frontier {
+				if names(j.statement, t) {
+					from = append(from, t)
 				}
 			}
+			add(j.target, from, j.via)
 		}
 		frontier = next
 	}
@@ -158,3 +165,35 @@ func names(text, table string) bool {
 
 // shortName is a table's name without its namespace.
 func shortName(table string) string { return table[strings.LastIndex(table, ".")+1:] }
+
+// viewOrder visits dependencies before their readers. Discovery order and
+// inclusion in the initial set of affected tables imply no ordering.
+func viewOrder(inputs map[string][]string) ([]string, error) {
+	var order []string
+	visiting, done := map[string]bool{}, map[string]bool{}
+	var visit func(string) error
+	visit = func(name string) error {
+		deps, isView := inputs[name]
+		if !isView || done[name] {
+			return nil
+		}
+		if visiting[name] {
+			return fmt.Errorf("cyclic view dependency at %s", name)
+		}
+		visiting[name] = true
+		for _, dep := range deps {
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		done[name] = true
+		order = append(order, name)
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(inputs)) {
+		if err := visit(name); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
+}

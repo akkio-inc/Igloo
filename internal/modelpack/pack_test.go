@@ -220,6 +220,41 @@ func TestLoadVerifiesFiles(t *testing.T) {
 	}
 }
 
+func TestLoadDetectsReplacementWithSameTimestamp(t *testing.T) {
+	t.Parallel()
+	s := newServer(t, map[string][]byte{})
+	m := testManifest(s, "tiny-test")
+	dir := t.TempDir()
+	if _, err := Install(t.Context(), dir, m, Source{Client: s.srv.Client()}); err != nil {
+		t.Fatal(err)
+	}
+	p := Open(dir)
+	old, err := p.Load(m.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Swap just the weights for a different file of identical size and
+	// timestamp, leaving the original manifest in place.
+	path := old.Path("model.safetensors")
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := filepath.Join(dir, "replacement")
+	if err := os.WriteFile(replacement, []byte(strings.Repeat("v", int(st.Size()))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Load(m.Name); !errors.Is(err, ErrVerify) {
+		t.Fatalf("unverified replacement accepted: %v", err)
+	}
+}
+
 func TestCatalog(t *testing.T) {
 	t.Parallel()
 	names := map[string]bool{}
@@ -330,6 +365,44 @@ func TestInstallFromMirrorAndDirectory(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir2); len(entries) != 0 {
 		t.Errorf("%d entries after remove", len(entries))
+	}
+}
+
+func TestDownloadRetriesStalledBody(t *testing.T) {
+	t.Parallel()
+	const idle = 250 * time.Millisecond
+	data := []byte("weights")
+	var requests atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt := requests.Add(1)
+		for i, b := range data {
+			_, _ = w.Write([]byte{b})
+			w.(http.Flusher).Flush()
+			if attempt == 1 {
+				// The headers and one byte arrived, then the mirror stalled.
+				<-r.Context().Done()
+				return
+			}
+			if i+1 < len(data) {
+				// The retry makes progress but takes longer than idle in total.
+				time.Sleep(idle / 4)
+			}
+		}
+	}))
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "weights")
+	f := File{Path: "weights", URL: s.URL, SHA256: sum(data), Size: int64(len(data))}
+	if err := fetch(ctx, path, "test", f, Source{Client: s.Client()}, idle); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("got %d attempts, want 2", requests.Load())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != string(data) {
+		t.Fatalf("downloaded %q, %v", b, err)
 	}
 }
 

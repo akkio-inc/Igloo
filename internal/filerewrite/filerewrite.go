@@ -308,6 +308,9 @@ func deleteBytes(tasks []table.FileScanTask) int64 {
 	seen := map[string]bool{}
 	var n int64
 	for _, t := range tasks {
+		// The ordinary reader also indexes each planned (delete file,
+		// target) pair, even for a target with no matching positions.
+		n += int64(len(t.DeleteFiles)) * deleteRowBytes
 		for _, d := range append(append([]iceberg.DataFile(nil), t.DeleteFiles...), t.EqualityDeleteFiles...) {
 			if !seen[d.FilePath()] {
 				seen[d.FilePath()] = true
@@ -379,7 +382,7 @@ func Rewrite(ctx context.Context, tbl *table.Table, fs iceio.IO, tasks []table.F
 	read, perFile := tasks, false
 	if errors.Is(err, ErrOverBudget) && positionsOnly(tasks) {
 		// The deletes are what does not fit: applied a file at a time,
-		// they may (see positions.go).
+		// they may. Reserve the same bitmap bytes the allocator will charge.
 		if lay, err = Plan(budget, rowBytes, 2*rowGroup+fileDeleteBytes(tasks), maxRowGroup); err == nil {
 			read, perFile = withoutDeletes(tasks), true
 		}

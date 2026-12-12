@@ -130,3 +130,65 @@ func TestBranchesStayUnderDistinctOn(t *testing.T) {
 		t.Errorf("%s; left out %d\n%s", msg, plan.pruned, plan.describe())
 	}
 }
+
+// Compare the rewritten query with its source in the same DuckDB session,
+// even when the planner correctly declines to distribute the remaining SQL.
+func checkPlannerRewrite(t *testing.T, h *harness, q string, stmt node) {
+	t.Helper()
+	rewritten, err := h.co.parser.print(stmt)
+	if err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	want, _, err := h.query(t.Context(), q)
+	if err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	got, _, err := h.query(t.Context(), rewritten)
+	if err != nil {
+		t.Fatalf("%s: %v", rewritten, err)
+	}
+	if msg := compareRows(want, got, true); msg != "" {
+		t.Errorf("%s became %s: %s", q, rewritten, msg)
+	}
+}
+
+func TestPlannerUnionBindings(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("a", "range(5)", 2)
+	h.addTable("b", "range(9)", 2)
+	env := harnessEnv{h}
+	for _, tc := range []struct {
+		query  string
+		pruned int
+		nocase bool
+	}{
+		{`SELECT count(*) FROM (SELECT 1::INTEGER AS k FROM a UNION ALL SELECT 2::BIGINT FROM b) u WHERE typeof(k) = 'BIGINT'`, 0, false},
+		{`SELECT count(*) FROM (SELECT 1 AS k FROM a UNION ALL SELECT '2' FROM b) u WHERE typeof(k) = 'VARCHAR'`, 0, false},
+		{`SELECT count(*) FROM (SELECT 1 AS k FROM a UNION ALL SELECT 2::DOUBLE FROM b UNION ALL SELECT 'x' FROM a) u
+			WHERE k IN ('1.0', 'x')`, 2, false},
+		{`SELECT count(*) FROM (SELECT CASE WHEN range = 0 THEN 1 ELSE 2::DOUBLE END AS k FROM a UNION ALL SELECT 'x' FROM b) u
+			WHERE k IN ('1.0', 'x')`, 1, false},
+		{`WITH u(a, b) AS (SELECT 'drop', 'keep' FROM a UNION ALL SELECT 'keep', 'drop' FROM b)
+			SELECT count(*) FROM u AS r(b, a) WHERE r.a = 'keep'`, 1, false},
+		{`WITH u(x, b) AS (SELECT 'drop', 'keep' FROM a UNION ALL SELECT 'keep', 'drop' FROM b)
+			SELECT count(*) FROM u AS r(a) WHERE r.b = 'keep'`, 1, false},
+		{`SELECT count(*) FROM (SELECT 'drop' AS a, 'keep' AS b FROM a UNION ALL SELECT 'keep', 'drop' FROM b) r(b, a) WHERE r.a = 'keep'`, 1, false},
+		{`SELECT count(*) FROM (SELECT 'A' AS k FROM a UNION ALL SELECT 'a' FROM b) u WHERE k = 'a'`, 0, true},
+	} {
+		if tc.nocase {
+			h.exec("SET default_collation = 'nocase'")
+		}
+		stmt, err := h.co.parser.parse(tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pl := newPlanner(t.Context(), env, h.co.parser, h.co.aggregates(t.Context(), env), planOptions{})
+		if n := pl.pruneBranches(stmt); n != tc.pruned {
+			t.Errorf("%s: pruned %d, want %d", tc.query, n, tc.pruned)
+		}
+		checkPlannerRewrite(t, h, tc.query, stmt)
+		if tc.nocase {
+			h.exec("RESET default_collation")
+		}
+	}
+}

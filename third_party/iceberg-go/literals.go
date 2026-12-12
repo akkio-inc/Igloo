@@ -34,6 +34,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/parquet/variant"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/google/uuid"
 )
 
@@ -1297,6 +1298,33 @@ func (d DecimalLiteral) Decrement() Literal {
 	d.Val = d.Val.Sub(decimal128.FromU64(1))
 
 	return d
+}
+
+// marshalFixed sign-extends the unscaled value to the Avro schema width.
+func (d DecimalLiteral) marshalFixed(typ DecimalType) ([]byte, error) {
+	width := internal.DecimalRequiredBytes(typ.precision)
+	if width < 1 || typ.scale < 0 || typ.scale > typ.precision || d.Scale < 0 || d.Scale > 38 {
+		return nil, fmt.Errorf("invalid decimal scale or precision for %s", typ)
+	}
+	v, err := d.Val.Rescale(int32(d.Scale), int32(typ.scale))
+	if err != nil || !v.FitsInPrecision(int32(typ.precision)) {
+		return nil, fmt.Errorf("%s does not fit %s", d, typ)
+	}
+	data, err := (DecimalLiteral{Val: v, Scale: typ.scale}).MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > width {
+		return nil, fmt.Errorf("%s exceeds %d bytes", d, width)
+	}
+	out := make([]byte, width)
+	if data[0]&0x80 != 0 {
+		for i := range width - len(data) {
+			out[i] = 0xff
+		}
+	}
+	copy(out[width-len(data):], data)
+	return out, nil
 }
 
 func (d DecimalLiteral) MarshalBinary() (data []byte, err error) {

@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -439,4 +440,110 @@ func TestParseJobCommands(t *testing.T) {
 			t.Errorf("%s taken for a job statement", sql)
 		}
 	}
+}
+
+func TestTaskReplacementGeneration(t *testing.T) {
+	t.Parallel()
+	ls := startLoadServer(t)
+	ctx := t.Context()
+	mustExec(t, ls.admin, "CREATE TABLE lake.public.ticks (n INTEGER)")
+	mustExec(t, ls.admin, "CREATE TASK tick SCHEDULE '1 hour' AS INSERT INTO lake.public.ticks VALUES (1)")
+	job := func() tasks.Job {
+		j, err := ls.tasks.Store().Job(ctx, tasks.KindTask, "tick")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	old := job()
+	mustExec(t, ls.admin, "CREATE OR REPLACE TASK tick SCHEDULE '1 hour' AS INSERT INTO lake.public.ticks VALUES (2)")
+	current := job()
+	if current.Generation == old.Generation || old.Generation == 0 {
+		t.Fatal("replacement reused generation")
+	}
+	if _, err := ls.srv.RunJob(ctx, old); !errors.Is(err, tasks.ErrSkipped) {
+		t.Fatalf("obsolete SQL: %v", err)
+	}
+	run, err := ls.tasks.RunNow(ctx, ls.srv, old)
+	if !errors.Is(err, tasks.ErrSkipped) || run.Generation != old.Generation {
+		t.Fatalf("stale run: %+v %v", run, err)
+	}
+	if err := ls.srv.alterJob(ctx, auth.User{Role: auth.RoleAdmin}, jobCommand{action: "RESUME", kind: old.Kind}, old); !errors.Is(err, tasks.ErrNotFound) {
+		t.Fatalf("stale ALTER: %v", err)
+	}
+	if j := job(); j.State != tasks.StateSuspended || j.LastRun != nil || j.Generation != current.Generation {
+		t.Fatalf("replacement changed: %+v", j)
+	}
+	mustExec(t, ls.admin, "EXECUTE TASK tick")
+	if j := job(); j.LastRun == nil || j.LastRun.Generation != current.Generation {
+		t.Fatalf("wrong run: %+v", j.LastRun)
+	}
+	expectRows(t, ls.admin, "SELECT n FROM lake.public.ticks", "2")
+}
+
+func TestTaskInlineCronTimezone(t *testing.T) {
+	t.Parallel()
+	ls := startLoadServer(t)
+	for _, q := range []string{
+		"CREATE TASK dawn SCHEDULE 'USING CRON 0 6 * * * America/New_York' AS SELECT 1",
+		"ALTER TASK dawn SET SCHEDULE 'USING CRON 0 6 * * * America/New_York'",
+	} {
+		mustExec(t, ls.admin, q)
+		mustExec(t, ls.admin, "ALTER TASK dawn RESUME")
+		mustExec(t, ls.admin, "ALTER TASK dawn SUSPEND")
+		mustExec(t, ls.admin, "ALTER TASK dawn RESUME")
+		j, err := ls.tasks.Store().Job(t.Context(), tasks.KindTask, "dawn")
+		if err != nil || j.Timezone != "America/New_York" {
+			t.Fatalf("after %s: %+v %v", q, j, err)
+		}
+		loc, err := time.LoadLocation(j.Timezone)
+		if err != nil || j.NextRun.In(loc).Hour() != 6 {
+			t.Fatalf("resumed at %v: %v", j.NextRun, err)
+		}
+		for day, hour := range map[int]int{7: 11, 8: 10} {
+			start := time.Date(2026, time.March, day, 0, 0, 0, 0, time.UTC)
+			_, next, err := parseSchedule(j.Schedule, j.Timezone, start)
+			if err != nil || !next.Equal(start.Add(time.Duration(hour)*time.Hour)) {
+				t.Fatalf("after %s on March %d: %v %v", q, day, next, err)
+			}
+		}
+	}
+}
+
+// Replace the definition after the scheduler's last check under its
+// lease, while the runner is resolving the unchanged owner.
+type replaceOnOwnerLookup struct {
+	auth.Store
+	jobs tasks.Store
+}
+
+func (u replaceOnOwnerLookup) Get(ctx context.Context, name string) (auth.User, error) {
+	if run, ok := tasks.RunOf(ctx); ok && run.Name == "during_login" {
+		err := u.jobs.CreateJob(ctx, tasks.Job{Kind: run.Kind, Name: run.Name, Owner: name, State: tasks.StateSuspended, Statement: "SELECT 2"}, true)
+		if err != nil {
+			return auth.User{}, err
+		}
+	}
+	return u.Store.Get(ctx, name)
+}
+
+func TestTaskReplacedBeforeExecution(t *testing.T) {
+	t.Parallel()
+	store := tasks.NewMemoryStore()
+	sched := tasks.NewScheduler(store, tasks.Options{})
+	cs := startCatalogServer(t, func(o *Options) { o.Tasks = sched; o.Users = replaceOnOwnerLookup{o.Users, store} })
+	mustExec(t, cs.admin, "CREATE TASK during_login SCHEDULE '1 hour' AS DELETE FROM lake.public.orders")
+	ctx := t.Context()
+	j, err := store.Job(ctx, tasks.KindTask, "during_login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = sched.RunNow(ctx, cs.srv, j); !errors.Is(err, tasks.ErrSkipped) {
+		t.Fatalf("obsolete task: %v", err)
+	}
+	got, err := store.Job(ctx, j.Kind, j.Name)
+	if err != nil || got.Generation == j.Generation || got.LastRun != nil || got.Statement != "SELECT 2" {
+		t.Fatalf("replacement: %+v %v", got, err)
+	}
+	expectRows(t, cs.admin, "SELECT count(*) FROM lake.public.orders", "2")
 }

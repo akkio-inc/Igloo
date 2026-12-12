@@ -1,8 +1,11 @@
 package distributed
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +15,8 @@ import (
 	"time"
 
 	icebergio "github.com/apache/iceberg-go/io"
+
+	"github.com/akkio-inc/igloo/internal/prefetch"
 )
 
 // fakeLedger is the erasure requests' ledger, as coordinators keep workers
@@ -475,4 +480,117 @@ func TestFarFutureErasure(t *testing.T) {
 			t.Errorf("did not allow for a clock ahead: %d", got)
 		}
 	})
+}
+
+type pausedPrefetch struct {
+	*os.File
+	started, release chan struct{}
+}
+
+func (r *pausedPrefetch) ETag() string { return "test" }
+func (r *pausedPrefetch) ReadAt(buf []byte, off int64) (int, error) {
+	select {
+	case <-r.started:
+	default:
+		close(r.started)
+	}
+	<-r.release
+	return r.File.ReadAt(buf, off)
+}
+
+type pausedResponse struct {
+	*httptest.ResponseRecorder
+	started, release chan struct{}
+}
+
+func (r *pausedResponse) Write(buf []byte) (int, error) {
+	select {
+	case <-r.started:
+	default:
+		close(r.started)
+	}
+	<-r.release
+	return r.ResponseRecorder.Write(buf)
+}
+
+func TestPurgeDuringResultTransfer(t *testing.T) {
+	h := newHarness(t, 0.001, 1, 1)
+	w := h.workers[0]
+	li := h.tables["lineitem"]
+	file := h.files[li.key()][0]
+	dir := t.TempDir()
+	reads := &pausedPrefetch{started: make(chan struct{}), release: make(chan struct{})}
+	p, err := prefetch.New(prefetch.Options{Dir: dir, Concurrency: 1, BlockSize: 4096, Open: func(ctx context.Context, path string) (prefetch.Object, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		reads.File = f
+		return reads, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	out := &pausedResponse{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{}), release: make(chan struct{})}
+	releaseRead := sync.OnceFunc(func() { close(reads.release) })
+	defer releaseRead()
+	releaseResponse := sync.OnceFunc(func() { close(out.release) })
+	defer releaseResponse()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	canceled := make(chan struct{})
+	w.opts.Prefetch = func(task context.Context, scans []Scan) {
+		f := scans[0].Files[0]
+		stop := p.Start(task, []prefetch.Scan{{Files: []prefetch.File{{Path: f.Path, Size: f.Size}}, Whole: true}})
+		go func() { <-task.Done(); close(canceled); stop() }()
+		select {
+		case <-reads.started:
+		case <-ctx.Done():
+		}
+	}
+	w.opts.Erasure.Hold = p.Hold
+	w.opts.Erasure.Purge = func(context.Context) error { return clearDir(dir) }
+	request := taskRequest{Query: "q", Version: "test", SQL: "SELECT count(*) AS n FROM __igloo_split",
+		Views: []viewDef{{Name: "__igloo_split", Columns: li.Columns, Files: []string{file.Path}, Prefetch: &viewPrefetch{Sizes: []int64{file.Size}}}}}
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		w.serveTask(out, httptest.NewRequestWithContext(ctx, "POST", tasksPath, bytes.NewReader(body)))
+	}()
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("result transfer kept prefetch alive")
+	}
+	w.runningMu.Lock()
+	running := len(w.running)
+	w.runningMu.Unlock()
+	if running != 1 {
+		t.Fatal("purge barrier opened before prefetch finished")
+	}
+	releaseRead()
+	select {
+	case <-out.started:
+	case <-ctx.Done():
+		t.Fatal("response did not start")
+	}
+	w.erasureMu.Lock()
+	err = w.purgeLocked(ctx, 5)
+	w.erasureMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseResponse()
+	<-finished
+	if out.Code != 200 {
+		t.Fatalf("task failed: %s", out.Body.String())
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("old reads refilled cache: %v, %v", files, err)
+	}
 }

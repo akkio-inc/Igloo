@@ -69,6 +69,9 @@ func (e *Engine) Background(ctx context.Context) (*Engine, error) {
 	}
 	e.bgMu.Lock()
 	defer e.bgMu.Unlock()
+	if e.bgClosed {
+		return nil, errors.New("engine is closed")
+	}
 	if e.bg != nil {
 		return e.bg, nil
 	}
@@ -86,9 +89,7 @@ func (e *Engine) Background(ctx context.Context) (*Engine, error) {
 		}
 		return nil, err
 	}
-	e.bg = bg
-	e.bgStop = make(chan struct{})
-	go e.balanceMemory(bg, e.bgStop)
+	e.startBalancing(bg)
 	e.log.Info("opened the DuckDB for heavy statements", "nice", backgroundNice)
 	return bg, nil
 }
@@ -224,14 +225,15 @@ func (e *Engine) balanceNow() {
 	}
 }
 
-// balanceMemory weighs the two limits every balanceEvery until stop.
-func (e *Engine) balanceMemory(bg *Engine, stop <-chan struct{}) {
+// startBalancing publishes bg and starts the balancer under bgMu.
+func (e *Engine) startBalancing(bg *Engine) {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		<-stop
-		cancel()
-	}()
+	e.bg, e.bgStop = bg, cancel
+	e.bgBalances.Go(func() { e.balanceMemory(ctx) })
+}
+
+// balanceMemory weighs the two limits every balanceEvery until canceled.
+func (e *Engine) balanceMemory(ctx context.Context) {
 	t := time.NewTicker(balanceEvery)
 	defer t.Stop()
 	for {
@@ -249,10 +251,15 @@ func (e *Engine) balanceMemory(bg *Engine, stop <-chan struct{}) {
 func (e *Engine) balance(ctx context.Context) {
 	e.bgMu.Lock()
 	bg := e.bg
-	e.bgMu.Unlock()
 	if bg == nil {
+		e.bgMu.Unlock()
 		return
 	}
+	// Register before Close can detach bg, even if another balance is
+	// still running and this one has to wait for balanceMu.
+	e.bgBalances.Add(1)
+	e.bgMu.Unlock()
+	defer e.bgBalances.Done()
 	e.balanceMu.Lock()
 	defer e.balanceMu.Unlock()
 	total := e.limit.Load()

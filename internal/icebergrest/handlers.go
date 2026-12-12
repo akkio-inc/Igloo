@@ -345,6 +345,7 @@ func (s *Server) createTable(c *call) error {
 		return err
 	}
 	var req struct {
+		Stage      bool              `json:"stage-create"`
 		Name       string            `json:"name"`
 		Location   string            `json:"location"`
 		Properties map[string]string `json:"properties"`
@@ -385,6 +386,7 @@ func (s *Server) createTable(c *call) error {
 	if err != nil {
 		return err
 	}
+	c.created = !req.Stage
 	s.recordOwner(c, o)
 	// The new table is empty, and its creator fills it, as with CREATE
 	// TABLE AS.
@@ -448,7 +450,11 @@ func (s *Server) vend(c *call, ns []string, o auth.Object, t *loadResult, write 
 	if !c.who.admin() {
 		assigned, err := s.assignedLocation(c, ns, t)
 		if err != nil {
-			return nil, err
+			var api *apiError
+			if errors.As(err, &api) && api.catalogDenied {
+				return nil, err
+			}
+			return nil, c.credentialFailure(ns, o, err)
 		}
 		if !assigned {
 			s.log.Warn("no storage credentials for a table that is not where the catalog put it",
@@ -466,10 +472,22 @@ func (s *Server) vend(c *call, ns []string, o auth.Object, t *loadResult, write 
 	}
 	if err != nil {
 		s.log.Warn("could not vend storage credentials", "location", location, "err", err)
-		return nil, errorf(http.StatusServiceUnavailable, errUnavailable, "could not get storage credentials for the table; try again")
+		return nil, c.credentialFailure(ns, o, errorf(http.StatusServiceUnavailable, errUnavailable, "could not get storage credentials for the table; try again"))
 	}
 	c.detail = access.credentials()
 	return &creds, nil
+}
+
+// After a committed create, return sanitized metadata without credentials.
+// Clients can reload the existing table instead of repeating the POST.
+func (c *call) credentialFailure(ns []string, o auth.Object, err error) error {
+	if !c.created {
+		return err
+	}
+	c.detail = "table created, storage credentials unavailable"
+	c.w.Header().Set("Location", "/v1/"+tablePathOf(ns, o.Table))
+	c.w.Header().Set("X-Igloo-Credentials", "unavailable, reload the created table with GET to obtain credentials")
+	return nil
 }
 
 // assignedLocation reports whether table t is where Lakekeeper put it when

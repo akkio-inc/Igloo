@@ -39,8 +39,9 @@ type cursor struct {
 	st   *statement
 	rows driver.Rows
 	// hold keeps the cursor open after the transaction that declared it.
-	hold bool
-	done bool
+	hold      bool
+	committed bool // a holdable cursor promoted by an earlier transaction
+	done      bool
 }
 
 func (c *cursor) close() {
@@ -64,7 +65,7 @@ func unquoteName(s string) string {
 // cursorCommand handles DECLARE, FETCH and CLOSE.
 func (s *Server) cursorCommand(ctx context.Context, sess *session, user auth.User, q wire.Query) (wire.PreparedStatements, bool, error) {
 	if m := declareCursor.FindStringSubmatch(q.Query); m != nil {
-		ps, err := s.declareCursor(ctx, sess, user, unquoteName(m[1]), strings.EqualFold(m[2], "WITH"), m[3], q.ParameterOIDs, q.Query)
+		ps, err := s.declareCursor(ctx, sess, user, unquoteName(m[1]), strings.EqualFold(m[2], "WITH"), m[3], q)
 		return ps, true, err
 	}
 	if m := fetchCursor.FindStringSubmatch(q.Query); m != nil && !strings.EqualFold(m[3], "ALL") {
@@ -99,7 +100,7 @@ func (s *Server) cursorCommand(ctx context.Context, sess *session, user auth.Use
 		name := unquoteName(m[1])
 		return wire.Prepared(wire.NewStatement(s.audited(sess, q.Query, func(ctx context.Context, w wire.DataWriter, _ []wire.Parameter) error {
 			if all {
-				sess.closeCursors(ctx, true)
+				sess.closeCursors(ctx)
 				return w.Complete("CLOSE CURSOR ALL")
 			}
 			if _, ok := sess.cursors[name]; !ok {
@@ -113,8 +114,8 @@ func (s *Server) cursorCommand(ctx context.Context, sess *session, user auth.Use
 }
 
 // text is the whole DECLARE statement, for the history.
-func (s *Server) declareCursor(ctx context.Context, sess *session, user auth.User, name string, hold bool, query string, oids []uint32, text string) (wire.PreparedStatements, error) {
-	st, err := s.prepareStatement(ctx, sess, user, query, oids)
+func (s *Server) declareCursor(ctx context.Context, sess *session, user auth.User, name string, hold bool, query string, q wire.Query) (wire.PreparedStatements, error) {
+	st, err := s.prepareStatement(ctx, sess, user, query, q.ParameterOIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +125,10 @@ func (s *Server) declareCursor(ctx context.Context, sess *session, user auth.Use
 	}
 
 	var ps *wire.PreparedStatement
-	ps = wire.NewStatement(s.audited(sess, text, func(ctx context.Context, w wire.DataWriter, params []wire.Parameter) error {
+	ps = wire.NewStatement(s.audited(sess, q.Query, func(ctx context.Context, w wire.DataWriter, params []wire.Parameter) error {
+		if q.SimpleQuery {
+			defer sess.release(ps) //nolint:errcheck
+		}
 		if _, ok := sess.cursors[name]; ok {
 			return pgerror.WithCode(fmt.Errorf("cursor %q already exists", name), codes.DuplicateCursor)
 		}
@@ -132,38 +136,39 @@ func (s *Server) declareCursor(ctx context.Context, sess *session, user auth.Use
 		if err != nil {
 			return pgerror.WithCode(err, codes.InvalidTextRepresentation)
 		}
-		// Rechecking and preparing the cursor's own statement both look the
-		// catalog's tables up (see holdCatalog).
-		relist := s.shareCatalog(sess)
-		err = s.recheck(ctx, sess, st)
-		var own *statement
-		if err == nil {
-			// The cursor gets a statement of its own, which lives as long as
-			// it does; the one prepared here is released with the DECLARE.
-			own, err = prepare(ctx, sess.conn, st.query, st.params)
-		}
-		relist()
-		if err != nil {
-			return pgError(err)
-		}
 		start := time.Now()
 		var rows driver.Rows
-		releaseCatalog := s.catalogRunLock(sess, st)
+		var own *statement
 		err = sess.runCancelable(ctx, query, func(ctx context.Context) error {
-			var err error
+			defer s.catalogRunLock(sess, st)()
+			relist := s.shareCatalog(sess)
+			err := s.recheck(ctx, sess, st)
+			if err == nil {
+				own, err = prepare(ctx, sess.conn, st.query, st.params)
+			}
+			relist()
+			if err != nil {
+				return err
+			}
+			if _, network := wire.GetSession(ctx); network && !q.SimpleQuery && !sess.inTx {
+				if err := s.beginImplicit(ctx, sess); err != nil {
+					return err
+				}
+			}
 			rows, err = own.stmt.QueryContext(ctx, args)
 			return err
 		})
-		releaseCatalog()
 		s.metrics.query(start, err)
 		if err != nil {
-			_ = own.close()
+			if own != nil {
+				_ = own.close()
+			}
 			return pgError(err)
 		}
 		if sess.cursors == nil {
 			sess.cursors = map[string]*cursor{}
 		}
-		sess.cursors[name] = &cursor{st: own, rows: rows, hold: hold}
+		sess.cursors[name] = &cursor{st: own, rows: rows, hold: hold, committed: hold && !sess.inTx}
 		// psycopg describes the cursor as a protocol-level portal of the
 		// same name, as PostgreSQL allows.
 		sess.describePortal(ctx, name, own.columns)
@@ -219,13 +224,21 @@ func (sess *session) closeCursor(ctx context.Context, name string) {
 	}
 }
 
-// closeCursors closes the session's cursors: all of them, or only those
-// without WITH HOLD, which a transaction's end closes.
-func (sess *session) closeCursors(ctx context.Context, all bool) {
+// endCursors promotes WITH HOLD only on commit of its declaring transaction.
+func (sess *session) endCursors(ctx context.Context, commit bool) {
 	for name, c := range sess.cursors {
-		if all || !c.hold {
+		if c.hold && commit {
+			c.committed = true
+		}
+		if !c.committed {
 			sess.closeCursor(ctx, name)
 		}
+	}
+}
+
+func (sess *session) closeCursors(ctx context.Context) {
+	for name := range sess.cursors {
+		sess.closeCursor(ctx, name)
 	}
 }
 

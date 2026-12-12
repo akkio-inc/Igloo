@@ -19,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/akkio-inc/igloo/internal/modelpack"
 )
@@ -75,7 +76,7 @@ func Architectures() []string {
 	return out
 }
 
-// Loader loads models from a pack and keeps them for the process.
+// Loader keeps the latest verified revision of each model.
 type Loader struct {
 	pack *modelpack.Pack
 
@@ -84,11 +85,47 @@ type Loader struct {
 }
 
 type loadedModel struct {
-	once  sync.Once
+	mu    sync.Mutex
 	model Model
-	err   error
 	from  *modelpack.Model
 }
+
+// A mapping starts with one reference from the loader. A forecast (or a
+// whole batch) keeps the mapping alive even if a replacement drops that
+// reference. A handle must never resurrect an unmapped revision.
+type modelMapping struct {
+	refs  atomic.Int64
+	close func() error
+}
+
+func newMapping(t *modelpack.Tensors) *modelMapping {
+	m := &modelMapping{close: t.Close}
+	m.refs.Store(1)
+	return m
+}
+
+func (m *modelMapping) retain() bool {
+	for n := m.refs.Load(); n > 0; n = m.refs.Load() {
+		if m.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *modelMapping) release() {
+	if m.refs.Add(-1) == 0 {
+		_ = m.close()
+	}
+}
+
+type mappedModel interface {
+	Model
+	retain() bool
+	release()
+}
+
+var errRetired = errors.New("forecasting model was replaced; load the current revision")
 
 // NewLoader returns a loader of pack's models.
 func NewLoader(pack *modelpack.Pack) *Loader {
@@ -99,7 +136,7 @@ func NewLoader(pack *modelpack.Pack) *Loader {
 func (l *Loader) Pack() *modelpack.Pack { return l.pack }
 
 // Load returns the forecasting model name: verified by the pack, loaded
-// once. It never downloads anything.
+// once per revision. It never downloads anything.
 func (l *Loader) Load(name string) (Model, error) {
 	m, err := l.pack.Load(name)
 	if err != nil {
@@ -110,35 +147,53 @@ func (l *Loader) Load(name string) (Model, error) {
 	}
 	l.mu.Lock()
 	lm := l.models[name]
-	if lm != nil && lm.from != nil && lm.from.Version != m.Version {
-		lm = nil
-	}
 	if lm == nil {
-		lm = &loadedModel{from: m}
+		lm = &loadedModel{}
 		l.models[name] = lm
 	}
 	l.mu.Unlock()
-	lm.once.Do(func() {
-		load, ok := architectures[m.Architecture]
-		if !ok {
-			lm.err = fmt.Errorf("model %s has architecture %s; Igloo runs %v", name, m.Architecture, Architectures())
-			return
-		}
-		lm.model, lm.err = load(m)
-	})
-	if lm.err != nil {
-		l.mu.Lock()
-		if l.models[name] == lm {
-			delete(l.models, name)
-		}
-		l.mu.Unlock()
+
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	if m.SameRevision(lm.from) {
+		lm.from = m
+		return lm.model, nil
 	}
-	return lm.model, lm.err
+	load, ok := architectures[m.Architecture]
+	if !ok {
+		return nil, fmt.Errorf("model %s has architecture %s; Igloo runs %v", name, m.Architecture, Architectures())
+	}
+	next, err := load(m)
+	if err != nil {
+		return nil, err
+	}
+	// Installation can swap the directory between verification and mmap.
+	// Never publish a model loaded across two revisions.
+	if current, err := l.pack.Load(name); err != nil || current != m {
+		if mapped, ok := next.(mappedModel); ok {
+			mapped.release()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("model %s changed while loading", name)
+	}
+	if old, ok := lm.model.(mappedModel); ok {
+		old.release()
+	}
+	lm.model, lm.from = next, m
+	return next, nil
 }
 
 // ForecastAll forecasts every series, on the machine's threads; it stops
 // when ctx ends.
 func ForecastAll(ctx context.Context, m Model, series [][]float32, horizon int, opts Options) ([]Forecast, error) {
+	if mapped, ok := m.(mappedModel); ok {
+		if !mapped.retain() {
+			return nil, errRetired
+		}
+		defer mapped.release()
+	}
 	out := make([]Forecast, len(series))
 	errs := make([]error, len(series))
 	workers := min(len(series), threads)
@@ -149,9 +204,7 @@ func ForecastAll(ctx context.Context, m Model, series [][]float32, horizon int, 
 		go func() {
 			defer wg.Done()
 			for i := range next {
-				active.Add(1)
-				out[i], errs[i] = m.Forecast(series[i], horizon, opts)
-				active.Add(-1)
+				out[i], errs[i] = forecastOne(m, series[i], horizon, opts)
 			}
 		}()
 	}
@@ -169,6 +222,19 @@ feed:
 		return nil, err
 	}
 	return out, errors.Join(errs...)
+}
+
+// Recover per series so a failed inference cannot strand the sender or
+// prevent a worker from processing the next series.
+func forecastOne(m Model, series []float32, horizon int, opts Options) (f Forecast, err error) {
+	active.Add(1)
+	defer func() {
+		active.Add(-1)
+		if p := recover(); p != nil {
+			err = fmt.Errorf("forecast failed: %v", p)
+		}
+	}()
+	return m.Forecast(series, horizon, opts)
 }
 
 // QuantileAt returns the value of level p of f at step t: interpolated
@@ -205,24 +271,42 @@ func (f Forecast) QuantileAt(p float64, t int) float64 {
 
 // CDF returns the level at which f's forecast of step t is y: the
 // forecast's distribution function, as QuantileAt inverts it, within
-// [0.0001, 0.9999].
+// [0.0001, 0.9999]. Ties use the midpoint of their probability range.
 func (f Forecast) CDF(y float64, t int) float64 {
-	lo, hi := 0.0001, 0.9999
-	if y <= f.QuantileAt(lo, t) {
+	const lo, hi = 0.0001, 0.9999
+	left, right := f.QuantileAt(lo, t), f.QuantileAt(hi, t)
+	if len(f.Levels) == 0 && t >= 0 && t < len(f.Point) {
+		left, right = f.Point[t], f.Point[t]
+	}
+	if y < left {
 		return lo
 	}
-	if y >= f.QuantileAt(hi, t) {
+	if y > right {
 		return hi
 	}
-	for range 50 {
-		mid := (lo + hi) / 2
-		if f.QuantileAt(mid, t) < y {
-			lo = mid
-		} else {
-			hi = mid
-		}
+	if left == right {
+		return 0.5
 	}
-	return (lo + hi) / 2
+	matched := false
+	bound := func(upper bool) float64 {
+		a, b := lo, hi
+		for range 50 {
+			mid := (a + b) / 2
+			v := f.QuantileAt(mid, t)
+			matched = matched || v == y
+			if v < y || (upper && v == y) {
+				a = mid
+			} else {
+				b = mid
+			}
+		}
+		return (a + b) / 2
+	}
+	p := bound(false)
+	if matched {
+		p = (p + bound(true)) / 2
+	}
+	return p
 }
 
 // normalQuantile is the standard normal distribution's quantile function.

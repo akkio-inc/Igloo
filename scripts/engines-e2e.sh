@@ -13,11 +13,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-project="${E2E_PROJECT:-igloo-engines}"
-sql_port="${E2E_SQL_PORT:-15533}"
-http_port="${E2E_HTTP_PORT:-18532}"
-console_port="${E2E_CONSOLE_PORT:-18543}"
-iceberg_port="${E2E_ICEBERG_PORT:-18281}"
+# shellcheck source=/dev/null
+source "$root/scripts/e2e-common.sh"
+project="${E2E_PROJECT:-igloo-engines-$(e2e_id)}"
 spark_image="${SPARK_IMAGE:-apache/spark:3.5.9-java17-python3}"
 trino_image="${TRINO_IMAGE:-trinodb/trino:483}"
 iceberg_version="${ICEBERG_VERSION:-1.11.0}"
@@ -26,40 +24,42 @@ env_file="$work/e2e.env"
 jars="$project-jars"
 trino="$project-trino"
 
-compose() {
-  docker compose -p "$project" --project-directory "$root/deploy/single-vm" --env-file "$env_file" "$@"
-}
+compose() { e2e_compose base "$@"; }
 
 cleanup() {
   status=$?
+  if ! e2e_owns_claim || ! e2e_check_project; then
+    echo "Refusing cleanup of $project: cannot verify ownership" >&2
+    exit 1
+  fi
   if [ "$status" -ne 0 ]; then
     echo "--- igloo logs"
     compose logs --no-color --tail 80 igloo || true
   fi
   if [ "${KEEP_E2E:-}" != 1 ]; then
     docker rm -f "$trino" >/dev/null 2>&1 || true
-    compose --profile local-storage --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
+    e2e_down compose --profile local-storage --profile tools
     docker volume rm "$jars" >/dev/null 2>&1 || true
     rm -rf "$work"
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
   fi
+  e2e_release
   exit "$status"
 }
+e2e_start_project base trino jars
 trap cleanup EXIT
+e2e_ports
 
 failures=0
 pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
-"$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s/^IGLOO_PORT=.*/IGLOO_PORT=$sql_port/" -e "s/^IGLOO_HTTP_PORT=.*/IGLOO_HTTP_PORT=$http_port/" \
-  -e "s/^IGLOO_CONSOLE_PORT=.*/IGLOO_CONSOLE_PORT=$console_port/" -e "s/^IGLOO_ICEBERG_PORT=.*/IGLOO_ICEBERG_PORT=$iceberg_port/" \
-  -e "s/^IGLOO_IMAGE=.*/IGLOO_IMAGE=$project:dev/" "$env_file"
+e2e_init_env
 admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 
 echo "starting the stack"
-compose up -d --build --wait --wait-timeout 300 >/dev/null
+e2e_up
 network="${project}_default"
 
 psql_admin() {
@@ -96,7 +96,7 @@ psql_admin -c "CREATE SCHEMA engines" -c "CREATE SCHEMA engines_out" \
 pass "set up (Igloo's UPDATE and DELETE leave position deletes for the engines to apply)"
 
 echo "Apache Spark ($spark_image, Iceberg $iceberg_version)"
-docker volume create "$jars" >/dev/null
+docker volume create --label "igloo.test=${e2e_owner:?}" "$jars" >/dev/null
 docker run --rm -u 0 -v "$jars:/jars" -w /jars curlimages/curl:8.23.0 sh -c "
   for jar in iceberg-spark-runtime-3.5_2.12 iceberg-aws-bundle; do
     curl -fsSLO https://repo1.maven.org/maven2/org/apache/iceberg/\$jar/$iceberg_version/\$jar-$iceberg_version.jar || exit 1
@@ -115,7 +115,7 @@ expect "Igloo sees Spark's append and MERGE" "1:10.00,2:25.00,3:30.00,4:40.00" \
 expect "and the table Spark created" "4|105.00" "SELECT count(*), sum(total) FROM engines_out.order_totals"
 
 echo "Trino ($trino_image)"
-docker run -d --name "$trino" --network "$network" -e ICEBERG_URI=http://igloo:8181 \
+docker run -d --label "igloo.test=${e2e_owner:?}" --name "$trino" --network "$network" -e ICEBERG_URI=http://igloo:8181 \
   -e IGLOO_CREDENTIAL=tia:tia-password-1 -e READER_CREDENTIAL=rae:rae-password-1 -e S3_ENDPOINT=http://storage:9000 \
   -v "$root/scripts/clients/trino:/etc/trino/catalog:ro" "$trino_image" >/dev/null
 deadline=$((SECONDS + 300))

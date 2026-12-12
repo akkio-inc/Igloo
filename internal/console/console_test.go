@@ -893,11 +893,23 @@ func TestDownloadRepeatsTheRunsSettings(t *testing.T) {
 	if status, body := download("SET search_path = tenant_a; DELETE FROM orders"); status != http.StatusOK || body != "what\ntenant_a\n" {
 		t.Errorf("after SET and DELETE in one entry: %d %q", status, body)
 	}
+	for _, before := range []string{
+		`CREATE VIEW permanent AS SELECT temp.what FROM orders AS temp`,
+		`CREATE TABLE main.copy AS SELECT "temp".what FROM orders AS "temp"`,
+		`CREATE TABLE "temp" AS SELECT 'temp.main.orders'`,
+	} {
+		if status, body := download(before); status != http.StatusOK || body != "what\nmain\n" {
+			t.Errorf("after %q: %d %s", before, status, body)
+		}
+	}
 	// What a new session cannot have without running more, the download
 	// refuses rather than read another table.
 	for _, before := range [][]string{
 		{"CREATE TEMP TABLE orders AS SELECT 'temp' AS what"},
 		{"CREATE VIEW temp.main.orders AS SELECT 'temp' AS what"},
+		{`CREATE TABLE "temp".main.orders AS SELECT 'temp' AS what`},
+		{`CREATE OR REPLACE VIEW "TeMp" /* catalog */ . "main".orders AS SELECT 1`},
+		{`CREATE TABLE IF NOT EXISTS U&"te\006dp".main.orders (id INTEGER)`},
 		{"BEGIN", "INSERT INTO orders VALUES ('uncommitted')"},
 		{"SET VARIABLE s = (SELECT 'tenant_a')"},
 	} {

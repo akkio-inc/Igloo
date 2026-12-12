@@ -79,6 +79,10 @@ var xgbClassObjectives = []string{"binary:logistic", "binary:logitraw", "binary:
 
 func (x *XGBoost) classify() bool { return len(x.Classes) > 0 }
 
+func (x *XGBoost) linear() bool {
+	return slices.Contains(x.Params, [2]string{"booster", "gblinear"})
+}
+
 func (x *XGBoost) summary(out map[string]any) {
 	out["rows"], out["features"], out["objective"] = x.Rows, len(x.Features), x.Objective
 	out["rounds"], out["best_iteration"], out["xgboost_version"] = x.Rounds, x.Best, x.Version
@@ -88,7 +92,7 @@ func (x *XGBoost) summary(out map[string]any) {
 // end is where predictions stop: after early stopping's best round, as
 // XGBoost's scikit-learn models predict; otherwise every round (0).
 func (x *XGBoost) end() int {
-	if x.EarlyStopping > 0 {
+	if x.EarlyStopping > 0 && !x.linear() {
 		return x.Best + 1
 	}
 	return 0
@@ -96,12 +100,9 @@ func (x *XGBoost) end() int {
 
 func (x *XGBoost) prepare() {
 	x.booster, x.err = nil, nil
-	b, err := xgboost.LoadBooster(x.Model)
+	b, err := xgboost.LoadConfiguredBooster(x.Model, x.Config)
 	if err == nil {
-		if err = b.LoadConfig(x.Config); err == nil {
-			err = b.SetParam("nthread", "1")
-		}
-		if err != nil {
+		if err = b.SetParam("nthread", "1"); err != nil {
 			b.Free()
 		}
 	}
@@ -577,6 +578,9 @@ func (x *XGBoost) fit(train, valid *xgbRows, rounds int, interrupt func() error)
 		return err
 	}
 	stop := xgbStopping{rounds: x.EarlyStopping}
+	// Linear updates overwrite the coefficients. Save each new best
+	// before the next update, since no earlier round can be sliced out.
+	saveBest := x.EarlyStopping > 0 && x.linear()
 	var last []xgboost.EvalResult
 	for r := range rounds {
 		if interrupt != nil {
@@ -603,10 +607,38 @@ func (x *XGBoost) fit(train, valid *xgbRows, rounds int, interrupt func() error)
 		}
 		x.record(r, last)
 		x.Rounds = r + 1
-		if x.EarlyStopping > 0 && stop.after(r, last) {
-			break
+		if x.EarlyStopping > 0 {
+			done := stop.after(r, last)
+			if saveBest && stop.bestIter == r {
+				if err := x.saveBooster(b, stop); err != nil {
+					return err
+				}
+			}
+			if done {
+				break
+			}
 		}
 	}
+	if !saveBest {
+		if err := x.saveBooster(b, stop); err != nil {
+			return err
+		}
+	}
+	if valid != nil {
+		x.Eval = &Evaluation{Rows: valid.n}
+		for _, rd := range x.Training {
+			if rd.Iteration == x.Best && rd.Validation != nil {
+				x.Eval.Metrics = append(x.Eval.Metrics, Metric{Name: rd.Metric, Value: *rd.Validation})
+			}
+		}
+	}
+	if x.Config, err = b.SaveConfig(); err != nil {
+		return err
+	}
+	return x.describe(b, dtrain)
+}
+
+func (x *XGBoost) saveBooster(b *xgboost.Booster, stop xgbStopping) error {
 	x.Best = x.Rounds - 1
 	if x.EarlyStopping > 0 {
 		// The attributes XGBoost's Python package sets, which predict with
@@ -619,21 +651,9 @@ func (x *XGBoost) fit(train, valid *xgbRows, rounds int, interrupt func() error)
 			return err
 		}
 	}
-	if valid != nil {
-		x.Eval = &Evaluation{Rows: valid.n}
-		for _, rd := range x.Training {
-			if rd.Iteration == x.Best && rd.Validation != nil {
-				x.Eval.Metrics = append(x.Eval.Metrics, Metric{Name: rd.Metric, Value: *rd.Validation})
-			}
-		}
-	}
-	if x.Model, err = b.Save(); err != nil {
-		return err
-	}
-	if x.Config, err = b.SaveConfig(); err != nil {
-		return err
-	}
-	return x.describe(b, dtrain)
+	var err error
+	x.Model, err = b.Save()
+	return err
 }
 
 // record keeps a round's metrics for TRAINING_INFO.
@@ -1003,12 +1023,14 @@ func appendFloats(buf []byte, v []float32) []byte {
 
 // --- table methods -------------------------------------------------------------
 
-// bestBooster returns a booster of the trees predictions use, a copy:
-// evaluating caches what it predicts in the booster, which rows scored
-// alongside share.
+// bestBooster returns an independent copy of the model used for scoring.
+// Evaluation caches predictions, so it cannot share the scoring booster.
 func (x *XGBoost) bestBooster() (*xgboost.Booster, error) {
 	if x.err != nil {
 		return nil, x.err
+	}
+	if x.linear() {
+		return xgboost.LoadConfiguredBooster(x.Model, x.Config)
 	}
 	end := x.end()
 	if end == 0 {
@@ -1040,6 +1062,9 @@ func (x *XGBoost) method(class, method string) (*Result, error) {
 			add(int64(rd.Iteration), rd.Metric, train, valid, rd.Iteration == x.Best)
 		}
 	case "FEATURE_IMPORTANCE":
+		if x.linear() {
+			return nil, inputErr("FEATURE_IMPORTANCE requires a tree booster; gblinear has coefficients and no split counts, gain or cover")
+		}
 		b, err := x.bestBooster()
 		if err != nil {
 			return nil, err

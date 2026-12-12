@@ -468,20 +468,12 @@ func (a *Appender) flushWithCancel(ctx context.Context) error {
 	// Appender cancellation always starts the flush, even if ctx is already
 	// canceled. The background routine may interrupt the flush immediately.
 	go interruptRoutine(&mainDoneCh, &bgDoneCh, ctx, a.conn)
+	defer func() {
+		close(mainDoneCh)
+		<-bgDoneCh
+	}()
 
-	state := mapping.AppenderFlush(a.appender)
-
-	// We finished executing the flush operation.
-	// Close the main channel.
-	close(mainDoneCh)
-
-	// Wait for the background go-routine to finish, too.
-	// Sometimes the go-routine is not scheduled immediately.
-	// By the time it is scheduled, another query might be running on this connection.
-	// If we don't wait for the go-routine to finish, it can cancel that new query.
-	<-bgDoneCh
-
-	if state == mapping.StateError {
+	if mapping.AppenderFlush(a.appender) == mapping.StateError {
 		return errors.Join(ctx.Err(), getDuckDBError(mapping.AppenderError(a.appender)))
 	}
 

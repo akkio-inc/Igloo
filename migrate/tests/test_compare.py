@@ -1,5 +1,7 @@
 import datetime as dt
 import decimal
+import itertools
+import time
 import unittest
 
 from migrate import compare
@@ -55,6 +57,23 @@ class CanonTest(unittest.TestCase):
 
 
 class DigestTest(unittest.TestCase):
+    def test_json_types_and_exact_numbers_survive_both_comparisons(self):
+        def digest(x):
+            return compare.digest([(x,)], ["variant"], {0})
+        for a, b in [(None, "null"), ("null", '"null"'), ('{"a":null}', '{"a":"null"}'),
+                     ("1234567890.12", "1234567890.13"), ('[1234567890.12]', '[1234567890.13]')]:
+            with self.subTest(a=a, b=b):
+                x, y = digest(a), digest(b)
+                self.assertNotEqual(x.checksum, y.checksum)
+                self.assertFalse(compare.tolerant(x.values, y.values).equal)
+        self.assertEqual(digest('{"a":null}').checksum, digest({"a": None}).checksum)
+        self.assertEqual(digest("1234567890.12").values, [(D("1234567890.12"),)])
+
+    def test_empty_result_width_precedes_checksums(self):
+        a = compare.digest([], ["x"])
+        self.assertEqual(compare.verdict(a, 0, a.checksum, source_columns=["y"]), "match")
+        self.assertEqual(compare.verdict(a, 0, a.checksum, source_columns=["x", "y"]), "columns differ")
+
     def test_order_does_not_matter_but_duplicates_do(self):
         a = compare.digest([(1, "x"), (2, "y"), (2, "y")], ["A", "B"])
         b = compare.digest([(2, "y"), (1, "x"), (2, "y")], ["a", "b"])
@@ -105,6 +124,35 @@ class DigestTest(unittest.TestCase):
 
 
 class TolerantTest(unittest.TestCase):
+    def test_duplicate_mismatch_at_retained_row_limit(self):
+        n = compare.KEEP_ROWS
+        right = [(1.0,)] * (n // 2) + [(2.0,)] * (n // 2)
+        for duplicate in (1.0, 2.0):
+            left = [(duplicate,)] * n
+            start = time.perf_counter()
+            result = compare.tolerant(left, right)
+            self.assertLess(time.perf_counter() - start, 1.0)
+            self.assertEqual(result, compare.Tolerant(False, n // 2, [0]))
+
+    def test_failed_search_does_not_block_reassignment_or_distinct_precision(self):
+        # The two 1.0s print alike, but only the decimal matches 1.09.
+        left = [(1.0,), (D("1.0"),), (D("1.1"),)]
+        right = [(D("1.09"),), (D("1.11"),), (4.0,)]
+        self.assertEqual(compare.tolerant(left, right).differing_rows, 1)
+
+    def test_permutations_and_ambiguous_duplicates(self):
+        for left, right in [
+            ([(1001, D("1.00")), (1002, D("1.00"))], [(1002, 1.001), (1001, 1.001)]),
+            # 1.09 may match 1.0 (truncation) or 1.1 (rounding). 1.11
+            # can only match 1.1, so the first match may need reassignment.
+            ([(D("1.0"),), (D("1.1"),), (D("1.1"),)], [(1.09,), (1.11,), (1.11,)]),
+            ([(D("1.09"),), (D("1.11"),)], [(D("1.1"),), (D("1.0"),)]),
+        ]:
+            for a in itertools.permutations(left):
+                for b in itertools.permutations(right):
+                    self.assertTrue(compare.tolerant(a, b).equal, (a, b))
+        self.assertFalse(compare.tolerant([(D("1.0"),)] * 2, [(1.01,), (2.0,)]).equal)
+
     def test_precision(self):
         # Snowflake's AVG of a NUMBER(12,2) has 8 decimals; DuckDB's is a double.
         self.assertTrue(compare.close(D("0.05000657"), 0.0500065745))

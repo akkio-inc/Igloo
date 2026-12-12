@@ -4,8 +4,6 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/duckdb/duckdb-go/v2/mapping"
 )
 
 // contextStore stores the thread-safe context of a connection.
@@ -57,7 +55,7 @@ var interruptInterval = 500 * time.Millisecond
 
 // runWithCtxInterrupt runs the function fn (which runs DuckDB mapping call/s),
 // and robustly propagates ctx cancellation to DuckDB by repeatedly calling
-// mapping.Interrupt on the given connection while the call is in flight.
+// Conn.Interrupt on the given connection while the call is in flight.
 //
 // Semantics:
 //
@@ -74,7 +72,7 @@ var interruptInterval = 500 * time.Millisecond
 //   - The callback fn receives a derived context that carries an internal marker.
 //     Any nested calls of runWithCtxInterrupt must pass that context forward
 //     so the marker can suppress additional interrupter goroutines.
-func runWithCtxInterrupt(ctx context.Context, conn mapping.Connection, fn func(context.Context) error) error {
+func runWithCtxInterrupt(ctx context.Context, conn *Conn, fn func(context.Context) error) error {
 	// Short circuit: do not start the DuckDB call if context is already canceled.
 	if err := ctx.Err(); err != nil {
 		return err
@@ -88,25 +86,24 @@ func runWithCtxInterrupt(ctx context.Context, conn mapping.Connection, fn func(c
 	}
 	ctx = context.WithValue(ctx, interruptActiveKey{}, struct{}{})
 
-	bgDoneCh := make(chan struct{})
-	done := make(chan struct{})
-
-	go interrupterRoutine(ctx, conn, done, bgDoneCh)
-
-	// We pass `ctx` to keep that "enriched" context with the mark that we've already spawned a go-routine
-	err := fn(ctx)
-
-	close(done)
-
-	// Wait for interrupter goroutine to finish
-	// Sometimes the go-routine is not scheduled immediately.
-	// By the time it is scheduled, another query might be running on this connection.
-	// If we don't wait for the go-routine to finish, it can cancel that new query.
-	<-bgDoneCh
-	return err
+	stop := interruptUntil(ctx, conn)
+	defer stop() // Join even when fn panics and the caller closes the connection.
+	return fn(ctx)
 }
 
-func interrupterRoutine(ctx context.Context, conn mapping.Connection, done <-chan struct{}, bgDoneCh chan<- struct{}) {
+// interruptUntil interrupts the query from cancellation until stop returns.
+// Join the interrupter before the next query can use the connection.
+func interruptUntil(ctx context.Context, conn *Conn) (stop func()) {
+	bgDoneCh := make(chan struct{})
+	done := make(chan struct{})
+	go interrupterRoutine(ctx, conn, done, bgDoneCh)
+	return func() {
+		close(done)
+		<-bgDoneCh
+	}
+}
+
+func interrupterRoutine(ctx context.Context, conn *Conn, done <-chan struct{}, bgDoneCh chan<- struct{}) {
 	defer close(bgDoneCh)
 
 	select {
@@ -125,7 +122,7 @@ func interrupterRoutine(ctx context.Context, conn mapping.Connection, done <-cha
 		case <-done:
 			return
 		default:
-			mapping.Interrupt(conn)
+			conn.Interrupt()
 		}
 
 		select {

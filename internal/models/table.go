@@ -3,11 +3,13 @@ package models
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 
 	"github.com/akkio-inc/igloo/internal/ml"
 )
@@ -51,6 +53,8 @@ type Table struct {
 // TableCol is one column: numbers in Num (NaN for NULL), strings and
 // booleans ("true", "false") in Str, timestamps in Micros (microseconds
 // since 1970, the wall clock in UTC), with Null marking NULLs.
+// For numbers Str optionally holds exact labels where Num can lose
+// precision. An empty entry means Num suffices.
 type TableCol struct {
 	Name     string
 	Type     ColType
@@ -102,7 +106,7 @@ func ReadArrow(rdr array.RecordReader) (*Table, error) {
 func typeOf(dt arrow.DataType) ColType {
 	switch dt.ID() {
 	case arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64, arrow.UINT8, arrow.UINT16, arrow.UINT32, arrow.UINT64,
-		arrow.FLOAT16, arrow.FLOAT32, arrow.FLOAT64, arrow.DECIMAL128, arrow.DECIMAL256:
+		arrow.FLOAT16, arrow.FLOAT32, arrow.FLOAT64, arrow.DECIMAL32, arrow.DECIMAL64, arrow.DECIMAL128, arrow.DECIMAL256:
 		return TypeNumber
 	case arrow.BOOL:
 		return TypeBool
@@ -122,8 +126,10 @@ func typeOf(dt arrow.DataType) ColType {
 // cannot.
 func sqlType(dt arrow.DataType) string {
 	switch t := dt.(type) {
-	case *arrow.Decimal128Type:
-		return fmt.Sprintf("DECIMAL(%d, %d)", t.Precision, t.Scale)
+	case arrow.DecimalType:
+		if t.GetPrecision() <= int32(decimal.MaxPrecision[decimal.Decimal128]()) {
+			return fmt.Sprintf("DECIMAL(%d, %d)", t.GetPrecision(), t.GetScale())
+		}
 	case *arrow.TimestampType:
 		if t.TimeZone != "" {
 			return "TIMESTAMPTZ"
@@ -198,12 +204,38 @@ func (c *TableCol) appendNull() {
 	c.Null = append(c.Null, true)
 	switch c.Type {
 	case TypeNumber:
-		c.Num = append(c.Num, math.NaN())
+		c.appendNumber(math.NaN(), "")
 	case TypeBool, TypeString, TypeOther:
 		c.Str = append(c.Str, "")
 	case TypeTime:
 		c.Micros = append(c.Micros, 0)
 	}
+}
+
+// Keep the usual numeric feature vector. Allocate a parallel slice only
+// when a large integer or decimal needs its original digits as well.
+func (c *TableCol) appendNumber(value float64, exact string) {
+	if exact != "" && c.Str == nil {
+		c.Str = make([]string, len(c.Num), len(c.Num)+1)
+	}
+	if c.Str != nil {
+		c.Str = append(c.Str, exact)
+	}
+	c.Num = append(c.Num, value)
+}
+
+func appendDecimal[T decimal.DecimalTypes](c *TableCol, x decimal.Num[T], scale int32) error {
+	// Arrow's ToString panics outside the decimal type's scale range.
+	if limit := int32(decimal.MaxPrecision[T]()); scale < -limit || scale > limit {
+		return fmt.Errorf("decimal scale %d is out of range", scale)
+	}
+	exact := x.ToString(scale)
+	// The same identifier can have different scales at training and scoring.
+	if scale > 0 {
+		exact = strings.TrimSuffix(strings.TrimRight(exact, "0"), ".")
+	}
+	c.appendNumber(x.ToFloat64(scale), exact)
+	return nil
 }
 
 func (c *TableCol) appendOne(a arrow.Array, i int) error {
@@ -216,7 +248,12 @@ func (c *TableCol) appendOne(a arrow.Array, i int) error {
 	case *array.Int32:
 		c.Num = append(c.Num, float64(v.Value(i)))
 	case *array.Int64:
-		c.Num = append(c.Num, float64(v.Value(i)))
+		x := v.Value(i)
+		var exact string
+		if x < -1<<53 || x > 1<<53 {
+			exact = strconv.FormatInt(x, 10)
+		}
+		c.appendNumber(float64(x), exact)
 	case *array.Uint8:
 		c.Num = append(c.Num, float64(v.Value(i)))
 	case *array.Uint16:
@@ -224,17 +261,26 @@ func (c *TableCol) appendOne(a arrow.Array, i int) error {
 	case *array.Uint32:
 		c.Num = append(c.Num, float64(v.Value(i)))
 	case *array.Uint64:
-		c.Num = append(c.Num, float64(v.Value(i)))
+		x := v.Value(i)
+		var exact string
+		if x > 1<<53 {
+			exact = strconv.FormatUint(x, 10)
+		}
+		c.appendNumber(float64(x), exact)
 	case *array.Float16:
 		c.Num = append(c.Num, float64(v.Value(i).Float32()))
 	case *array.Float32:
 		c.Num = append(c.Num, float64(v.Value(i)))
 	case *array.Float64:
 		c.Num = append(c.Num, v.Value(i))
+	case *array.Decimal32:
+		return appendDecimal(c, v.Value(i), v.DataType().(*arrow.Decimal32Type).Scale)
+	case *array.Decimal64:
+		return appendDecimal(c, v.Value(i), v.DataType().(*arrow.Decimal64Type).Scale)
 	case *array.Decimal128:
-		c.Num = append(c.Num, v.Value(i).ToFloat64(v.DataType().(*arrow.Decimal128Type).Scale))
+		return appendDecimal(c, v.Value(i), v.DataType().(*arrow.Decimal128Type).Scale)
 	case *array.Decimal256:
-		c.Num = append(c.Num, v.Value(i).ToFloat64(v.DataType().(*arrow.Decimal256Type).Scale))
+		return appendDecimal(c, v.Value(i), v.DataType().(*arrow.Decimal256Type).Scale)
 	case *array.Boolean:
 		if v.Value(i) {
 			c.Str = append(c.Str, "true")
@@ -315,15 +361,16 @@ func (c *TableCol) Take(rows []int) *TableCol {
 		for k, r := range rows {
 			out.Num[k] = c.Num[r]
 		}
-	case TypeBool, TypeString, TypeOther:
-		out.Str = make([]string, len(rows))
-		for k, r := range rows {
-			out.Str[k] = c.Str[r]
-		}
 	case TypeTime:
 		out.Micros = make([]int64, len(rows))
 		for k, r := range rows {
 			out.Micros[k] = c.Micros[r]
+		}
+	}
+	if c.Str != nil {
+		out.Str = make([]string, len(rows))
+		for k, r := range rows {
+			out.Str[k] = c.Str[r]
 		}
 	}
 	return out

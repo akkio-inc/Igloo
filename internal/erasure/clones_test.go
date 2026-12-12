@@ -274,6 +274,11 @@ func TestErasureClones(t *testing.T) {
 // erased from with its source, while the request holds the clone locks:
 // the bytes go from the files of both.
 func TestErasureWithZeroCopyClones(t *testing.T) {
+	t.Run("inherited", func(t *testing.T) { eraseZeroCopyClone(t, false) })
+	t.Run("also tagged", func(t *testing.T) { eraseZeroCopyClone(t, true) })
+}
+
+func eraseZeroCopyClone(t *testing.T, independent bool) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	eng := newEngine(t)
@@ -298,6 +303,11 @@ func TestErasureWithZeroCopyClones(t *testing.T) {
 		if err := c.PutTag(policy.Tag{Name: "pii"}, false, now); err != nil {
 			return err
 		}
+		if independent {
+			if err := c.SetColumnTag(policy.ColumnTag{Schema: "dev", Table: "people", Column: "note", Tag: "pii", Value: "email"}, now); err != nil {
+				return err
+			}
+		}
 		return c.SetColumnTag(policy.ColumnTag{Schema: "crm", Table: "people", Column: "email", Tag: "pii", Value: "email"}, now)
 	})
 	if err != nil {
@@ -315,7 +325,9 @@ func TestErasureWithZeroCopyClones(t *testing.T) {
 	if got.Status != StatusCompleted {
 		t.Fatalf("status %s at %s, error %q", got.Status, got.Step, got.Error)
 	}
-	if !slices.ContainsFunc(got.Tables, func(t Table) bool { return t.Name == "dev.people" && t.Reason == "a clone of crm.people" }) {
+	if !slices.ContainsFunc(got.Tables, func(t Table) bool {
+		return t.Name == "dev.people" && (independent && len(t.Columns) == 2 || t.Reason == "a clone of crm.people")
+	}) {
 		t.Errorf("tables: %+v", got.Tables)
 	}
 	for _, name := range [][2]string{{"crm", "people"}, {"dev", "people"}} {
@@ -325,5 +337,36 @@ func TestErasureWithZeroCopyClones(t *testing.T) {
 	}
 	if found := search(t, eng, dir, []string{storedEmail}); len(found) > 0 {
 		t.Errorf("identifiers left in storage:\n%s", strings.Join(found, "\n"))
+	}
+}
+
+func TestCloneFieldsReachFixpoint(t *testing.T) {
+	f := newFixture(t)
+	src := f.people("crm.people", [][]any{ann})
+	left := f.cat.clone(t, f.dir, src, "dev.left")
+	right := f.cat.clone(t, f.dir, src, "dev.right")
+	tx := right.NewTransaction()
+	if err := tx.UpdateSchema(true, false).RenameColumn([]string{"email"}, "contact").Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	right = f.load("dev.right")
+	// The two independently tagged siblings exchange their fields via
+	// the initially untagged parent, including the renamed field.
+	col := func(name string) []Column { return []Column{{Name: name, Tag: "pii", Value: "email"}} }
+	r := &Request{Tables: []Table{{Name: "dev.left", Columns: col("email")}, {Name: "dev.right", Columns: col("note")}}}
+	added, err := f.svc.clones(f.ctx, r, []loaded{{&r.Tables[0], left}, {&r.Tables[1], right}})
+	if err != nil || len(added) != 1 {
+		t.Fatal(added, err)
+	}
+	for _, tbl := range append(r.Tables, added...) {
+		if len(tbl.Columns) != 2 {
+			t.Fatalf("%s: %v", tbl.Name, tbl.Columns)
+		}
+	}
+	if !slices.ContainsFunc(r.Tables[1].Columns, func(c Column) bool { return c.Name == "contact" && c.FieldID == 2 }) {
+		t.Fatal(r.Tables[1].Columns)
 	}
 }

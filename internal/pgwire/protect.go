@@ -2165,6 +2165,24 @@ func (s *Server) recheck(ctx context.Context, sess *session, st *statement) erro
 	if err != nil {
 		return err
 	}
+	// A different search path can bind identical SQL to entirely different
+	// objects. Rebuild the plan, checks, loads and encoders as a unit. A
+	// failed rebind leaves the old guard stale, so the next run retries.
+	if g := st.guard; g != nil && g.settingGen != sess.settingGen && st.stmtType != duckdb.STATEMENT_TYPE_TRANSACTION {
+		fresh, err := s.prepareOnce(ctx, sess, user, st.text, st.clientOIDs)
+		if err != nil {
+			return err
+		}
+		if !sameShape(fresh, st, st.original == "") {
+			_ = fresh.close()
+			return pgerror.WithCode(errors.New("cached plan must not change result type"), codes.FeatureNotSupported)
+		}
+		fresh.presentAs(st)
+		fresh.names = st.names
+		old := st.stmt
+		*st = *fresh
+		return old.Close()
+	}
 	changed, err := s.recheckPolicies(ctx, sess, user, st)
 	if err != nil {
 		return err

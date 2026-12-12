@@ -50,9 +50,8 @@ otherwise unchanged except for these patches:
   client has.
 - `igloo_writer.go`: `Drainer`, whose `Drains` says whether the client
   reads every row of a statement in one Execute, so that Igloo can have
-  DuckDB stream the statement's result: a portal with a row limit suspends
-  the statement, and the client may run others on the session before it
-  reads on, which would end a result DuckDB streams.
+  DuckDB stream the statement's result. A limited portal needs materialized
+  rows because the client can run other statements between fetches.
 - `igloo_writer.go`: `CopyInColumns`, which starts `COPY ... FROM STDIN` with
   a CopyInResponse for as many columns as the table it fills, as a
   statement that returns no rows describes none.
@@ -73,12 +72,25 @@ otherwise unchanged except for these patches:
   error, so on a server without TLS a client on libpq 17 or later with the
   default `sslmode=prefer` (psql's Ctrl-C, psycopg's `cancel_safe`) could
   not cancel anything.
-- `wire.go`, `Serve` and `serve`, and `command.go`, `consumeCommands` and
-  `consumeSingleCommand`: defense-in-depth `defer recover()` around
-  per-connection serving and command handling (plus `defer srv.wg.Done()` in
-  `consumeSingleCommand` and a connection-local `err` in `Serve`), so an
-  unexpected panic logs a stack trace, returns an error, and closes only that
-  client connection instead of crashing the server or deadlocking shutdown.
+- `wire.go` and `command.go` recover panics per connection. Shutdown stops
+  accept, closes idle sockets, drains active commands until the deadline,
+  then cancels and joins remaining connections through session teardown.
+  `shutdown_test.go` covers active commands, cleanup and late listeners.
+- `command.go` checks Bind value and format counts, rejects duplicate named
+  statements and portals, and removes unnamed objects on a simple Query.
+  Statement removal stops dependent portals before releasing the plan.
+  The same Bind checks apply to both execution modes.
+- `error.go`, `options.go` and `wire.go` expose `CommandError` so an error
+  before execution also fails a transaction before the next ReadyForQuery.
+- `cache.go`, `writer.go` and `igloo_writer.go` let a limited portal own a
+  materialized result. The handler finishes before delivery can suspend.
+  `OnDelivery` reports the delivered row count and final error once, after
+  the rows are released, even when the client closes a suspended portal.
+- `cache.go` checks the transaction status before resuming a suspended
+  iterator. A failed transaction returns 25P02 without advancing the
+  iterator. Fresh executions still reach the handler so it can run
+  `COMMIT` or `ROLLBACK`. Igloo closes the portal cache at each transaction
+  boundary, including between statements of a single simple query.
 
 Drop this copy and the `replace` directive once a psql-wire release includes
 equivalent fixes.

@@ -583,7 +583,8 @@ func (e *execution) groups(s *Stage) [][]int {
 		return [][]int{all}
 	}
 	slots := max(e.slots, 1)
-	return groupPartitions(mem, taskMemory(e.ws)*int64(slots)>>e.smaller, max(totalSlots(e.ws)/slots, 1))
+	ws := e.workers()
+	return groupPartitions(mem, taskMemory(ws)*int64(slots)>>e.smaller, max(totalSlots(ws)/slots, 1))
 }
 
 // totalSlots returns how many tasks the workers ws run at once together, and

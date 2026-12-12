@@ -140,9 +140,11 @@ func (e *execution) watchHolder(addr string) {
 		e.holders = map[string]bool{}
 	}
 	e.holders[addr] = true
+	e.watchers.Add(1)
 	e.mu.Unlock()
 	lost, why, release := e.co.pool.beats.watch(addr)
 	go func() {
+		defer e.watchers.Done()
 		defer release()
 		select {
 		case <-ctx.Done():
@@ -155,10 +157,14 @@ func (e *execution) watchHolder(addr string) {
 // stopWatching ends the run's watches of the workers holding its exchange files.
 func (e *execution) stopWatching() {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.stopWatch != nil {
 		e.stopWatch()
+		e.stopWatch, e.watching = nil, nil
 	}
+	e.mu.Unlock()
+	// A repair may itself discover a new holder. Closing admission under
+	// mu above makes Wait safe, and the repair needs mu to finish.
+	e.watchers.Wait()
 }
 
 // workers returns the workers of the run, whose disks its tasks may read: those it
@@ -431,7 +437,7 @@ func (e *execution) taskAgain(ctx context.Context, t *ranTask) (int, float64, er
 	waited := 0.0
 	for _, a := range again {
 		if a.onDisk() {
-			t.run.watchHolder(a.worker)
+			e.watchHolder(a.worker)
 		}
 		waited = max(waited, a.head.Waited)
 	}

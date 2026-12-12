@@ -96,6 +96,10 @@ type dataWriter struct {
 	// remaining points at how many rows the client's Execute still takes,
 	// NoLimit for all of them. (Igloo patch; see EncodedRowWriter.)
 	remaining *Limit
+	// A limited portal owns delivery of an already materialized result.
+	deliver    func() error
+	release    func()
+	onDelivery func(uint32, error)
 }
 
 func (writer *dataWriter) Columns() Columns {

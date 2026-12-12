@@ -136,8 +136,7 @@ The chart's Service becomes `type: LoadBalancer` with
 external TCP load balancer whose firewall admits only those ranges. After
 `tofu apply`, `tofu output sql_endpoint` shows its IP.
 
-Give Igloo a certificate before exposing it; without TLS, queries and results
-cross the internet unencrypted. Supply the PEM files through the environment
+OpenTofu requires a certificate and key for external access. Supply the PEM files through the environment
 rather than a tfvars file, and point a DNS name in the certificate at the
 `sql_endpoint` address:
 
@@ -159,7 +158,7 @@ psql "host=sql.example.com port=5432 user=igloo dbname=igloo sslmode=verify-full
 | `image_repository` | `""` | Igloo image repository, for a mirror or private registry; empty uses the chart's default |
 | `replica_count` | `2` | igloo pods |
 | `igloo_cpu`, `igloo_memory` | `2`, `8Gi` | Requests per igloo pod (memory is also the limit) |
-| `spill_size`, `igloo_cache_size` | `50Gi`, `50Gi` | Local disk per pod for spill and read cache (requested together + 1Gi as ephemeral storage) |
+| `spill_size`, `igloo_cache_size` | `5Gi`, `4Gi` | Local disk per pod for spill and read cache (requested together + 1Gi as ephemeral storage) |
 | `local_ssd_machine_family` | `""` | Machine series, e.g. `c3`, whose Local SSD holds the spill directory; empty: the general-purpose class's boot disk |
 | `duckdb_memory_limit` | `""` | Empty: about 73% of `igloo_memory` |
 | `spot` | `false` | Run igloo pods on Spot capacity |
@@ -173,7 +172,7 @@ psql "host=sql.example.com port=5432 user=igloo dbname=igloo sslmode=verify-full
 | `deletion_protection` | `true` | Protect the cluster and database from deletion |
 | `control_plane_authorized_cidrs` | `[]` | CIDRs allowed on the control plane's public IP endpoint (none needed; see below) |
 | `workers_enabled`, `workers_spot`, `workers_machine_family`, `workers_max` | `true`, `true`, `n4`, `16` | [Distributed-execution workers](#distributed-execution-workers): Spot first, on-demand when Spot has no capacity |
-| `workers_cpu`, `workers_memory`, `workers_spill_size`, `workers_cache_size`, `workers_price_per_hour` | `14`, `54Gi`, `80Gi`, `28Gi`, `0` | Worker pod size, volumes and price |
+| `workers_cpu`, `workers_memory`, `workers_spill_size`, `workers_cache_size`, `workers_price_per_hour` | `14`, `54Gi`, `5Gi`, `4Gi`, `0` | Worker pod size, volumes and price |
 | `large_worker_enabled`, `large_worker_spot`, `large_worker_machine_type`, `large_worker_price_per_hour` | `false`, `false`, `n4-highmem-64`, `0` | One large worker, on-demand by default |
 
 See `variables.tf` for the network ranges and the rest.
@@ -188,12 +187,12 @@ and the [pricing calculator](https://cloud.google.com/products/calculator).
 | Item | Approx. per month |
 |---|---|
 | GKE Autopilot cluster fee ($0.10/hour) | $73, offset by the $74.40 free-tier credit (one per billing account) |
-| 2 igloo pods (2 vCPU, 8 GiB memory, 101 GiB ephemeral storage each) | $208 ($77 with `spot = true`) |
+| 2 igloo pods (2 vCPU, 8 GiB memory, 10 GiB ephemeral storage each) | $190 ($59 with `spot = true`) |
 | Lakekeeper pod (0.25 vCPU, 0.25 GiB) | $9 |
 | Cloud SQL, db-custom-1-3840, zonal, 10 GB SSD, backups | $52 ($100 with `db_high_availability`) |
 | Cloud NAT | $3, plus $0.045 per GiB processed (mostly image pulls) |
 | Cloud Storage, Standard, regional | $0.020 per GiB stored, plus operations ($2 for 100 GiB) |
-| **Total, before storage growth** | **about $272 on demand, about $141 with `spot = true`** |
+| **Total, before storage growth** | **about $254 on demand, about $123 with `spot = true`** |
 
 Workers and the large worker cost nothing while stopped; while they run,
 their nodes are billed by the hour.
@@ -223,8 +222,8 @@ The igloo pods then get the node selectors
 `cloud.google.com/gke-ephemeral-storage-local-ssd: "true"`, and Autopilot
 runs them on nodes of that series whose ephemeral storage, and so every
 `emptyDir`, is on Local SSD. Each igloo pod requests `spill_size` +
-`igloo_cache_size` + 1 GiB for temporary files and logs (101 GiB by
-default). On Local SSD this may exceed the general-purpose class's 122 GiB,
+`igloo_cache_size` + 1 GiB for temporary files and logs (10 GiB by
+default). On Local SSD this may exceed the [10 GiB general-purpose limit](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/autopilot-resource-requests),
 up to the machine's Local SSD capacity less what GKE reserves. Autopilot
 picks a machine with enough space. It works with `spot = true`.
 
@@ -287,9 +286,9 @@ the statement runs on fewer, or on an igloo pod when `workers.startTimeout` runs
 
 Each worker requests 14 vCPUs and 54 GiB (`workers_cpu`, `workers_memory`),
 which Autopilot runs on a 16-vCPU machine of the series, and ephemeral
-storage for its spill (`workers_spill_size`, 80Gi) and read cache
-(`workers_cache_size`, 28Gi), plus 1Gi: Autopilot caps `emptyDir` volumes
-at that request, and the boot disk that holds them at about 122 GiB.
+storage for its spill (`workers_spill_size`, 5Gi) and read cache
+(`workers_cache_size`, 4Gi), plus 1 GiB for temporary files and logs.
+Both worker sizes enforce the same 10 GiB boot-disk limit.
 
 The large worker (`large_worker_enabled = true`) is one pod on an
 `n4-highmem-64` (64 vCPUs, 512 GB), through a class of its own,

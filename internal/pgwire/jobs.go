@@ -698,9 +698,24 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 				return err
 			}
 		}
-		j.Schedule, j.Timezone, j.NextRun = sched.String(), tz, first
+		j.Schedule, j.Timezone, j.NextRun = sched.String(), sched.Zone(), first
 	}
 
+	// One physical table can change between these two job kinds. Take
+	// their refresh leases in a fixed order before reading the definition
+	// and its owner, and keep them through publication of the new job.
+	var leases []tasks.Lease
+	if c.replace && tasks.Refreshed(c.kind) {
+		for _, kind := range []string{tasks.KindMaterializedView, tasks.KindDynamicTable} {
+			lease, err := waitViewLease(ctx, store, kind, name)
+			if err != nil {
+				return err
+			}
+			defer lease.Release()
+			leases = append(leases, lease)
+		}
+	}
+	var replaced tasks.Job
 	existing, err := store.Job(ctx, c.kind, name)
 	if tasks.Refreshed(c.kind) && errors.Is(err, tasks.ErrNotFound) {
 		// A materialized view and a dynamic table are tables: one name, one
@@ -717,12 +732,9 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 				return pgerror.WithCode(fmt.Errorf("permission denied: %s %s belongs to %s; only its owner or an admin may replace it",
 					other, name, o.Owner), codes.InsufficientPrivilege)
 			}
-			defer func() {
-				if err := store.DropJob(context.WithoutCancel(ctx), other, name); err != nil && !errors.Is(err, tasks.ErrNotFound) {
-					s.log.Warn("could not drop the job a table replaced", "kind", other, "name", name, "err", err)
-				}
-				s.dropViewState(ctx, sess, o)
-			}()
+			replaced = o
+		} else if !errors.Is(oerr, tasks.ErrNotFound) {
+			return oerr
 		}
 	}
 	switch {
@@ -820,6 +832,11 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 			body = "SELECT * FROM (" + c.body + ") AS initialize WHERE false"
 		}
 		create += quoteName([]string{s.catalogName(), schema, table}) + " AS " + body
+		for _, lease := range leases {
+			if err := lease.Held(ctx); err != nil {
+				return err
+			}
+		}
 		if err := s.execDDL(ctx, sess, user, create); err != nil {
 			return err
 		}
@@ -839,11 +856,18 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 	if err != nil {
 		return err
 	}
+	if replaced.Kind != "" {
+		if err := store.DropJob(context.WithoutCancel(ctx), replaced.Kind, name); err != nil && !errors.Is(err, tasks.ErrNotFound) {
+			s.log.Warn("could not drop the job a table replaced", "kind", replaced.Kind, "name", name, "err", err)
+		}
+		s.dropViewState(ctx, sess, replaced)
+	}
 	s.log.Info("job changed", "action", "create", "kind", c.kind, "name", name, "by", user.Name)
 	return nil
 }
 
 func (s *Server) alterJob(ctx context.Context, user auth.User, c jobCommand, j tasks.Job) error {
+	ctx = tasks.WithGeneration(ctx, j)
 	store := s.tasks.Store()
 	now := time.Now()
 	switch c.action {
@@ -888,23 +912,28 @@ func (s *Server) alterJob(ctx context.Context, user auth.User, c jobCommand, j t
 		if c.warehouse != nil {
 			st.Warehouse = *c.warehouse
 		}
+		var spec string
+		var next time.Time
 		if c.lag != nil {
-			spec, err := lagSchedule(*c.lag)
+			var err error
+			spec, err = lagSchedule(*c.lag)
 			if err != nil {
 				return err
 			}
 			st.Lag = *c.lag
-			next := time.Time{}
 			if spec != "" && j.State == tasks.StateStarted {
 				if _, next, err = parseSchedule(spec, "", now); err != nil {
 					return err
 				}
 			}
-			if err := store.SetSchedule(ctx, j.Kind, j.Name, spec, "", next); err != nil {
+		}
+		j.Refresh = st.encode()
+		if c.lag != nil {
+			j.Schedule, j.Timezone, j.NextRun = spec, "", next
+			if err := store.SetRefreshSchedule(ctx, j); err != nil {
 				return err
 			}
-		}
-		if err := store.SetRefresh(ctx, j.Kind, j.Name, st.encode()); err != nil {
+		} else if err := store.SetRefresh(ctx, j.Kind, j.Name, j.Refresh); err != nil {
 			return err
 		}
 	case "SCHEDULE":
@@ -927,7 +956,7 @@ func (s *Server) alterJob(ctx context.Context, user auth.User, c jobCommand, j t
 		if j.State != tasks.StateStarted {
 			next = time.Time{}
 		}
-		if err := store.SetSchedule(ctx, j.Kind, j.Name, sched.String(), tz, next); err != nil {
+		if err := store.SetSchedule(ctx, j.Kind, j.Name, sched.String(), sched.Zone(), next); err != nil {
 			return err
 		}
 	}
@@ -1084,11 +1113,11 @@ func (s *Server) RunJob(ctx context.Context, j tasks.Job) (int64, error) {
 		}
 		return -1, s.erasure.Run(ctx, j.Name)
 	}
+	if j.Generation != 0 {
+		ctx = tasks.WithGeneration(ctx, j)
+	}
 	if j.Kind == tasks.KindAlert {
 		return s.runAlert(ctx, j)
-	}
-	if err := s.stillDue(ctx, j); err != nil {
-		return -1, err
 	}
 	owner, err := s.users.Get(ctx, j.Owner)
 	if errors.Is(err, auth.ErrNotFound) {
@@ -1111,6 +1140,11 @@ func (s *Server) RunJob(ctx context.Context, j tasks.Job) (int64, error) {
 	sess := es.sess
 	sess.method, sess.job = methodTask, j.Kind+" "+j.Name
 
+	// The owner lookup and opening a session can wait behind other work.
+	// Recheck the claimed generation immediately before using its SQL.
+	if err := s.stillDue(ctx, j); err != nil {
+		return -1, err
+	}
 	switch j.Kind {
 	case tasks.KindTask:
 		out := &taskResult{}
@@ -1253,15 +1287,20 @@ func (s *Server) observeRefresh(shape, exact string, res refreshResult, peak int
 // name. A scheduled run of a job suspended since is skipped too.
 func (s *Server) stillDue(ctx context.Context, j tasks.Job) error {
 	run, ok := tasks.RunOf(ctx)
-	if !ok || s.tasks == nil {
+	if s.tasks == nil || !ok && j.Generation == 0 {
 		return nil
+	}
+	if ok && run.Generation != j.Generation {
+		return fmt.Errorf("%w: %s %s was replaced", tasks.ErrSkipped, j.Kind, j.Name)
 	}
 	now, err := s.tasks.Store().Job(ctx, j.Kind, j.Name)
 	switch {
 	case errors.Is(err, tasks.ErrNotFound):
-		return fmt.Errorf("%w: %s %s was dropped", tasks.ErrSkipped, j.Kind, j.Name)
+		return fmt.Errorf("%w: %s %s was dropped or replaced", tasks.ErrSkipped, j.Kind, j.Name)
 	case err != nil:
 		return err
+	case now.Generation != j.Generation:
+		return fmt.Errorf("%w: %s %s was replaced", tasks.ErrSkipped, j.Kind, j.Name)
 	case now.Owner != j.Owner:
 		return fmt.Errorf("%w: %s %s belongs to %s now, not to %s, as it did when this run came due",
 			tasks.ErrSkipped, j.Kind, j.Name, now.Owner, j.Owner)

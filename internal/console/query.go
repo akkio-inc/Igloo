@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -410,7 +409,7 @@ func settingsBefore(before []string) ([]string, error) {
 			}
 			settings = append(settings, text)
 		case "CREATE":
-			if createsTemporary(text, words) {
+			if createsTemporary(text) {
 				return nil, errors.New("the query ran after temporary objects were made, " +
 					"which a download, running the query again in a new session, would not have")
 			}
@@ -430,25 +429,57 @@ func settingsBefore(before []string) ([]string, error) {
 	return settings, nil
 }
 
-// createsTemporary reports whether text, a CREATE statement with words,
-// makes a temporary object: CREATE [OR REPLACE] [LOCAL | GLOBAL] TEMP or
-// TEMPORARY (Snowflake's VOLATILE too), or one in DuckDB's temp catalog,
-// such as temp.main.t.
-func createsTemporary(text string, words []string) bool {
-	for _, w := range words[1:] {
-		switch w {
-		case "OR", "REPLACE", "LOCAL", "GLOBAL":
+// createsTemporary reads only the CREATE modifiers and the object name.
+// Quoted identifiers can name the temp catalog but are never keywords.
+func createsTemporary(text string) bool {
+	var object, tempName bool
+	for _, seg := range sqllex.Segments(text) {
+		switch seg.Kind {
+		case sqllex.Comment:
 			continue
-		case "TEMP", "TEMPORARY", "VOLATILE":
-			return true
+		case sqllex.String:
+			return false
+		case sqllex.Ident:
+			if !object || tempName || !strings.EqualFold(sqllex.UnquoteIdent(seg.Text), "temp") {
+				return false
+			}
+			tempName = true
+		case sqllex.Code:
+			for code := strings.TrimSpace(seg.Text); code != ""; {
+				if tempName {
+					return code[0] == '.'
+				}
+				n := 0
+				for n < len(code) && sqllex.IdentByte(code[n]) {
+					n++
+				}
+				if n == 0 {
+					return false
+				}
+				word := strings.ToUpper(code[:n])
+				code = strings.TrimSpace(code[n:])
+				if !object {
+					switch word {
+					case "CREATE", "OR", "REPLACE", "LOCAL", "GLOBAL", "UNIQUE", "MATERIALIZED", "PERSISTENT", "TRANSIENT", "RECURSIVE":
+					case "TEMP", "TEMPORARY", "VOLATILE":
+						return true
+					default:
+						object = true
+					}
+				} else {
+					switch word {
+					case "IF", "NOT", "EXISTS":
+					case "TEMP":
+						tempName = true
+					default:
+						return false
+					}
+				}
+			}
 		}
-		break
 	}
-	return temporaryName.MatchString(sqllex.CodeOnly(text))
+	return false
 }
-
-// temporaryName is a name in DuckDB's temp catalog.
-var temporaryName = regexp.MustCompile(`(?i)\btemp\s*\.`)
 
 // csvWriter streams a result as CSV, with a header row of column names.
 // NULLs are empty fields.

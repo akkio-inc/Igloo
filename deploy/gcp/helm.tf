@@ -19,10 +19,12 @@ locals {
 
   # Autopilot caps emptyDir volumes at the pod's ephemeral-storage request, so
   # request spill + read cache + 1Gi for /tmp and logs (matching workers.tf).
-  igloo_spill_mib         = endswith(var.spill_size, "Gi") ? tonumber(trimsuffix(var.spill_size, "Gi")) * 1024 : tonumber(trimsuffix(var.spill_size, "Mi"))
-  igloo_cache_mib         = endswith(var.igloo_cache_size, "Gi") ? tonumber(trimsuffix(var.igloo_cache_size, "Gi")) * 1024 : tonumber(trimsuffix(var.igloo_cache_size, "Mi"))
-  igloo_ephemeral_mib     = local.igloo_spill_mib + local.igloo_cache_mib + 1024
-  igloo_ephemeral_storage = local.igloo_ephemeral_mib % 1024 == 0 ? "${local.igloo_ephemeral_mib / 1024}Gi" : "${local.igloo_ephemeral_mib}Mi"
+  autopilot_boot_limit_gib = 10
+  ephemeral_overhead_gib   = 1
+  igloo_spill_mib          = endswith(var.spill_size, "Gi") ? tonumber(trimsuffix(var.spill_size, "Gi")) * 1024 : tonumber(trimsuffix(var.spill_size, "Mi"))
+  igloo_cache_mib          = endswith(var.igloo_cache_size, "Gi") ? tonumber(trimsuffix(var.igloo_cache_size, "Gi")) * 1024 : tonumber(trimsuffix(var.igloo_cache_size, "Mi"))
+  igloo_ephemeral_mib      = local.igloo_spill_mib + local.igloo_cache_mib + local.ephemeral_overhead_gib * 1024
+  igloo_ephemeral_storage  = local.igloo_ephemeral_mib % 1024 == 0 ? "${local.igloo_ephemeral_mib / 1024}Gi" : "${local.igloo_ephemeral_mib}Mi"
 
   helm_values = merge(local.helm_base_values, local.workers_helm_values, local.no_workers_helm_values)
 
@@ -79,7 +81,7 @@ locals {
       }
     }
 
-    nodeSelector = merge(local.local_ssd_node_selector, var.node_selector, local.spot_node_selector)
+    nodeSelector = merge(var.node_selector, local.local_ssd_node_selector, local.spot_node_selector)
     tolerations  = local.spot_tolerations
 
     # Autopilot sizes each pod from its requests and caps emptyDir volumes at

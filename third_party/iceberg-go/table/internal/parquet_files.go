@@ -86,12 +86,14 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (FileRe
 
 	rdr, err := file.NewParquetReader(inputfile)
 	if err != nil {
+		_ = inputfile.Close()
 		return nil, err
 	}
 
 	alloc := compute.GetAllocator(ctx)
 	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, alloc)
 	if err != nil {
+		_ = rdr.Close()
 		return nil, err
 	}
 
@@ -1047,6 +1049,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (FileReader, error)
 	rdr, err := file.NewParquetReader(pf,
 		file.WithReadProps(parquet.NewReaderProperties(pfs.mem)))
 	if err != nil {
+		_ = pf.Close()
 		return nil, err
 	}
 
@@ -1063,6 +1066,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (FileReader, error)
 
 	fr, err := pqarrow.NewFileReader(rdr, arrProps, pfs.mem)
 	if err != nil {
+		_ = rdr.Close()
 		return nil, err
 	}
 

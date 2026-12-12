@@ -295,6 +295,14 @@ func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
 	propMinSnapshotsToKeep := t.meta.props.GetInt(MinSnapshotsToKeepKey, MinSnapshotsToKeepDefault)
 	propMaxSnapshotAgeMs := int64(t.meta.props.GetInt(MaxSnapshotAgeMsKey, MaxSnapshotAgeMsDefault))
 
+	// A branch's policy covers its entire ancestry, even beyond the last
+	// snapshot it keeps. Index parents once for the full walk.
+	byID := make(map[int64]*Snapshot, len(t.meta.snapshotList))
+	for i := range t.meta.snapshotList {
+		snap := &t.meta.snapshotList[i]
+		byID[snap.SnapshotID] = snap
+	}
+	onBranch := make(map[int64]bool)
 	for refName, ref := range t.meta.refs {
 		// Assert that this ref's snapshot ID hasn't changed concurrently.
 		// This ensures we don't accidentally expire snapshots that are now
@@ -306,9 +314,9 @@ func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
 			snapsToKeep[ref.SnapshotID] = struct{}{}
 		}
 
-		snap, err := t.meta.SnapshotByID(ref.SnapshotID)
-		if err != nil {
-			return err
+		snap := byID[ref.SnapshotID]
+		if snap == nil {
+			return fmt.Errorf("%w: id %d", ErrSnapshotNotFound, ref.SnapshotID)
 		}
 
 		maxRefAgeMs := cmp.Or(ref.MaxRefAgeMs, cfg.maxRefAgeMs, cfg.maxSnapshotAgeMs, &propMaxRefAgeMs)
@@ -331,39 +339,33 @@ func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
 			continue
 		}
 
-		var (
-			numSnapshots int
-			snapId       = ref.SnapshotID
-		)
-
-		for {
-			snap, err := t.meta.SnapshotByID(snapId)
-			if err != nil {
-				// Parent snapshot may have been removed by a previous expiration.
-				// Treat missing parent as end of chain - this is expected behavior.
+		// A missing parent was already expired. Once this branch stops
+		// retaining snapshots, only mark ancestry up to a known shared tail.
+		retaining := true
+		for n := 0; snap != nil; n++ {
+			if n >= *minSnapshotsToKeep && nowMs-snap.TimestampMs > *maxSnapshotAgeMs {
+				retaining = false
+			}
+			if retaining {
+				snapsToKeep[snap.SnapshotID] = struct{}{}
+			} else if onBranch[snap.SnapshotID] {
 				break
 			}
-
-			snapAge := time.Now().UnixMilli() - snap.TimestampMs
-			if (snapAge > *maxSnapshotAgeMs) && (numSnapshots >= *minSnapshotsToKeep) {
-				break
-			}
-
-			snapsToKeep[snap.SnapshotID] = struct{}{}
-
+			onBranch[snap.SnapshotID] = true
 			if snap.ParentSnapshotID == nil {
 				break
 			}
-
-			snapId = *snap.ParentSnapshotID
-			numSnapshots++
+			snap = byID[*snap.ParentSnapshotID]
 		}
 	}
 
 	var snapsToDelete []int64
 
+	// Unpublished writes and snapshots detached by rollback may have
+	// no ref at all. They still get the table's retention window.
+	maxAge := *cmp.Or(cfg.maxSnapshotAgeMs, &propMaxSnapshotAgeMs)
 	for _, snap := range t.meta.snapshotList {
-		if _, found := snapsToKeep[snap.SnapshotID]; !found {
+		if _, found := snapsToKeep[snap.SnapshotID]; !found && (onBranch[snap.SnapshotID] || nowMs-snap.TimestampMs > maxAge) {
 			snapsToDelete = append(snapsToDelete, snap.SnapshotID)
 		}
 	}
@@ -1670,10 +1672,6 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 
 	deletesPerFile, err := readAllDeleteFiles(ctx, fs, tasks, concurrency)
 	if err != nil {
-		// readAllDeleteFiles can return a partially-populated map alongside
-		// the error if some goroutines completed before the failure.
-		releasePerFilePosDeletes(deletesPerFile)
-
 		return nil, err
 	}
 
@@ -1699,7 +1697,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 						return
 					}
 
-					if err := scanner.producePosDeletesFromTask(ctx, task, deletesPerFile[task.Value.File.FilePath()], records); err != nil {
+					if err := scanner.producePosDeletesFromTask(ctx, task, deletesPerFile.forTask(task.Value), records); err != nil {
 						cancel(err)
 
 						return
@@ -1721,7 +1719,7 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 		close(records)
 	}()
 
-	return createIterator(ctx, uint(numWorkers), records, deletesPerFile, cancel, scanner.rowLimit), nil
+	return createIterator(ctx, uint(numWorkers), records, cancel, scanner.rowLimit), nil
 }
 
 func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {

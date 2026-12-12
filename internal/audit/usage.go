@@ -163,7 +163,8 @@ func (m *MemoryStore) Usage(_ context.Context, v Viewer, since, until time.Time)
 	defer m.mu.Unlock()
 	groups := map[usageKey]*Usage{}
 	totals := map[poolDay]time.Duration{}
-	for _, q := range m.queries {
+	for i := range m.queries.size {
+		q := *m.queries.at(i)
 		if !since.IsZero() && q.Start.Before(since) || !until.IsZero() && !q.Start.Before(until) {
 			continue
 		}

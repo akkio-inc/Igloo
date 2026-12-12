@@ -139,7 +139,7 @@ var (
 	errMissingPrepareContext      = errors.New("missing context for multi-statement query: try using PrepareContext")
 	errEmptyQuery                 = errors.New("empty query")
 	errCouldNotBind               = errors.New("could not bind parameter")
-	errActiveRows                 = errors.New("ExecContext or QueryContext with active Rows")
+	errActiveRows                 = errors.New("statement has active Rows")
 	errNotBound                   = errors.New("parameters have not been bound")
 	errBeginTx                    = errors.New("could not begin transaction")
 	errMultipleTx                 = errors.New("multiple transactions")

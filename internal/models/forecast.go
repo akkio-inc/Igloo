@@ -188,11 +188,8 @@ func seriesKey(c *TableCol, i int) (string, bool) {
 	if c.Null[i] {
 		return "", false
 	}
-	switch c.Type {
-	case TypeNumber:
-		return strconv.FormatFloat(c.Num[i], 'f', -1, 64), true
-	case TypeTime:
-		return c.Time(i).Format("2006-01-02 15:04:05.999999"), true
+	if c.Type == TypeNumber || c.Type == TypeTime {
+		return labelText(c, i), true
 	}
 	return c.Str[i], true
 }

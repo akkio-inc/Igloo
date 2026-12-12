@@ -384,3 +384,59 @@ func TestNormalized(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoRechecksExecutionState(t *testing.T) {
+	metrics := NewMetrics(prometheus.NewRegistry())
+	env := startRefreshServer(t, func(o *Options) { o.ResultCacheSize = 64 << 20; o.Metrics = metrics })
+	conn := env.testServer.admin(t, pgx.QueryExecModeCacheStatement)
+	mustExec(t, conn, "CREATE SCHEMA lake.other")
+	mustExec(t, conn, "CREATE TABLE lake.public.memo_data AS SELECT 10 AS n")
+	mustExec(t, conn, "CREATE TABLE lake.other.memo_data AS SELECT 20 AS n")
+	mustExec(t, conn, "SET search_path='lake.public'")
+	const query = "SELECT max(n) FROM memo_data"
+	if n := count(t, conn, query); n != 10 {
+		t.Fatalf("warmup: %d", n)
+	}
+	if _, err := conn.Prepare(context.Background(), "saved", query); err != nil {
+		t.Fatal(err)
+	}
+	hits := func() float64 { return testutil.ToFloat64(metrics.resultCache.WithLabelValues("unprepared")) }
+	before := hits()
+	if n := count(t, conn, "saved"); n != 10 || hits() != before+1 {
+		t.Fatalf("expected a memo hit, got %d, hits %v", n, hits()-before)
+	}
+	for _, step := range []struct {
+		sql  string
+		want int64
+	}{
+		{"SET igloo_result_cache = off", 10},
+		{"RESET igloo_result_cache", 10},
+		{"BEGIN", 10},
+		{"ROLLBACK", 10},
+		{"SET search_path='lake.other'", 20},
+		{"SET search_path='lake.public'", 10},
+		{"CREATE TEMP TABLE memo_data AS SELECT 30 AS n", 30},
+	} {
+		mustExec(t, conn, step.sql)
+		before = hits()
+		if n := count(t, conn, "saved"); n != step.want {
+			t.Fatalf("after %s: got %d want %d", step.sql, n, step.want)
+		}
+		if (step.sql == "BEGIN" || strings.Contains(step.sql, "off") || step.want != 10) && hits() != before {
+			t.Errorf("stale memo after %s", step.sql)
+		}
+	}
+}
+
+func TestEmptyResultCacheBudget(t *testing.T) {
+	c := newResultCache(16<<10, NewMetrics(prometheus.NewRegistry()))
+	for i := range 5000 {
+		key := resultKey{byte(i), byte(i >> 8)}
+		_, _, fill := c.lookup(key, 1, nil, c.entryMax)
+		fill.tag = "SELECT 0"
+		c.finish(fill, nil, 1)
+	}
+	if c.used <= 0 || c.used > c.max || len(c.entries) > int(c.max)/len(resultKey{}) || c.lru.Len() != len(c.entries) {
+		t.Fatalf("empty results used %d bytes, %d entries", c.used, len(c.entries))
+	}
+}

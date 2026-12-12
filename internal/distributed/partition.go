@@ -940,6 +940,11 @@ func referencedNames(n, ref node, name string) map[string]bool {
 // nothing that depends on more than the row: a filter that can run on
 // item's rows before they are partitioned.
 func onlyColumnsOf(cond node, item *fromItem, sc *scope) bool {
+	// The join fragment still evaluates cond. A second draw here would
+	// change both the probability of a match and which rows share it.
+	if hasVolatile(cond) {
+		return false
+	}
 	ok, any := true, false
 	walk(cond, func(m node) bool {
 		switch str(m["class"]) {

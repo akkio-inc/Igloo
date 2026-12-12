@@ -108,7 +108,10 @@ func (d *dataFile) MarshalAvroEntry(spec PartitionSpec, schema *Schema, version 
 		return nil, err
 	}
 	clone := cloneDataFileAvroFields(d)
-	clone.PartitionData = avroEncodePartitionData(d.Partition(), maps.nameToID, maps.idToType)
+	clone.PartitionData, err = avroEncodePartitionData(d.Partition(), maps)
+	if err != nil {
+		return nil, err
+	}
 
 	return s.Encode(newEncodeEntry(version, clone))
 }
@@ -202,26 +205,42 @@ func cloneDataFileAvroFields(src *dataFile) *dataFile {
 	return out
 }
 
-// avroEncodePartitionData converts an id-keyed partition tuple (carrying
-// iceberg-typed values like Date or Decimal) into the name-keyed
-// avro-friendly map the manifest-entry schema expects. Idempotent:
-// values already in primitive form pass through unchanged.
-func avroEncodePartitionData(idKeyed map[int]any, nameToID map[string]int, logicalTypes map[int]string) map[string]any {
-	converted := avroPartitionData(idKeyed, logicalTypes)
-	out := make(map[string]any, len(converted))
-	for name, id := range nameToID {
-		if v, ok := converted[id]; ok {
-			out[name] = v
+// Both manifest writers and transported entries use the declared partition
+// type. A decimal value alone does not specify the width of the Avro fixed.
+func avroEncodePartitionData(values map[int]any, fields dataFileFieldMaps) (map[string]any, error) {
+	out := make(map[string]any, len(values))
+	for name, id := range fields.nameToID {
+		v, ok := values[id]
+		if !ok {
+			continue
+		}
+		if typ, ok := fields.decimals[id]; ok && v != nil {
+			var dec DecimalLiteral
+			switch val := v.(type) {
+			case Decimal:
+				dec = DecimalLiteral(val)
+			case DecimalLiteral:
+				dec = val
+			default:
+				return nil, fmt.Errorf("partition %s: expected decimal, got %T", name, v)
+			}
+			data, err := dec.marshalFixed(typ)
+			if err != nil {
+				return nil, fmt.Errorf("partition %s: %w", name, err)
+			}
+			out[name] = data
+		} else {
+			out[name] = convertLogicalTypeValue(v, fields.idToType[id])
 		}
 	}
-
-	return out
+	return out, nil
 }
 
 type dataFileFieldMaps struct {
 	nameToID      map[string]int
 	idToType      map[int]string
 	idToFixedSize map[int]int
+	decimals      map[int]DecimalType
 }
 
 // dataFileSchemaCacheKey identifies a cached avro schema by the
@@ -340,15 +359,7 @@ func manifestEntrySchemaFor(spec PartitionSpec, schema *Schema, version int) (*a
 	if err != nil {
 		return nil, dataFileFieldMaps{}, err
 	}
-	n2i, i2t, i2s := getFieldIDMap(fullSchema)
-	entry := &dataFileSchemaEntry{
-		schema: fullSchema,
-		maps: dataFileFieldMaps{
-			nameToID:      n2i,
-			idToType:      i2t,
-			idToFixedSize: i2s,
-		},
-	}
+	entry := &dataFileSchemaEntry{schema: fullSchema, maps: getFieldIDMap(fullSchema)}
 	dataFileSchemaCache.Add(key, entry)
 
 	return entry.schema, entry.maps, nil

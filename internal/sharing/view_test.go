@@ -205,8 +205,10 @@ type fakeProvider struct {
 	metadata string
 	files    []string // file actions, without the server's URL (see url)
 	// downloads counts requests for each file.
-	downloads map[string]int
-	asked     []string
+	downloads   map[string]int
+	asked       []string
+	expireFirst bool
+	listings    int
 }
 
 func newFakeProvider(t *testing.T) *fakeProvider {
@@ -229,12 +231,20 @@ func (p *fakeProvider) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "a file request carried the bearer token", http.StatusBadRequest)
 			return
 		}
+		if name == "expired.parquet" {
+			http.Error(w, "expired", http.StatusForbidden)
+			return
+		}
 		p.downloads[name]++
 		http.ServeFile(w, r, filepath.Join(p.dir, name))
 		return
 	}
 	if r.Header.Get("Authorization") != "Bearer tok" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Path == "/delta-sharing/shares" {
+		fmt.Fprintln(w, `{"items":[{"name":"s"}]}`)
 		return
 	}
 	table := "/delta-sharing/shares/s/schemas/sc/tables/t/"
@@ -257,7 +267,11 @@ func (p *fakeProvider) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintln(w, p.protocol)
 		fmt.Fprintln(w, p.metadata)
+		p.listings++
 		for _, f := range p.files {
+			if p.expireFirst && p.listings == 1 {
+				f = strings.Replace(f, "data.parquet", "expired.parquet", 1)
+			}
 			fmt.Fprintln(w, strings.ReplaceAll(f, "$URL/", p.srv.URL+"/files/"))
 		}
 	default:
@@ -588,5 +602,212 @@ func TestDeltaFormatAnswers(t *testing.T) {
 	g.allow(endpointHostPort(bare.URL))
 	if f, err := (&client{endpoint: bare.URL, token: "tok", http: newHTTPClient(g)}).format(context.Background(), "s", "sc", "t"); err != nil || f != formatDelta {
 		t.Errorf("format without the header: %q, %v", f, err)
+	}
+}
+
+func testConsumer(t *testing.T, store consumerStore) (*Consumer, *sql.DB) {
+	t.Helper()
+	eng := newTestEngine(t)
+	db := sql.OpenDB(eng.connector)
+	t.Cleanup(func() { _ = db.Close() })
+	proxy, err := NewProxy(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go proxy.Serve()
+	t.Cleanup(func() { _ = proxy.Close() })
+	tokens, err := newSealer(make([]byte, 32), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := newConsumer(t.Context(), store, tokens, proxy, eng, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.close() })
+	return c, db
+}
+
+func providerProfile(t *testing.T, db *sql.DB, value int, expired bool) string {
+	t.Helper()
+	p := newFakeProvider(t)
+	p.expireFirst = expired
+	file := filepath.Join(p.dir, "data.parquet")
+	if _, err := db.Exec(fmt.Sprintf("COPY (SELECT %d::BIGINT AS id) TO %s", value, quoteLiteral(file))); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.set(false, `{"protocol":{"minReaderVersion":1}}`,
+		`{"metaData":{"id":"t1","format":{"provider":"parquet"},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"metadata\":{}}]}","partitionColumns":[],"configuration":{}}}`,
+		fmt.Sprintf(`{"file":{"url":"$URL/data.parquet?sig=$SIG","id":"same","partitionValues":{},"size":%d}}`, stat.Size()))
+	return fmt.Sprintf(`{"shareCredentialsVersion":1,"endpoint":"%s/delta-sharing","bearerToken":"tok"}`, p.srv.URL)
+}
+
+func consumerDef(name string) ExternalTable {
+	return ExternalTable{Schema: "partners", Name: name, Provider: "p", Share: "s", RemoteSchema: "sc", RemoteTable: "t"}
+}
+
+func TestProviderRevisionAcrossReplicas(t *testing.T) {
+	for _, backend := range []string{"memory", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			var store consumerStore = &memoryConsumerStore{}
+			if backend == "postgres" {
+				store = testStore(t)
+			}
+			a, dbA := testConsumer(t, store)
+			b, dbB := testConsumer(t, store)
+			ctx := t.Context()
+			if err := a.CreateProvider(ctx, "p", providerProfile(t, dbA, 11, false), "owner", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.CreateExternalTable(ctx, consumerDef("sales")); err != nil {
+				t.Fatal(err)
+			}
+			read := func(c *Consumer, db *sql.DB, want int) {
+				t.Helper()
+				q, err := c.Prepare(ctx, "SELECT id FROM partners.sales")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var id int
+				if err := db.QueryRow(q).Scan(&id); err != nil || id != want {
+					t.Fatalf("id=%d want %d, %v", id, want, err)
+				}
+			}
+			if _, err := b.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			read(a, dbA, 11)
+			read(b, dbB, 11)
+			replacement := providerProfile(t, dbA, 22, false)
+			for i := range 2 {
+				if err := a.CreateProvider(ctx, "p", replacement, "owner", true); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := b.Sync(ctx); !changed || err != nil {
+					t.Fatalf("changed=%v, %v", changed, err)
+				}
+				providers, err := b.Providers(ctx)
+				if err != nil || len(providers) != 1 || providers[0].Revision != int64(i+2) {
+					t.Fatalf("missing provider revision %d, %v", i+2, err)
+				}
+				if len(b.proxy.files) != 0 {
+					t.Fatal("old proxy files still registered")
+				}
+				if _, err := dbB.Exec("SELECT * FROM memory.partners.sales"); err == nil {
+					t.Fatal("old view still readable")
+				}
+				read(b, dbB, 22)
+				read(a, dbA, 22)
+			}
+		})
+	}
+}
+
+func TestExpiredFooterLinkRetriesOutsideProxy(t *testing.T) {
+	store := &memoryConsumerStore{}
+	c, db := testConsumer(t, store)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.CreateProvider(ctx, "p", providerProfile(t, db, 17, true), "owner", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sales", "other"} {
+		if err := store.CreateExternalTable(ctx, consumerDef(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	for _, name := range []string{"sales", "other"} {
+		go func() {
+			q, err := c.Prepare(ctx, "SELECT id FROM partners."+name)
+			if err == nil {
+				var id int
+				err = db.QueryRowContext(ctx, q).Scan(&id)
+				if err == nil && id != 17 {
+					err = fmt.Errorf("id = %d", id)
+				}
+			}
+			done <- err
+		}()
+	}
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("expired link blocked the consumer")
+		}
+	}
+}
+
+func TestRetryFailedViewDrop(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recreate=%t", recreate), func(t *testing.T) {
+			store := &memoryConsumerStore{}
+			c, db := testConsumer(t, store)
+			ctx := t.Context()
+			if err := c.CreateProvider(ctx, "p", providerProfile(t, db, 33, false), "owner", false); err != nil {
+				t.Fatal(err)
+			}
+			def := consumerDef("sales")
+			if err := c.CreateExternalTable(ctx, def); err != nil {
+				t.Fatal(err)
+			}
+			// An uncommitted catalog change on a second connection causes an
+			// actual DuckDB write conflict on the first DROP.
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.Exec("DROP VIEW memory.partners.sales"); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.DropExternalTable(ctx, "partners", "sales"); err == nil {
+				t.Fatal("expected drop conflict")
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if recreate {
+				// A different replica can recreate the definition before this
+				// consumer has a chance to retry its pending drop.
+				if err := store.CreateExternalTable(ctx, def); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec("CREATE OR REPLACE VIEW memory.partners.sales AS SELECT 99 AS id"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(c.pendingDrops) > 0 {
+				t.Fatal("drop not reconciled")
+			}
+			var id int
+			err = db.QueryRow("SELECT id FROM memory.partners.sales").Scan(&id)
+			if recreate && (err != nil || id != 99) || !recreate && err == nil {
+				t.Fatalf("after retry: id %d, err %v", id, err)
+			}
+			if recreate {
+				q, err := c.Prepare(ctx, "SELECT id FROM partners.sales")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.QueryRow(q).Scan(&id); err != nil || id != 33 {
+					t.Fatalf("new listing: id %d, err %v", id, err)
+				}
+			}
+		})
 	}
 }

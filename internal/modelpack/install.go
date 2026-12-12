@@ -67,7 +67,7 @@ func Install(ctx context.Context, dir string, m Manifest, src Source) (installed
 		if src.Progress != nil {
 			src.Progress(m.Name, f.Path, f.Size, false)
 		}
-		if err := fetch(ctx, filepath.Join(tmp, f.Path), m.Name, f, src); err != nil {
+		if err := fetch(ctx, filepath.Join(tmp, f.Path), m.Name, f, src, time.Minute); err != nil {
 			return false, fmt.Errorf("model %s: %w", m.Name, err)
 		}
 		if src.Progress != nil {
@@ -127,7 +127,7 @@ func randomSuffix() string {
 }
 
 // fetch writes f to path from src, checking it as it arrives.
-func fetch(ctx context.Context, path, model string, f File, src Source) error {
+func fetch(ctx context.Context, path, model string, f File, src Source, idle time.Duration) error {
 	if src.From != "" {
 		for _, p := range []string{filepath.Join(src.From, f.Path), filepath.Join(src.From, model, f.Path)} {
 			in, err := os.Open(p)
@@ -163,7 +163,7 @@ func fetch(ctx context.Context, path, model string, f File, src Source) error {
 			case <-time.After(time.Duration(attempt*attempt) * time.Second):
 			}
 		}
-		last = download(ctx, client, u, path, f)
+		last = download(ctx, client, u, path, f, idle)
 		if last == nil || errors.Is(last, ErrVerify) || ctx.Err() != nil {
 			return last
 		}
@@ -187,7 +187,25 @@ func defaultClient() *http.Client {
 	}
 }
 
-func download(ctx context.Context, client *http.Client, u, path string, f File) error {
+// The timeout covers inactivity, not total transfer time: a large model
+// may take much longer to download while still making steady progress.
+type transferReader struct {
+	io.Reader
+	timer *time.Timer
+	idle  time.Duration
+}
+
+func (r transferReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if n > 0 {
+		r.timer.Reset(r.idle)
+	}
+	return n, err
+}
+
+func download(ctx context.Context, client *http.Client, u, path string, f File, idle time.Duration) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
@@ -200,7 +218,15 @@ func download(ctx context.Context, client *http.Client, u, path string, f File) 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s: %s", redact(u), resp.Status)
 	}
-	return save(path, resp.Body, f)
+	timer := time.AfterFunc(idle, func() {
+		cancel(fmt.Errorf("no download progress for %s: %w", idle, context.DeadlineExceeded))
+	})
+	defer timer.Stop()
+	err = save(path, transferReader{resp.Body, timer, idle}, f)
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
 }
 
 // save writes r to path, checking its size and SHA-256 against f.

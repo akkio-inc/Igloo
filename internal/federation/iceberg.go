@@ -102,8 +102,7 @@ type icebergProxy struct {
 
 	mu          sync.Mutex
 	attached    Connection
-	current     Connection
-	client      *http.Client
+	current     catalogSettings
 	token       oauthToken
 	scrubTokens [2]string
 	// aws keeps AWS's default credentials, for signing_name.
@@ -117,9 +116,18 @@ type icebergProxy struct {
 	skipped []string
 }
 
+// catalogSettings keeps each request's credentials, HTTP client and token
+// generation together, including a retry after a 401.
+type catalogSettings struct {
+	Connection
+	client     *http.Client
+	generation uint64
+}
+
 type oauthToken struct {
-	value   string
-	expires time.Time
+	generation uint64
+	value      string
+	expires    time.Time
 }
 
 // newIcebergProxy makes a proxy for c. locs decides where the catalog's
@@ -131,7 +139,8 @@ func newIcebergProxy(c Connection, secrets string, locs locationRules, log *slog
 	}
 	return &icebergProxy{
 		name: c.Name, secrets: secrets, locs: locs, log: log.With("connection", c.Name),
-		attached: c, current: c, client: client, tables: map[string]*remoteTable{},
+		attached: c, current: catalogSettings{Connection: c, client: client},
+		tables: map[string]*remoteTable{},
 	}, nil
 }
 
@@ -163,7 +172,9 @@ func (p *icebergProxy) url() string { return "http://" + p.ln.Addr().String() + 
 // quotes in errors, to their catalogs' endpoints (see Scrub).
 var proxyURLs sync.Map
 
-func (p *icebergProxy) settings() Connection {
+func (p *icebergProxy) settings() Connection { return p.snapshot().Connection }
+
+func (p *icebergProxy) snapshot() catalogSettings {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.current
@@ -183,11 +194,12 @@ func (p *icebergProxy) update(c Connection) {
 	client, err := catalogClient(c)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.current = c
+	p.current.Connection = c
+	p.current.generation++
 	p.token = oauthToken{}
 	p.aws = nil
 	if err == nil {
-		p.client = client
+		p.current.client = client
 	}
 	// Answers fetched with the old settings are not served.
 	for _, t := range p.tables {
@@ -285,11 +297,11 @@ func (p *icebergProxy) secretValue(c Connection, stored, file, what string) (str
 
 // authorization returns the Authorization header for the catalog, or ""
 // for a catalog without credentials. fresh fetches a new OAuth2 token.
-func (p *icebergProxy) authorization(ctx context.Context, c Connection, fresh bool) (string, error) {
+func (p *icebergProxy) authorization(ctx context.Context, c catalogSettings, fresh bool) (string, error) {
 	s := c.Iceberg
 	switch {
 	case s.Token != "" || s.TokenSecret != "":
-		t, err := p.secretValue(c, s.Token, s.TokenSecret, "token")
+		t, err := p.secretValue(c.Connection, s.Token, s.TokenSecret, "token")
 		if err != nil || t == "" {
 			return "", errors.Join(err, errNoValue("token"))
 		}
@@ -298,10 +310,10 @@ func (p *icebergProxy) authorization(ctx context.Context, c Connection, fresh bo
 		p.mu.Lock()
 		tok := p.token
 		p.mu.Unlock()
-		if !fresh && tok.value != "" && time.Now().Add(tokenMargin).Before(tok.expires) {
+		if !fresh && tok.generation == c.generation && tok.value != "" && time.Now().Add(tokenMargin).Before(tok.expires) {
 			return "Bearer " + tok.value, nil
 		}
-		cred, err := p.secretValue(c, s.Credential, s.CredentialSecret, "credential")
+		cred, err := p.secretValue(c.Connection, s.Credential, s.CredentialSecret, "credential")
 		if err != nil || cred == "" {
 			return "", errors.Join(err, errNoValue("credential"))
 		}
@@ -310,7 +322,10 @@ func (p *icebergProxy) authorization(ctx context.Context, c Connection, fresh bo
 			return "", err
 		}
 		p.mu.Lock()
-		p.token = tok
+		// An exchange started before an update can finish after the new one.
+		if tok.generation == p.current.generation {
+			p.token = tok
+		}
 		p.mu.Unlock()
 		return "Bearer " + tok.value, nil
 	}
@@ -325,7 +340,7 @@ func errNoValue(what string) error {
 // (the client credentials grant), at oauth2_server_uri or the catalog's
 // own /v1/oauth/tokens. The credential is "client_id:client_secret", or a
 // secret alone, which Snowflake's programmatic access tokens are.
-func (p *icebergProxy) fetchToken(ctx context.Context, c Connection, credential string) (oauthToken, error) {
+func (p *icebergProxy) fetchToken(ctx context.Context, c catalogSettings, credential string) (oauthToken, error) {
 	s := c.Iceberg
 	uri := s.OAuth2ServerURI
 	if uri == "" {
@@ -352,7 +367,7 @@ func (p *icebergProxy) fetchToken(ctx context.Context, c Connection, credential 
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := p.httpClient().Do(req)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return oauthToken{}, fmt.Errorf("get a token from %s: %w", uri, unwrapURL(err))
 	}
@@ -390,7 +405,7 @@ func (p *icebergProxy) fetchToken(ctx context.Context, c Connection, credential 
 		life = time.Duration(n) * time.Second
 	}
 	p.rememberToken(out.AccessToken)
-	return oauthToken{value: out.AccessToken, expires: time.Now().Add(life)}, nil
+	return oauthToken{generation: c.generation, value: out.AccessToken, expires: time.Now().Add(life)}, nil
 }
 
 // rememberToken registers an OAuth2 access token with Scrub, retaining at most
@@ -413,12 +428,6 @@ func (p *icebergProxy) rememberToken(tok string) {
 		return
 	}
 	p.mu.Unlock()
-}
-
-func (p *icebergProxy) httpClient() *http.Client {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.client
 }
 
 func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
@@ -451,7 +460,7 @@ type catalogResponse struct {
 // get sends a GET to the catalog at /v1/ + rel, with the connection's
 // credentials, and returns the answer. delegate asks for storage
 // credentials.
-func (p *icebergProxy) get(ctx context.Context, c Connection, rel string, query url.Values, delegate bool) (catalogResponse, error) {
+func (p *icebergProxy) get(ctx context.Context, c catalogSettings, rel string, query url.Values, delegate bool) (catalogResponse, error) {
 	res, err := p.getOnce(ctx, c, rel, query, delegate, false)
 	oauth := c.Iceberg.SigningName == "" && (c.Iceberg.Credential != "" || c.Iceberg.CredentialSecret != "")
 	if err == nil && res.status == http.StatusUnauthorized && oauth {
@@ -469,7 +478,7 @@ func (p *icebergProxy) get(ctx context.Context, c Connection, rel string, query 
 	return res, err
 }
 
-func (p *icebergProxy) getOnce(ctx context.Context, c Connection, rel string, query url.Values, delegate, fresh bool) (catalogResponse, error) {
+func (p *icebergProxy) getOnce(ctx context.Context, c catalogSettings, rel string, query url.Values, delegate, fresh bool) (catalogResponse, error) {
 	auth := ""
 	if c.Iceberg.SigningName == "" {
 		var err error
@@ -495,11 +504,11 @@ func (p *icebergProxy) getOnce(ctx context.Context, c Connection, rel string, qu
 		req.Header.Set("X-Iceberg-Access-Delegation", "vended-credentials")
 	}
 	if c.Iceberg.SigningName != "" {
-		if err := p.sign(ctx, c, req); err != nil {
+		if err := p.sign(ctx, c.Connection, req); err != nil {
 			return catalogResponse{}, err
 		}
 	}
-	resp, err := p.httpClient().Do(req)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return catalogResponse{}, unwrapURL(err)
 	}
@@ -562,7 +571,7 @@ func tableKey(ns []string, name string) string { return strings.Join(ns, "\x1f")
 // configuration and its namespaces. It is the check CREATE and ALTER
 // CONNECTION make before storing settings.
 func (p *icebergProxy) check(ctx context.Context) error {
-	c := p.settings()
+	c := p.snapshot()
 	if err := p.loadConfig(ctx, c); err != nil {
 		return err
 	}
@@ -572,7 +581,7 @@ func (p *icebergProxy) check(ctx context.Context) error {
 
 // loadConfig reads the catalog's configuration for the warehouse: the
 // prefix of its paths.
-func (p *icebergProxy) loadConfig(ctx context.Context, c Connection) error {
+func (p *icebergProxy) loadConfig(ctx context.Context, c catalogSettings) error {
 	q := url.Values{}
 	if c.Iceberg.Warehouse != "" {
 		q.Set("warehouse", c.Iceberg.Warehouse)
@@ -606,7 +615,7 @@ func (p *icebergProxy) loadConfig(ctx context.Context, c Connection) error {
 }
 
 // pages fetches every page of a list.
-func (p *icebergProxy) pages(ctx context.Context, c Connection, rel string, each func(body []byte) (string, error)) error {
+func (p *icebergProxy) pages(ctx context.Context, c catalogSettings, rel string, each func(body []byte) (string, error)) error {
 	token := ""
 	for range 1000 {
 		q := url.Values{}
@@ -628,7 +637,7 @@ func (p *icebergProxy) pages(ctx context.Context, c Connection, rel string, each
 }
 
 // listNamespaces lists the top-level namespaces, those schema names if set.
-func (p *icebergProxy) listNamespaces(ctx context.Context, c Connection) ([][]string, error) {
+func (p *icebergProxy) listNamespaces(ctx context.Context, c catalogSettings) ([][]string, error) {
 	var out [][]string
 	err := p.pages(ctx, c, p.rel("namespaces"), func(body []byte) (string, error) {
 		var page struct {
@@ -673,7 +682,7 @@ func (p *icebergProxy) discover(parent context.Context) (err error) {
 			err = errors.New("finding the catalog's tables did not finish in the time Igloo gives connections at startup")
 		}
 	}()
-	c := p.settings()
+	c := p.snapshot()
 	if err := p.loadConfig(ctx, c); err != nil {
 		return err
 	}
@@ -724,7 +733,7 @@ func (p *icebergProxy) discover(parent context.Context) (err error) {
 			case res.status != http.StatusOK:
 				why[i] = fmt.Sprintf("the catalog answered %d: %s", res.status, catalogMessage(res.body))
 			default:
-				body, roots, err := p.inspect(c, res.body, nil)
+				body, roots, err := p.inspect(c.Connection, res.body, nil)
 				if err != nil {
 					why[i] = err.Error()
 				} else {
@@ -1047,7 +1056,7 @@ func (p *icebergProxy) loadTable(w http.ResponseWriter, r *http.Request, ns []st
 		_, _ = w.Write(warm)
 		return
 	}
-	c := p.settings()
+	c := p.snapshot()
 	q := url.Values{}
 	if s := r.URL.Query().Get("snapshots"); s == "all" || s == "refs" {
 		q.Set("snapshots", s)
@@ -1062,7 +1071,7 @@ func (p *icebergProxy) loadTable(w http.ResponseWriter, r *http.Request, ns []st
 		catalogError(w, res.status, "RESTException", fmt.Sprintf("connection %s: the catalog answered %d: %s", p.name, res.status, catalogMessage(res.body)))
 		return
 	}
-	body, _, err := p.inspect(c, res.body, t)
+	body, _, err := p.inspect(c.Connection, res.body, t)
 	if err != nil {
 		p.log.Warn("refused a table the catalog described", "table", strings.Join(ns, ".")+"."+name, "err", Scrub(err.Error()))
 		catalogError(w, http.StatusForbidden, "ForbiddenException", fmt.Sprintf("connection %s refuses table %s.%s: %s", p.name, strings.Join(ns, "."), name, Scrub(err.Error())))

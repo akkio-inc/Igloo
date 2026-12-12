@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"testing"
@@ -332,5 +334,130 @@ func TestDeletionVectorsAreSkipped(t *testing.T) {
 	}
 	if got := cat.tbl.CurrentSnapshot().SnapshotID; got != head {
 		t.Errorf("the table was rewritten")
+	}
+}
+
+func addDeleteFile(t *testing.T, tbl *table.Table, df iceberg.DataFile) {
+	t.Helper()
+	tx := tbl.NewTransaction()
+	if err := tx.NewRowDelta(nil).AddDeletes(df).Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPromotedEqualityKeysSurviveCompaction(t *testing.T) {
+	ctx := t.Context()
+	db := openDuckDB(t)
+	for _, key := range []string{"0", "NULL", "42"} {
+		t.Run(key, func(t *testing.T) {
+			cat := people(t, iceberg.Properties{}, []string{"a"}, []string{"b"}, []string{"c"}, []string{"d"}, []string{"e"})
+			write := func(name, sql, fields string, content iceberg.ManifestEntryContent, n int64) *iceberg.DataFileBuilder {
+				t.Helper()
+				path := filepath.Join(cat.tbl.Location(), "data", name+".parquet")
+				if _, err := db.Exec(fmt.Sprintf("COPY (%s) TO '%s' (FORMAT parquet, FIELD_IDS %s)", sql, path, fields)); err != nil {
+					t.Fatal(err)
+				}
+				st, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, content, path, iceberg.ParquetFile, nil, nil, nil, n, st.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			data := write("old", "SELECT * FROM (VALUES (NULL::INTEGER,'null'),(0,'zero'),(42,'wide')) t(original_id,email)", "{original_id:1,email:2}", iceberg.EntryContentData, 3).Build()
+			tx := cat.tbl.NewTransaction()
+			if err := tx.AddDataFiles(ctx, []iceberg.DataFile{data}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			del := write("del", "SELECT "+key+"::BIGINT AS renamed_key", "{renamed_key:1}", iceberg.EntryContentEqDeletes, 1).EqualityFieldIDs([]int{1}).Build()
+			addDeleteFile(t, cat.tbl, del)
+			want := []string{"a", "b", "c", "d", "e", "null", "wide", "zero"}
+			want = slices.DeleteFunc(want, func(s string) bool { return s == map[string]string{"0": "zero", "NULL": "null", "42": "wide"}[key] })
+			if got := emails(t, cat.tbl); !slices.Equal(got, want) {
+				t.Fatalf("scan %v, want %v", got, want)
+			}
+			projected, err := cat.tbl.Scan(table.WithSelectedFields("email")).ToArrowTable(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer projected.Release()
+			if projected.NumRows() != int64(len(want)) || projected.NumCols() != 1 {
+				t.Fatal("incorrect projected scan")
+			}
+			committed, err := New(nil, "", Options{}, quiet).compact(ctx, cat.tbl, quiet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if committed.CurrentSnapshot().Summary.Operation != table.OpReplace {
+				t.Fatal("no compaction")
+			}
+			if got := emails(t, committed); !slices.Equal(got, want) {
+				t.Fatalf("compaction %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestReintroducedFileIgnoresOldSharedDeletes(t *testing.T) {
+	ctx := t.Context()
+	cat := people(t, iceberg.Properties{}, []string{"a"}, []string{"b"}, []string{"c"}, []string{"d"}, []string{"e"}, []string{"f"})
+	tasks, err := cat.tbl.Scan().PlanFiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := tasks[0].File, tasks[1].File
+	db := openDuckDB(t)
+	var removed string
+	if err := db.QueryRow("SELECT email FROM read_parquet(?)", b.FilePath()).Scan(&removed); err != nil {
+		t.Fatal(err)
+	}
+	want := slices.DeleteFunc(emails(t, cat.tbl), func(v string) bool { return v == removed })
+	path := filepath.Join(cat.tbl.Location(), "data", "shared.parquet")
+	if _, err := db.Exec(fmt.Sprintf("COPY (SELECT * FROM (VALUES ('%s', 0::BIGINT), ('%s', 0::BIGINT)) AS t(file_path,pos)) TO '%s' (FORMAT parquet)", a.FilePath(), b.FilePath(), path)); err != nil {
+		t.Fatal(err)
+	}
+	df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, nil, nil, nil, 2, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addDeleteFile(t, cat.tbl, df.Build())
+	tx := cat.tbl.NewTransaction()
+	if err := tx.ReplaceDataFilesWithDataFiles(ctx, []iceberg.DataFile{a}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(dataFiles(t, cat.tbl), a.FilePath()) {
+		t.Fatal("A is still live")
+	}
+	tx = cat.tbl.NewTransaction()
+	if err := tx.AddDataFiles(ctx, []iceberg.DataFile{a}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := emails(t, cat.tbl); !slices.Equal(got, want) {
+		t.Fatalf("scan %v, want %v", got, want)
+	}
+	committed, err := New(nil, "", Options{}, quiet).compact(ctx, cat.tbl, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.CurrentSnapshot().Summary.Operation != table.OpReplace {
+		t.Fatal("no compaction")
+	}
+	if got := emails(t, committed); !slices.Equal(got, want) {
+		t.Fatalf("compaction %v, want %v", got, want)
 	}
 }

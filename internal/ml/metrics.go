@@ -7,17 +7,21 @@ import (
 
 // AUC is the area under the ROC curve of scores for rows whose label is
 // positive against the others: the chance that a random positive scores
-// above a random negative, ties counting half. NaN without both.
+// above a random negative, ties counting half. NaN without both classes
+// or if any score is not finite.
 func AUC(scores []float64, positive []bool) float64 {
 	idx := make([]int, len(scores))
-	for i := range idx {
+	for i, score := range scores {
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			return math.NaN()
+		}
 		idx[i] = i
 	}
 	sort.SliceStable(idx, func(a, b int) bool { return scores[idx[a]] < scores[idx[b]] })
 	var pos, neg float64
 	var rankSum float64
 	for i := 0; i < len(idx); {
-		j := i
+		j := i + 1
 		for j < len(idx) && scores[idx[j]] == scores[idx[i]] {
 			j++
 		}
