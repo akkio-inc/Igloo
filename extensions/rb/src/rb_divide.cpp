@@ -181,8 +181,8 @@ static double DivideIntegers(hugeint_t a_p, hugeint_t b_p, const DivideData &dat
 	// DuckDB's / casts each operand to DOUBLE from its own type; a narrower one fits in a BIGINT
 	const double x = data.huge_left ? HugeToDouble(a_p) : double(static_cast<int64_t>(a));
 	const double y = data.huge_right ? HugeToDouble(b_p) : double(static_cast<int64_t>(b));
-	// Division by a unit needs no rounding. Nudging a large exact quotient costs several ULPs.
-	return abs_b == 1 ? x / y : Round(x / y * NUDGE, 6);
+	// Nudging a large exact quotient costs several ULPs.
+	return abs_a % abs_b == 0 ? x / y : Round(x / y * NUDGE, 6);
 }
 
 static void Divide(DataChunk &args, ExpressionState &state, Vector &result) {

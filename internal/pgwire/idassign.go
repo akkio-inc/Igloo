@@ -526,6 +526,7 @@ func (s *Server) assignCandidates(ctx context.Context, conn idConn, d iddomain.D
 	}
 	defer lease.Release()
 	ctx, cancel := context.WithCancelCause(ctx)
+	stopRenewing := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -534,6 +535,8 @@ func (s *Server) assignCandidates(ctx context.Context, conn idConn, d iddomain.D
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stopRenewing:
 				return
 			case <-t.C:
 				if err := lease.Renew(ctx); err != nil {
@@ -580,13 +583,12 @@ func (s *Server) assignCandidates(ctx context.Context, conn idConn, d iddomain.D
 		return 0, "", done, err
 	}
 	insert := "INSERT INTO " + dict + " (value, id, assigned_at) SELECT value, id, now() FROM " + assigned
+	// Publish renews under the row lock and keeps it through the append.
+	// Stop the heartbeat first so it cannot wait on our own transaction.
+	close(stopRenewing)
+	<-stopped
 	if err := retryCommits(ctx, func() error {
-		// Renew verifies this acquisition's token, even after a pause or
-		// a commit conflict. Lock could silently take a new lease here.
-		if err := lease.Renew(ctx); err != nil {
-			return err
-		}
-		return exec(ctx, insert)
+		return lease.Publish(ctx, func() error { return exec(ctx, insert) })
 	}); err != nil {
 		return 0, "", done, err
 	}

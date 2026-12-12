@@ -701,6 +701,21 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 		j.Schedule, j.Timezone, j.NextRun = sched.String(), sched.Zone(), first
 	}
 
+	// One physical table can change between these two job kinds. Take
+	// their refresh leases in a fixed order before reading the definition
+	// and its owner, and keep them through publication of the new job.
+	var leases []tasks.Lease
+	if c.replace && tasks.Refreshed(c.kind) {
+		for _, kind := range []string{tasks.KindMaterializedView, tasks.KindDynamicTable} {
+			lease, err := waitViewLease(ctx, store, kind, name)
+			if err != nil {
+				return err
+			}
+			defer lease.Release()
+			leases = append(leases, lease)
+		}
+	}
+	var replaced tasks.Job
 	existing, err := store.Job(ctx, c.kind, name)
 	if tasks.Refreshed(c.kind) && errors.Is(err, tasks.ErrNotFound) {
 		// A materialized view and a dynamic table are tables: one name, one
@@ -717,12 +732,9 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 				return pgerror.WithCode(fmt.Errorf("permission denied: %s %s belongs to %s; only its owner or an admin may replace it",
 					other, name, o.Owner), codes.InsufficientPrivilege)
 			}
-			defer func() {
-				if err := store.DropJob(context.WithoutCancel(ctx), other, name); err != nil && !errors.Is(err, tasks.ErrNotFound) {
-					s.log.Warn("could not drop the job a table replaced", "kind", other, "name", name, "err", err)
-				}
-				s.dropViewState(ctx, sess, o)
-			}()
+			replaced = o
+		} else if !errors.Is(oerr, tasks.ErrNotFound) {
+			return oerr
 		}
 	}
 	switch {
@@ -820,6 +832,11 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 			body = "SELECT * FROM (" + c.body + ") AS initialize WHERE false"
 		}
 		create += quoteName([]string{s.catalogName(), schema, table}) + " AS " + body
+		for _, lease := range leases {
+			if err := lease.Held(ctx); err != nil {
+				return err
+			}
+		}
 		if err := s.execDDL(ctx, sess, user, create); err != nil {
 			return err
 		}
@@ -838,6 +855,12 @@ func (s *Server) createJob(ctx context.Context, sess *session, user auth.User, c
 	}
 	if err != nil {
 		return err
+	}
+	if replaced.Kind != "" {
+		if err := store.DropJob(context.WithoutCancel(ctx), replaced.Kind, name); err != nil && !errors.Is(err, tasks.ErrNotFound) {
+			s.log.Warn("could not drop the job a table replaced", "kind", replaced.Kind, "name", name, "err", err)
+		}
+		s.dropViewState(ctx, sess, replaced)
 	}
 	s.log.Info("job changed", "action", "create", "kind", c.kind, "name", name, "by", user.Name)
 	return nil
@@ -904,15 +927,14 @@ func (s *Server) alterJob(ctx context.Context, user auth.User, c jobCommand, j t
 				}
 			}
 		}
-		// SetSchedule advances the generation. Finish the old generation's
-		// refresh settings before changing it, with both writes fenced.
-		if err := store.SetRefresh(ctx, j.Kind, j.Name, st.encode()); err != nil {
-			return err
-		}
+		j.Refresh = st.encode()
 		if c.lag != nil {
-			if err := store.SetSchedule(ctx, j.Kind, j.Name, spec, "", next); err != nil {
+			j.Schedule, j.Timezone, j.NextRun = spec, "", next
+			if err := store.SetRefreshSchedule(ctx, j); err != nil {
 				return err
 			}
+		} else if err := store.SetRefresh(ctx, j.Kind, j.Name, j.Refresh); err != nil {
+			return err
 		}
 	case "SCHEDULE":
 		if err := needsWriter(user, "ALTER "+strings.ToUpper(c.kind)+" ... SET SCHEDULE"); err != nil {

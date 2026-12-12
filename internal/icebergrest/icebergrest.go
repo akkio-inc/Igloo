@@ -371,6 +371,8 @@ func (s *Server) handle(op string, fn func(*call) error) http.HandlerFunc {
 // apiError is an error response in the Iceberg REST format.
 type apiError struct {
 	status int
+	// The catalog's 401 and 403 become a sanitized 500 for clients.
+	catalogDenied bool
 	// kind is the Iceberg error type, such as ForbiddenException.
 	kind string
 	msg  string

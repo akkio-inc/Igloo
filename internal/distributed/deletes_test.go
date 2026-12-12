@@ -1,6 +1,7 @@
 package distributed
 
 import (
+	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -162,12 +163,36 @@ func TestDeletes(t *testing.T) {
 	if _, err := w.viewStatement(v, "__igloo_deleted_0"); !IsUnsupported(err) {
 		t.Errorf("a column called file_row_number: %v", err)
 	}
-	// Delete files outside the warehouse.
 	conn, err := w.opts.Engine.Connect(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	// Only the encoded object is on this worker. A delete for its peer
+	// belongs elsewhere, and a third spelling cannot be applied safely.
+	plain, encoded := filepath.Join(dir, "A.parquet"), filepath.Join(dir, "%41.parquet")
+	split := viewDef{Files: []string{encoded}, Deletes: []fileDeletes{{File: encoded, Deletes: Deletes{
+		Positions: []string{write("split", []deleted{{plain, 0}, {encoded, 1}}, same)}, PositionPeers: []string{plain, encoded},
+	}}}}
+	if err := w.deletedRows(t.Context(), conn, split, "split_positions"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := conn.QueryContext(t.Context(), "SELECT count(*), min(r) FROM split_positions", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := make([]driver.Value, 2)
+	err = rows.Next(dest)
+	_ = rows.Close()
+	if err != nil || dest[0] != int64(1) || dest[1] != int64(1) {
+		t.Fatalf("split deletes: %v, %v", dest, err)
+	}
+	split.Deletes[0].Positions = []string{write("ambiguous", []deleted{{"file://" + plain, 0}}, same)}
+	if err := w.deletedRows(t.Context(), conn, split, "ambiguous_positions"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("ambiguous delete: %v", err)
+	}
+
+	// Delete files outside the warehouse.
 	outside := filepath.Join(t.TempDir(), "d.parquet")
 	if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)

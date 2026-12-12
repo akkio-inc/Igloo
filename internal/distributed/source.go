@@ -59,6 +59,9 @@ type Deletes struct {
 	// Positions are position delete files: Parquet files whose file_path
 	// and pos columns list the deleted rows of this and other data files.
 	Positions []string `json:"positions,omitempty"`
+	// PositionPeers are distinct snapshot keys with the same URI spelling
+	// after decoding. The worker may be reading only one of them.
+	PositionPeers []string `json:"position_peers,omitempty"`
 	// Vectors are deletion vectors (Iceberg format version 3): blobs of
 	// Puffin files that mark the positions of the file's deleted rows.
 	Vectors []Vector `json:"vectors,omitempty"`
@@ -425,6 +428,9 @@ func (s *Iceberg) Files(ctx context.Context, t *Table) ([]File, error) {
 		}
 		if n := len(task.DeleteFiles) + len(task.DeletionVectorFiles) + len(task.EqualityDeleteFiles); n > 0 {
 			f.Deletes = &Deletes{}
+		}
+		if len(task.DeleteFiles) != 0 {
+			f.Deletes.PositionPeers = task.PositionPeers
 		}
 		for _, d := range task.DeleteFiles {
 			if format := strings.ToUpper(string(d.FileFormat())); format != "PARQUET" {

@@ -51,6 +51,9 @@ func (s *PostgresStore) PutSCIMUser(ctx context.Context, u SCIMUser) error {
 // the patch. Rejected email or login changes roll back the profile too.
 func (s *PostgresStore) ModifySCIMUser(ctx context.Context, name string, change func(*User, *SCIMUser) error) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockAdminChanges(ctx, tx); err != nil {
+			return err
+		}
 		before, err := scanUser(tx.QueryRow(ctx, `SELECT `+userColumns+` FROM igloo_auth.users WHERE name = $1 FOR UPDATE`, name))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -67,10 +70,9 @@ func (s *PostgresStore) ModifySCIMUser(ctx context.Context, name string, change 
 			return err
 		}
 		if enabledAdmin(before) && u.Disabled {
-			// Keep a second enabled admin locked until this deactivation commits.
 			var one int
 			err := tx.QueryRow(ctx, `SELECT 1 FROM igloo_auth.users WHERE name <> $1
-				AND role = 'admin' AND NOT disabled AND kind = 'person' LIMIT 1 FOR SHARE`, name).Scan(&one)
+				AND role = 'admin' AND NOT disabled AND kind = 'person' LIMIT 1`, name).Scan(&one)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrLastAdmin
 			}

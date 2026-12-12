@@ -46,26 +46,28 @@ func (v *ViewRebuilder) server() (*Server, error) {
 	return s, nil
 }
 
-// leaseWait is how long a request waits for a refresh of a view it is to
-// replace to end, before it tries again later.
+// leaseWait bounds how long a replacement waits for a running refresh.
 const leaseWait = 30 * time.Second
 
 var _ erasure.VersionedViews = (*ViewRebuilder)(nil)
 
 // viewInputs resolves the tables the query reads, including through
-// ordinary views. Keep the direct references so a rebuild can bind all
-// occurrences of each table to the same snapshot.
-func (r *resolver) viewInputs(query string) (map[string][]map[string]any, error) {
-	tree, err := parseStatement(r.ctx, r.sess.conn, query)
+// ordinary views. Resolve catalog views to the same local copies as the
+// binder. Locations of direct reads refer to the returned query.
+func (r *resolver) viewInputs(query string) (string, map[string][]map[string]any, error) {
+	if r.s.ddl != nil {
+		query = r.s.ddl.RewriteViewRefs(query)
+	}
+	tree, err := r.serialize(query)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	r.lenient = true
 	inputs := map[string][]map[string]any{}
 	for _, ref := range liveTableRefs(tree) {
 		res, err := r.resolve(tableRef{parts: refParts(ref)}, nil)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		for _, o := range res.first {
 			if o.external || o.internal {
@@ -74,7 +76,7 @@ func (r *resolver) viewInputs(query string) (map[string][]map[string]any, error)
 			if o.view {
 				reads, err := r.reads(o, 0)
 				if err != nil {
-					return nil, err
+					return "", nil, err
 				}
 				for _, t := range reads.tables {
 					name := strings.ToLower(t.String())
@@ -88,7 +90,7 @@ func (r *resolver) viewInputs(query string) (map[string][]map[string]any, error)
 			}
 		}
 	}
-	return inputs, nil
+	return query, inputs, nil
 }
 
 // erasureViews finds the affected jobs and their direct inputs. A job in
@@ -117,7 +119,7 @@ func (s *Server) erasureViews(ctx context.Context, tables []string) ([]tasks.Job
 	}
 	deps := map[string][]string{}
 	for _, j := range all {
-		refs, err := r.viewInputs(j.Statement)
+		_, refs, err := r.viewInputs(j.Statement)
 		if err != nil {
 			return nil, nil, fmt.Errorf("resolve inputs of %s: %w", j.Name, err)
 		}
@@ -208,7 +210,23 @@ func (s *Server) pinViewInputs(ctx context.Context, sess *session, query string,
 	if err != nil {
 		return "", err
 	}
-	inputs, err := r.viewInputs(query)
+	// reads recursively parses ordinary views. Check each parse before it
+	// reduces reads to table names, including when a direct read of the
+	// same table can be pinned. Discovery alone must still find these jobs.
+	r.liveDefinitions = true
+	r.parse = func(text string) (any, error) {
+		tree, err := parseStatement(ctx, sess.conn, text)
+		if err != nil {
+			return nil, err
+		}
+		for _, ref := range liveTableRefs(tree) {
+			if ref["at_clause"] != nil {
+				return nil, fmt.Errorf("cannot pin %s to its current snapshot for erasure", strings.Join(refParts(ref), "."))
+			}
+		}
+		return tree, nil
+	}
+	query, inputs, err := r.viewInputs(query)
 	if err != nil {
 		return "", err
 	}
@@ -222,7 +240,7 @@ func (s *Server) pinViewInputs(ctx context.Context, sess *session, query string,
 		build.Inputs[name] = version
 		for _, ref := range refs {
 			at, ok := afterTableRef(query, ref)
-			if !ok || ref["at_clause"] != nil {
+			if !ok {
 				return "", fmt.Errorf("cannot pin %s to its current snapshot for erasure", name)
 			}
 			if snapshot >= 0 {
@@ -324,42 +342,44 @@ func (v *ViewRebuilder) Rebuild(ctx context.Context, tables []string, since time
 	return out, nil
 }
 
-// viewBusy is a view whose refresh runs.
+// viewBusy is a view whose refresh or replacement is running.
 type viewBusy struct{ name string }
 
 func (b *viewBusy) Error() string {
-	return "a refresh of " + b.name + " is running; the request replaces it once it ends"
+	return "a refresh or replacement of " + b.name + " is running"
+}
+
+func waitViewLease(ctx context.Context, store tasks.Store, kind, name string) (tasks.Lease, error) {
+	key := tasks.JobKey(kind, name)
+	deadline := time.Now().Add(leaseWait)
+	for {
+		l, ok, err := store.TryLease(ctx, key)
+		if err != nil || ok {
+			return l, err
+		}
+		if time.Now().After(deadline) {
+			return nil, &viewBusy{name: name}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // rebuildView replaces j's table, as its owner, from its query, and drops
 // its state, holding its job's lease so that no refresh runs meanwhile.
 func (s *Server) rebuildView(ctx context.Context, j tasks.Job, build *erasure.ViewBuild) error {
 	store := s.tasks.Store()
-	key := tasks.JobKey(j.Kind, j.Name)
-	var lease tasks.Lease
-	deadline := time.Now().Add(leaseWait)
-	for {
-		l, ok, err := store.TryLease(ctx, key)
-		if err != nil {
-			return err
-		}
-		if ok {
-			lease = l
-			break
-		}
-		if time.Now().After(deadline) {
-			return &viewBusy{name: j.Name}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
+	lease, err := waitViewLease(ctx, store, j.Kind, j.Name)
+	if err != nil {
+		return err
 	}
 	defer lease.Release()
 	// Recheck this definition under its lease. A replacement must keep its own state.
 	ctx = tasks.WithGeneration(ctx, j)
-	j, err := store.Job(ctx, j.Kind, j.Name)
+	j, err = store.Job(ctx, j.Kind, j.Name)
 	if err != nil {
 		return err
 	}
@@ -396,6 +416,12 @@ func (s *Server) rebuildView(ctx context.Context, j tasks.Job, build *erasure.Vi
 	start := time.Now()
 	// CREATE OR REPLACE TABLE ... AS: run again, it replaces the table as once.
 	err = sess.runCancelable(ctx, create, s.rerunsAlone(sess, func(ctx context.Context) error {
+		if err := lease.Held(ctx); err != nil {
+			return err
+		}
+		if _, err := store.Job(ctx, j.Kind, j.Name); err != nil {
+			return err
+		}
 		return s.execDDL(ctx, sess, owner, create)
 	}))
 	s.recordQuery(sess, queryRecord{text: create, start: start, err: err, rows: -1,

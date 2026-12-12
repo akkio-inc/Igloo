@@ -24,7 +24,6 @@ import (
 	"iter"
 	"maps"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -50,13 +49,13 @@ var PositionalDeleteArrowSchema, _ = SchemaToArrowSchema(iceberg.PositionalDelet
 
 type positionDeletes = set[int64]
 
-// Index first by delete file, then by the target's canonical path. The
+// Index first by delete file, then by the target's literal path. The
 // same target can appear in different tasks with different sequence bounds.
 type perFilePosDeletes map[string]map[string]positionDeletes
 
 func (all perFilePosDeletes) forTask(task FileScanTask) positionDeletes {
 	var out positionDeletes
-	path := CanonicalFilePath(task.File.FilePath())
+	path := task.File.FilePath()
 	for _, d := range task.DeleteFiles {
 		rows := all[d.FilePath()][path]
 		if len(rows) == 0 {
@@ -76,10 +75,21 @@ func (all perFilePosDeletes) forTask(task FileScanTask) positionDeletes {
 func readAllDeleteFiles(ctx context.Context, fs iceio.IO, tasks []FileScanTask, concurrency int) (perFilePosDeletes, error) {
 	all := make(perFilePosDeletes)
 	files := make(map[string]iceberg.DataFile)
+	var resolve PositionDeleteResolver
 	for _, task := range tasks {
-		path := CanonicalFilePath(task.File.FilePath())
+		path := task.File.FilePath()
 		for _, d := range task.DeleteFiles {
 			if d.ContentType() != iceberg.EntryContentPosDeletes {
+				continue
+			}
+			if resolve == nil {
+				resolve = NewPositionDeleteResolver(tasks)
+			}
+			matches, err := resolve.MatchesReference(path, d.ReferencedDataFile())
+			if err != nil {
+				return nil, err
+			}
+			if !matches {
 				continue
 			}
 			key := d.FilePath()
@@ -93,12 +103,12 @@ func readAllDeleteFiles(ctx context.Context, fs iceio.IO, tasks []FileScanTask, 
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrency)
 	for key, file := range files {
-		g.Go(func() error { return readDeletes(ctx, fs, file, all[key]) })
+		g.Go(func() error { return readDeletes(ctx, fs, file, all[key], resolve) })
 	}
 	return all, g.Wait()
 }
 
-func readDeletes(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFile, targets map[string]positionDeletes) (err error) {
+func readDeletes(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFile, targets map[string]positionDeletes, resolve PositionDeleteResolver) (err error) {
 	src, err := internal.GetFile(ctx, fs, dataFile, true)
 	if err != nil {
 		return err
@@ -117,7 +127,7 @@ func readDeletes(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFile, ta
 	}
 	defer rr.Release()
 	for rr.Next() {
-		if err := groupPositions(rr.RecordBatch(), targets); err != nil {
+		if err := groupPositions(rr.RecordBatch(), targets, resolve); err != nil {
 			return err
 		}
 	}
@@ -126,7 +136,7 @@ func readDeletes(ctx context.Context, fs iceio.IO, dataFile iceberg.DataFile, ta
 
 // Resolve each dictionary entry once per batch. Only the integer positions
 // survive the batch, and only for targets the planner assigned to this file.
-func groupPositions(rec arrow.RecordBatch, targets map[string]positionDeletes) error {
+func groupPositions(rec arrow.RecordBatch, targets map[string]positionDeletes, resolve PositionDeleteResolver) error {
 	if rec.NumCols() != 2 || rec.ColumnName(0) != "file_path" || rec.ColumnName(1) != "pos" {
 		return fmt.Errorf("expected file_path and pos in position deletes")
 	}
@@ -138,15 +148,18 @@ func groupPositions(rec arrow.RecordBatch, targets map[string]positionDeletes) e
 	dict := paths.Dictionary()
 	groups := make([]positionDeletes, dict.Len())
 	for i := range groups {
-		path := CanonicalFilePath(dict.ValueStr(i))
+		path, err := resolve(dict.ValueStr(i))
+		if err != nil {
+			return err
+		}
 		rows, wanted := targets[path]
 		if !wanted {
 			continue
 		}
 		if rows == nil {
 			rows = make(positionDeletes)
-			// The dictionary string may point into the batch being released.
-			targets[strings.Clone(path)] = rows
+			// The resolver returns a manifest path independent of this batch.
+			targets[path] = rows
 		}
 		groups[i] = rows
 	}

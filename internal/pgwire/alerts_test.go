@@ -765,3 +765,67 @@ func TestCanceledNotificationHistory(t *testing.T) {
 		})
 	}
 }
+
+type suspendOnAlertDispatch struct {
+	notify.Store
+	jobs tasks.Store
+}
+
+func (s suspendOnAlertDispatch) Integration(ctx context.Context, name string) (notify.Integration, error) {
+	if run, ok := tasks.RunOf(ctx); ok && run.Name == "after_query" {
+		if err := s.jobs.SetState(ctx, run.Kind, run.Name, tasks.StateSuspended, time.Time{}); err != nil {
+			return notify.Integration{}, err
+		}
+	}
+	return s.Store.Integration(ctx, name)
+}
+
+func TestAlertRechecksBeforeQueryAndDispatch(t *testing.T) {
+	h := newHooks(t)
+	jobs := tasks.NewMemoryStore()
+	ended := make(chan tasks.Run, 2)
+	sched := tasks.NewScheduler(jobs, tasks.Options{Ended: func(_ tasks.Job, r tasks.Run) { ended <- r }})
+	n := notify.New(notify.Options{Store: suspendOnAlertDispatch{notify.NewMemoryStore(), jobs}, AllowHosts: []string{"127.0.0.1"}})
+	defer n.Close()
+	cs := startCatalogServer(t, func(o *Options) {
+		o.Tasks, o.Notify = sched, n
+		o.Users = replaceOnOwnerLookup{o.Users, jobs}
+	})
+	mustExec(t, cs.admin, "CREATE NOTIFICATION INTEGRATION hook TYPE webhook URL '"+h.URL+"/hook'")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, name := range []string{"during_login", "after_query"} {
+		mustExec(t, cs.admin, "CREATE ALERT "+name+" SCHEDULE '1 hour' IF (EXISTS (SELECT 1)) THEN NOTIFY hook")
+		if err := jobs.SetState(ctx, tasks.KindAlert, name, tasks.StateStarted, time.Now().Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); sched.Run(ctx, cs.srv) }()
+	defer func() { cancel(); <-done; sched.Wait(ctx) }()
+	for range 2 {
+		select {
+		case r := <-ended:
+			if r.Outcome != tasks.OutcomeSkipped {
+				t.Errorf("stale alert ran: %+v", r)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("scheduled alerts did not finish")
+		}
+	}
+	n.Close()
+	records, err := n.Store().Records(ctx, audit.Viewer{All: true}, audit.Page{})
+	if err != nil || len(records) != 2 || h.count() != 0 {
+		t.Fatalf("history: %+v, %v, sent %d", records, err, h.count())
+	}
+	want := map[string]int64{"during_login": -1, "after_query": 1}
+	for _, rec := range records {
+		if rec.State != notify.StateSkipped || rec.Rows != want[rec.Name] {
+			t.Fatalf("unexpected skipped alert: %+v", rec)
+		}
+		delete(want, rec.Name)
+	}
+	if len(want) != 0 {
+		t.Fatal("missing alerts", want)
+	}
+}

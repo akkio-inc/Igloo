@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -448,13 +449,12 @@ func (c *pausedAssignment) ExecContext(ctx context.Context, query string, args [
 	return result, err
 }
 
-func TestIDAssignmentExpiredWriter(t *testing.T) {
-	// Shorten only A's first lease. B waits for it to expire.
+func assignmentWriters(t *testing.T) (*idTest, iddomain.Domain, idConn, idConn) {
+	t.Helper()
 	it := newIDTest(t)
 	it.exec("CREATE TAG pii", "CREATE ID DOMAIN people (VARCHAR) TAG pii = 'person_id'")
 	ctx := t.Context()
-	s := it.r.srv
-	snap, err := s.idDomains.Load(ctx)
+	snap, err := it.r.srv.idDomains.Load(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,12 +463,19 @@ func TestIDAssignmentExpiredWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	t.Cleanup(func() { _ = a.Close() })
 	b, err := it.r.eng.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Close()
+	t.Cleanup(func() { _ = b.Close() })
+	return it, d, a, b
+}
+
+func TestIDAssignmentExpiredWriter(t *testing.T) {
+	// Shorten only A's first lease. B waits for it to expire.
+	it, d, a, b := assignmentWriters(t)
+	s, ctx := it.r.srv, t.Context()
 	saved := idLeaseTTL
 	defer func() { idLeaseTTL = saved }()
 	idLeaseTTL = 150 * time.Millisecond
@@ -484,6 +491,52 @@ func TestIDAssignmentExpiredWriter(t *testing.T) {
 	defer done()
 	if writer.pause != nil || err != nil || n != 1 {
 		t.Fatalf("writer A assigned %d after losing lease: %v", n, err)
+	}
+	if got := it.one("SELECT count(*), count(DISTINCT value), count(DISTINCT id) FROM lake.igloo_domains.people"); got != "2|2|2" {
+		t.Fatalf("dictionary rows|values|ids: %s", got)
+	}
+}
+
+type pausedDictionaryInsert struct {
+	idConn
+	pause func()
+}
+
+func (c *pausedDictionaryInsert) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.pause != nil && strings.HasPrefix(query, "INSERT INTO ") {
+		pause := c.pause
+		c.pause = nil
+		pause()
+	}
+	return c.idConn.ExecContext(ctx, query, args)
+}
+
+// Stop after the last lease check, inside the dictionary append. Even
+// after expiry a second assignment must not pass the unfinished append.
+func TestIDAssignmentPublicationLease(t *testing.T) {
+	it, d, a, b := assignmentWriters(t)
+	s, ctx := it.r.srv, t.Context()
+	ttl, wait := idLeaseTTL, idLeaseWait
+	defer func() { idLeaseTTL, idLeaseWait = ttl, wait }()
+	idLeaseTTL = 150 * time.Millisecond
+	writer := &pausedDictionaryInsert{idConn: a, pause: func() {
+		time.Sleep(idLeaseTTL + 20*time.Millisecond)
+		idLeaseTTL, idLeaseWait = ttl, 0
+		n, _, done, err := s.assignIDs(ctx, b, d, "SELECT 'shared'")
+		defer done()
+		if n != 0 || !errors.Is(err, iddomain.ErrBusy) {
+			t.Errorf("writer B passed the unfinished append: %d, %v", n, err)
+		}
+	}}
+	n, _, done, err := s.assignIDs(ctx, writer, d, "SELECT 'shared'")
+	defer done()
+	if writer.pause != nil || err != nil || n != 1 {
+		t.Fatalf("writer A assigned %d: %v", n, err)
+	}
+	n, _, done, err = s.assignIDs(ctx, b, d, "VALUES ('shared'),('only_b')")
+	defer done()
+	if err != nil || n != 1 {
+		t.Fatalf("writer B assigned %d after publication: %v", n, err)
 	}
 	if got := it.one("SELECT count(*), count(DISTINCT value), count(DISTINCT id) FROM lake.igloo_domains.people"); got != "2|2|2" {
 		t.Fatalf("dictionary rows|values|ids: %s", got)

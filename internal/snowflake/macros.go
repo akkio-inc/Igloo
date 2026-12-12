@@ -357,7 +357,7 @@ var macros = []string{
 			((2 * abs(CAST(a AS BIGINT)) * 1000000 + abs(CAST(b AS BIGINT))) // (2 * abs(CAST(b AS BIGINT)))) AS DOUBLE) / 1000000
 		WHEN abs(a) < 1000000000000000000000000000000 AND abs(b) < 10000000000000000000000000000000000000 THEN CAST(sign(a) * sign(b) *
 			((2 * abs(CAST(a AS HUGEINT)) * 1000000 + abs(CAST(b AS HUGEINT))) // (2 * abs(CAST(b AS HUGEINT)))) AS DOUBLE) / 1000000
-		WHEN abs(b) = 1 THEN q
+		WHEN CAST(a AS HUGEINT) % CAST(b AS HUGEINT) = 0 THEN q
 		ELSE round(q * (1 + 1e-15), 6) END`,
 	// A decimal side: the DOUBLE quotient, moved away from zero by more
 	// than its own error (a few units in the last place) and rounded, which

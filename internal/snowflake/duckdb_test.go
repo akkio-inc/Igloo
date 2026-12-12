@@ -1097,7 +1097,8 @@ func TestWideNumberDivision(t *testing.T) {
 		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
 			conn := sessionFor(t, native)
 			run(t, conn, runCase{sql: `WITH t AS (SELECT 1267650600228229401496703205376::NUMBER(38,0) AS x)
-				SELECT x / x = 1, x / 1 = power(2,100), -x / x = -1 FROM t`, want: []string{"true|true|true"}})
+				SELECT x / x = 1, x / 1 = power(2,100), -x / x = -1,
+					x / 2 = power(2,99), x / -4 = -power(2,98) FROM t`, want: []string{"true|true|true|true|true"}})
 		})
 	}
 }

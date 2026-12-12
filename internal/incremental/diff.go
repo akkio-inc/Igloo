@@ -29,6 +29,9 @@ type Change struct {
 	// From delete rows: the rows From read of them and To does not. Deletes
 	// are those delete files, whose positions name the rows.
 	Touched, Deletes []string
+	// DeletePaths includes files outside Touched so the row join resolves
+	// alternate spellings against the same keys as the change planner.
+	DeletePaths table.PositionDeletePaths
 	// Rows counts the rows of the files of each list, by their metadata
 	// (before deletes), and Total the rows To holds; Bytes counts the
 	// files' bytes, and TotalBytes those of To's files.
@@ -96,7 +99,7 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 		return c, err
 	}
 	added, removed := map[string]liveFile{}, map[string]liveFile{}
-	cancelled := deletefiles.Paths{}
+	cancelled := map[string]bool{}
 	var deletes, droppedDeletes []iceberg.DataFile
 	for _, s := range slices.Backward(chain) {
 		manifests, err := s.Manifests(fs)
@@ -126,15 +129,15 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 						return c, nil
 					}
 					if e.Status() == iceberg.EntryStatusADDED {
-						added[path] = liveFile{path: path, rows: df.Count(), bytes: df.FileSizeBytes()}
+						added[path] = liveFile{rows: df.Count(), bytes: df.FileSizeBytes()}
 						continue
 					}
 					if _, ok := added[path]; ok {
 						delete(added, path)
-						cancelled.Add(path)
+						cancelled[path] = true
 						continue
 					}
-					removed[path] = liveFile{path: path, rows: df.Count(), bytes: df.FileSizeBytes()}
+					removed[path] = liveFile{rows: df.Count(), bytes: df.FileSizeBytes()}
 				case iceberg.EntryContentPosDeletes:
 					if format := strings.ToUpper(string(df.FileFormat())); format != "PARQUET" {
 						c.Reason = fmt.Sprintf("%s has deletion vectors", name)
@@ -174,9 +177,17 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 			return c, fmt.Errorf("list the data files of %s: %w", name, err)
 		}
 	}
-	gone := deletefiles.Paths{}
-	for _, p := range c.Removed {
-		gone.Add(p)
+	// Include added and transient files too. An exact reference to one
+	// of them must never remove a row from a surviving file.
+	c.DeletePaths = make(table.PositionDeletePaths, len(live))
+	for path := range live {
+		c.DeletePaths.Add(path)
+	}
+	for path := range added {
+		c.DeletePaths.Add(path)
+	}
+	for path := range cancelled {
+		c.DeletePaths.Add(path)
 	}
 	touched := map[string]bool{}
 	for _, d := range deletes {
@@ -185,9 +196,13 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 			return c, fmt.Errorf("read a delete file of %s: %w", name, err)
 		}
 		for ref := range refs {
-			k := deletefiles.Canonical(ref)
-			if f, ok := live[k]; ok && !gone.Has(ref) && !cancelled.Has(ref) {
-				touched[f.path] = true
+			path, err := c.DeletePaths.Resolve(ref)
+			if err != nil {
+				return c, err
+			}
+			_, gone := removed[path]
+			if _, ok := live[path]; ok && !gone && !cancelled[path] {
+				touched[path] = true
 			}
 		}
 	}
@@ -200,7 +215,12 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 			return c, fmt.Errorf("read a delete file of %s: %w", name, err)
 		}
 		for ref := range refs {
-			if _, ok := live[deletefiles.Canonical(ref)]; ok && !gone.Has(ref) {
+			path, err := c.DeletePaths.Resolve(ref)
+			if err != nil {
+				return c, err
+			}
+			_, gone := removed[path]
+			if _, ok := live[path]; ok && !gone {
 				c.Reason = fmt.Sprintf("delete files of %s were rewritten", name)
 				return c, nil
 			}
@@ -208,7 +228,7 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 	}
 	c.Touched = slices.Sorted(maps.Keys(touched))
 	for _, p := range c.Touched {
-		f := live[deletefiles.Canonical(p)]
+		f := live[p]
 		// Read once, as From has them, for the rows at the new delete
 		// files' positions.
 		c.TouchedRows += f.rows
@@ -227,11 +247,10 @@ func Diff(ctx context.Context, tbl *table.Table, name string, from, to int64, ta
 
 // liveFile is a data file of a snapshot, as its manifest spells it.
 type liveFile struct {
-	path        string
 	rows, bytes int64
 }
 
-// liveFiles returns the data files of snap, by Canonical path.
+// liveFiles returns the data files of snap, by literal storage path.
 func liveFiles(fs iceio.IO, snap *table.Snapshot) (map[string]liveFile, error) {
 	out := map[string]liveFile{}
 	manifests, err := snap.Manifests(fs)
@@ -248,7 +267,7 @@ func liveFiles(fs iceio.IO, snap *table.Snapshot) (map[string]liveFile, error) {
 		}
 		for _, e := range entries {
 			df := e.DataFile()
-			out[deletefiles.Canonical(df.FilePath())] = liveFile{path: df.FilePath(), rows: df.Count(), bytes: df.FileSizeBytes()}
+			out[df.FilePath()] = liveFile{rows: df.Count(), bytes: df.FileSizeBytes()}
 		}
 	}
 	return out, nil

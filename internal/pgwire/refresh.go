@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/iceberg-go/table"
 	"github.com/duckdb/duckdb-go/v2"
 
 	"github.com/akkio-inc/igloo/internal/audit"
@@ -804,13 +803,13 @@ func (r *refresher) deletePositions(ctx context.Context, c incremental.Change) (
 	if err != nil {
 		return "", err
 	}
-	names := make(map[string]string, len(c.Touched))
-	for _, name := range c.Touched {
-		names[table.CanonicalFilePath(name)] = name
-	}
 	var aliases []string
 	for _, target := range targets {
-		if name, ok := names[table.CanonicalFilePath(target)]; ok && name != target {
+		name, err := c.DeletePaths.Resolve(target)
+		if err != nil {
+			return "", err
+		}
+		if name != "" && name != target {
 			aliases = append(aliases, "WHEN "+quoteLiteral(target)+" THEN "+quoteLiteral(name))
 		}
 	}

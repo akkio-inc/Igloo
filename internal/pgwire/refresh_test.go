@@ -169,6 +169,7 @@ var refreshShapes = []struct {
 	{"union_tables", "SELECT g FROM f UNION SELECT g FROM d", true, "INCREMENTAL"},
 	{"union_sums", "SELECT g, sum(x) AS sx, count(*) AS n, min(1) AS m FROM (SELECT g, x FROM f WHERE x > 50 UNION ALL SELECT g, y FROM f) AS u GROUP BY g", false, ""},
 	{"union_counts", "SELECT g, sum(x) AS sx, count(*) AS n FROM (SELECT g, x FROM f WHERE x > 50 UNION ALL SELECT g, y FROM f) AS u GROUP BY g", true, ""},
+	{"union_star", "SELECT g, src, count(*) AS n FROM (SELECT *, 1 AS src FROM f UNION ALL SELECT b.*, 2 AS src FROM f b WHERE x > 50) AS u GROUP BY g, src", true, ""},
 	{"union_join", "SELECT u.g, d.name, count(*) AS n FROM (SELECT g FROM f UNION ALL SELECT g FROM f WHERE x > 50) AS u JOIN d ON u.g = d.g GROUP BY u.g, d.name", true, "INCREMENTAL"},
 	{"union_left", "SELECT f.id, u.name FROM f LEFT JOIN (SELECT g, name FROM d UNION ALL SELECT g, 'fact' FROM f WHERE x = -1) AS u ON f.g = u.g", false, "FULL"},
 }
@@ -805,6 +806,16 @@ func TestRefreshSavings(t *testing.T) {
 
 func TestRefreshDeleteSameFilenameInPartitions(t *testing.T) {
 	t.Parallel()
+	checkRefreshDeletePaths(t, "p=1/part.parquet", "p=2/part.parquet")
+}
+
+func TestRefreshDeleteCollidingObjectKeys(t *testing.T) {
+	t.Parallel()
+	checkRefreshDeletePaths(t, "A.parquet", "%41.parquet")
+}
+
+func checkRefreshDeletePaths(t *testing.T, first, second string) {
+	t.Helper()
 	env := startRefreshServer(t)
 	env.srv.refreshFraction = 1000
 	admin, ctx := env.admin, t.Context()
@@ -814,13 +825,12 @@ func TestRefreshDeleteSameFilenameInPartitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	var paths []string
-	for _, part := range []int{1, 2} {
-		dir := filepath.Join(tbl.Location(), "data", fmt.Sprintf("p=%d", part))
-		if err := os.MkdirAll(dir, 0700); err != nil {
+	for i, name := range []string{first, second} {
+		file := filepath.Join(tbl.Location(), "data", name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 			t.Fatal(err)
 		}
-		file := filepath.Join(dir, "part.parquet")
-		mustExec(t, admin, fmt.Sprintf("COPY (SELECT i + %d AS x FROM range(3) r(i)) TO %s (FORMAT parquet, FIELD_IDS {'x':1})", 10*part, quoteLiteral(file)))
+		mustExec(t, admin, fmt.Sprintf("COPY (SELECT i + %d AS x FROM range(3) r(i)) TO %s (FORMAT parquet, FIELD_IDS {'x':1})", 10*(i+1), quoteLiteral(file)))
 		paths = append(paths, file)
 	}
 	tx := tbl.NewTransaction()
@@ -834,7 +844,7 @@ func TestRefreshDeleteSameFilenameInPartitions(t *testing.T) {
 	mustExec(t, admin, "CREATE MATERIALIZED VIEW total AS SELECT count(*) AS n, sum(x) AS sx FROM repeated")
 	mustExec(t, admin, "REFRESH MATERIALIZED VIEW total")
 	expectRows(t, admin, "SELECT n, sx::BIGINT FROM total", "6|96")
-	// Position zero in p=1, position one in p=2.
+	// Position zero in the first file, position one in the second.
 	mustExec(t, admin, "DELETE FROM repeated WHERE x IN (10,21)")
 	data, deletes := liveFiles(t, admin, "repeated")
 	if len(data) != 2 || len(deletes) == 0 {

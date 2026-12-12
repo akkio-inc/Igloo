@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/apache/iceberg-go/table"
 	"github.com/duckdb/duckdb-go/v2"
 
 	"github.com/akkio-inc/igloo/internal/activity"
@@ -1973,8 +1974,8 @@ func (w *Worker) equalityJoins(v viewDef, deletes []EqualityDelete) (string, err
 // a data file as the view reads it, and the position of a deleted row in
 // it. A position delete file lists the rows it deletes by the path of
 // their data file, which it may spell otherwise than the table's metadata,
-// as after a migration from another engine; the paths are compared as
-// deletefiles.Canonical spells them. Each delete file deletes rows only of
+// as after a migration from another engine. Resolve against literal keys
+// before accepting aliases. Each delete file deletes rows only of
 // the data files it applies to, as the scan's planning matched them.
 func (w *Worker) deletedRows(ctx context.Context, conn *duckdb.Conn, v viewDef, name string) error {
 	exec := func(stmt string) error {
@@ -2004,6 +2005,15 @@ func (w *Worker) deletedRows(ctx context.Context, conn *duckdb.Conn, v viewDef, 
 		}
 	}
 	if len(applies) > 0 {
+		paths := make(table.PositionDeletePaths, len(v.Files))
+		for _, file := range v.Files {
+			paths.Add(file)
+		}
+		for _, d := range v.Deletes {
+			for _, peer := range d.PositionPeers {
+				paths.Add(peer)
+			}
+		}
 		files := slices.Sorted(maps.Keys(applies))
 		quoted := make([]string, len(files))
 		for i, f := range files {
@@ -2027,10 +2037,13 @@ func (w *Worker) deletedRows(ctx context.Context, conn *duckdb.Conn, v viewDef, 
 			}
 			dfile, _ := dest[0].(string)
 			path, _ := dest[1].(string)
-			for _, data := range applies[dfile] {
-				if deletefiles.Canonical(path) == deletefiles.Canonical(data) {
-					mapping = append(mapping, "("+quoteLiteral(dfile)+", "+quoteLiteral(path)+", "+quoteLiteral(data)+")")
-				}
+			data, err := paths.Resolve(path)
+			if err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if slices.Contains(applies[dfile], data) {
+				mapping = append(mapping, "("+quoteLiteral(dfile)+", "+quoteLiteral(path)+", "+quoteLiteral(data)+")")
 			}
 		}
 		if len(mapping) > 0 {

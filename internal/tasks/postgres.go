@@ -191,11 +191,12 @@ func scanJob(row pgx.Row, withRun bool) (Job, error) {
 	return j, nil
 }
 
-// lastRunJoin adds each job's latest run.
+// Legacy runs with no known generation remain in history. Name and owner
+// alone cannot establish which definition produced a run.
 const lastRunJoin = ` LEFT JOIN LATERAL (
 		SELECT run_id, kind, user_name, trigger, scheduled_time, start_time, end_time, outcome, error, row_count, detail, generation
 		FROM igloo_tasks.runs r WHERE r.kind = j.kind AND lower(r.name) = lower(j.name)
-			AND (r.generation = 0 OR r.generation = j.generation)
+			AND r.generation = j.generation
 		ORDER BY start_time DESC LIMIT 1) r ON true`
 
 func (s *PostgresStore) CreateJob(ctx context.Context, j Job, replace bool) error {
@@ -250,6 +251,13 @@ func (s *PostgresStore) SetState(ctx context.Context, kind, name, state string, 
 func (s *PostgresStore) SetSchedule(ctx context.Context, kind, name, schedule, timezone string, next time.Time) error {
 	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET schedule = $3, timezone = $4, next_run = $5, generation=nextval('igloo_tasks.job_generation')
 		WHERE kind = $1 AND lower(name) = lower($2) AND ($6::bigint=0 OR generation=$6)`, kind, name, nullable(schedule), nullable(timezone), nullTime(next), generation(ctx, kind, name))
+}
+
+func (s *PostgresStore) SetRefreshSchedule(ctx context.Context, j Job) error {
+	return s.exec(ctx, `UPDATE igloo_tasks.jobs SET refresh = $3, schedule = $4, timezone = $5,
+		next_run = $6, generation = nextval('igloo_tasks.job_generation')
+		WHERE kind = $1 AND lower(name) = lower($2) AND generation = $7`,
+		j.Kind, j.Name, nullable(j.Refresh), nullable(j.Schedule), nullable(j.Timezone), nullTime(j.NextRun), j.Generation)
 }
 
 func (s *PostgresStore) SetRefresh(ctx context.Context, kind, name, refresh string) error {

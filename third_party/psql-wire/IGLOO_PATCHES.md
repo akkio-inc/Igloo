@@ -84,7 +84,13 @@ otherwise unchanged except for these patches:
   before execution also fails a transaction before the next ReadyForQuery.
 - `cache.go`, `writer.go` and `igloo_writer.go` let a limited portal own a
   materialized result. The handler finishes before delivery can suspend.
-  Closing a portal releases its rows even if the client stops fetching.
+  `OnDelivery` reports the delivered row count and final error once, after
+  the rows are released, even when the client closes a suspended portal.
+- `cache.go` checks the transaction status before resuming a suspended
+  iterator. A failed transaction returns 25P02 without advancing the
+  iterator. Fresh executions still reach the handler so it can run
+  `COMMIT` or `ROLLBACK`. Igloo closes the portal cache at each transaction
+  boundary, including between statements of a single simple query.
 
 Drop this copy and the `replace` directive once a psql-wire release includes
 equivalent fixes.

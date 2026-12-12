@@ -416,6 +416,16 @@ func (s *PostgresStore) Delete(ctx context.Context, name string) error {
 	})
 }
 
+// Serialize every operation that can remove a human administrator before
+// taking user row locks. Otherwise two deactivations can wait on each other.
+func lockAdminChanges(ctx context.Context, tx pgx.Tx) error {
+	if err := lockNames(ctx, tx); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `LOCK TABLE igloo_auth.users IN SHARE ROW EXCLUSIVE MODE`)
+	return err
+}
+
 // changeAdmins applies change and rolls it back if no enabled admin who is
 // a person would remain: admin service accounts, such as SCIM's, cannot
 // sign in to the console or fix what went wrong. The table lock stops two
@@ -423,10 +433,7 @@ func (s *PostgresStore) Delete(ctx context.Context, name string) error {
 // first, as in every transaction that takes both.
 func (s *PostgresStore) changeAdmins(ctx context.Context, name string, change func(pgx.Tx) (pgconn.CommandTag, error)) error {
 	return pgx.BeginFunc(ctx, s.db(ctx), func(tx pgx.Tx) error {
-		if err := lockNames(ctx, tx); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `LOCK TABLE igloo_auth.users IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		if err := lockAdminChanges(ctx, tx); err != nil {
 			return err
 		}
 		tag, err := change(tx)

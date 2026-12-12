@@ -139,7 +139,18 @@ func portalSuspended(writer *buffer.Writer) error {
 	return writer.End()
 }
 
+// ErrInFailedTransaction is shared with handlers that check the first Execute.
+var ErrInFailedTransaction = psqlerr.WithCode(errors.New("current transaction is aborted, commands ignored until end of transaction block"),
+	codes.InFailedSQLTransaction)
+
 func (p *Portal) execute(ctx context.Context, limit Limit, reader *buffer.Reader, writer *buffer.Writer) error {
+	// A suspended iterator bypasses the handler's transaction check. Leave it
+	// untouched until recovery. A fresh Execute may itself end the block.
+	if p.next != nil {
+		if session, ok := GetSession(ctx); ok && session.txStatus(ctx) == types.ServerTransactionFailed {
+			return ErrInFailedTransaction
+		}
+	}
 	if p.done {
 		// Re-executing an already completed portal simply returns the tag or
 		// error again.
@@ -173,12 +184,23 @@ func (p *Portal) execute(ctx context.Context, limit Limit, reader *buffer.Reader
 				// no later Execute can impose a limit on remaining rows.
 				batchable: limit == NoLimit,
 			}
+			var err error
 			defer func() {
 				if dw.release != nil {
 					dw.release()
 				}
+				if dw.onDelivery != nil {
+					if r := recover(); r != nil {
+						dw.onDelivery(dw.written, fmt.Errorf("panic delivering rows: %v", r))
+						panic(r)
+					}
+					if p.err != nil {
+						err = p.err
+					}
+					dw.onDelivery(dw.written, err)
+				}
 			}()
-			err := p.statement.fn(ctx, dw, p.parameters)
+			err = p.statement.fn(ctx, dw, p.parameters)
 			if err == nil && dw.deliver != nil {
 				err = dw.deliver()
 			}
@@ -198,7 +220,14 @@ func (p *Portal) execute(ctx context.Context, limit Limit, reader *buffer.Reader
 			// We've reached the row limit. Suspend the portal and let the
 			// client know, so it can either issue a new Execute to continue or
 			// close the portal.
-			return portalSuspended(writer)
+			if err := portalSuspended(writer); err != nil {
+				// Stop now so the delivery callback sees the write error,
+				// even though stopping the iterator looks like an early Close.
+				p.err, p.done = err, true
+				p.close()
+				return err
+			}
+			return nil
 		}
 
 		// Run the handler until it has produced the next row or finishes. The

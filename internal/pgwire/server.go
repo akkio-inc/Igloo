@@ -2428,8 +2428,7 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 				// It read nothing and used nothing.
 				used = &audit.Resources{}
 			}
-			s.metrics.query(start, err)
-			s.recordQuery(sess, queryRecord{text: q.Query, start: start, err: err, rows: tw.rows(), acc: st.access,
+			s.recordResult(sess, tw, queryRecord{text: q.Query, start: start, err: err, acc: st.access,
 				policies: st.policies(), used: used, stmtType: st.stmtType})
 			return pgError(err)
 		}
@@ -2623,7 +2622,6 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 			peak = 0
 		}
 		queued := sess.wl.queued
-		s.metrics.query(start, err)
 		sess.observe(st, err)
 		if err == nil {
 			if st.stmtType == duckdb.STATEMENT_TYPE_SET || st.stmtType == duckdb.STATEMENT_TYPE_VARIABLE_SET ||
@@ -2660,7 +2658,7 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 				s.dist.ObserveOperators(parts.key, operatorRows(ops))
 			}
 		}
-		s.recordQuery(sess, queryRecord{text: q.Query, start: start, err: err, rows: tw.rows(), acc: st.access,
+		s.recordResult(sess, tw, queryRecord{text: q.Query, start: start, err: err, acc: st.access,
 			policies: st.policies(), used: used, queued: queued, analyze: st.sourceText(), stmtType: st.stmtType, parts: parts, ai: spend,
 			shape: shape, exact: exact, peak: peak, form: formOf(tr)})
 		if err != nil {

@@ -69,7 +69,13 @@ func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, sch
 		DataSequenceNumber:  task.DataSequenceNumber,
 	}
 
-	return fileScanTaskSchema.Encode(&envelope)
+	// Preserve the existing envelope for ordinary tasks. A task with
+	// colliding keys needs its peers even when decoded in isolation.
+	data, err := fileScanTaskSchema.Encode(&envelope)
+	if err != nil || len(task.PositionPeers) == 0 {
+		return data, err
+	}
+	return positionPeersSchema.AppendEncode(data, task.PositionPeers)
 }
 
 // DecodeFileScanTask reverses [EncodeFileScanTask]. The triple
@@ -79,8 +85,15 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 		return table.FileScanTask{}, fmt.Errorf("codec: DecodeFileScanTask: unsupported format version %d", version)
 	}
 	var envelope fileScanTaskEnvelope
-	if _, err := fileScanTaskSchema.Decode(data, &envelope); err != nil {
+	rest, err := fileScanTaskSchema.Decode(data, &envelope)
+	if err != nil {
 		return table.FileScanTask{}, fmt.Errorf("decode: %w", err)
+	}
+	var peers []string
+	if len(rest) != 0 {
+		if _, err := positionPeersSchema.Decode(rest, &peers); err != nil {
+			return table.FileScanTask{}, fmt.Errorf("position delete peers: %w", err)
+		}
 	}
 	file, err := DecodeDataFile(envelope.File, spec, schema, version)
 	if err != nil {
@@ -101,6 +114,7 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 
 	return table.FileScanTask{
 		File:                file,
+		PositionPeers:       peers,
 		DeleteFiles:         del,
 		EqualityDeleteFiles: eq,
 		DeletionVectorFiles: dv,
@@ -122,6 +136,7 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 // encode/decode bodies, and this shape together.
 type fileScanTaskShape struct {
 	File                iceberg.DataFile
+	PositionPeers       []string
 	DeleteFiles         []iceberg.DataFile
 	EqualityDeleteFiles []iceberg.DataFile
 	DeletionVectorFiles []iceberg.DataFile
@@ -162,7 +177,7 @@ const fileScanTaskSchemaJSON = `{
   ]
 }`
 
-var fileScanTaskSchema *avro.Schema
+var fileScanTaskSchema, positionPeersSchema *avro.Schema
 
 func init() {
 	s, err := avro.Parse(fileScanTaskSchemaJSON)
@@ -170,6 +185,10 @@ func init() {
 		panic("codec: fileScanTaskSchema invalid: " + err.Error())
 	}
 	fileScanTaskSchema = s
+	positionPeersSchema, err = avro.Parse(`{"type":"array","items":"string"}`)
+	if err != nil {
+		panic("codec: positionPeersSchema invalid: " + err.Error())
+	}
 }
 
 func encodeDataFileSlice(files []iceberg.DataFile, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([][]byte, error) {

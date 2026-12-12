@@ -306,7 +306,7 @@ func (p *Plan) castBranch(ctx context.Context, branch node, cols []Column, signe
 		selectList = append(selectList, "CAST("+alias+" AS "+c.Type+") AS "+quoteIdent(c.Name))
 	}
 	if signed {
-		selectList = append(selectList, "__igloo_sign")
+		selectList = append(selectList, "__igloo_branch.__igloo_sign")
 	}
 	q, err := p.parse(ctx, "SELECT "+strings.Join(selectList, ", ")+" FROM (SELECT 1) AS __igloo_branch")
 	if err != nil {

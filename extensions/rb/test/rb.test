@@ -409,6 +409,13 @@ Out of Memory Error
 statement ok
 RESET memory_limit
 
+# Exact division in the floating-point fallback needs no rounding adjustment.
+query II
+WITH t AS (SELECT 1267650600228229401496703205376::DECIMAL(38,0) AS x)
+SELECT igloo_sf_div(x,2) = power(2,99), igloo_sf_div(x,-4) = -power(2,98) FROM t
+----
+true	true
+
 # Wide zero-scale decimals use both halves of the HUGEINT in the fallback.
 query III
 WITH t AS (SELECT 1267650600228229401496703205376::DECIMAL(38,0) AS x)

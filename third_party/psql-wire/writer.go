@@ -97,8 +97,9 @@ type dataWriter struct {
 	// NoLimit for all of them. (Igloo patch; see EncodedRowWriter.)
 	remaining *Limit
 	// A limited portal owns delivery of an already materialized result.
-	deliver func() error
-	release func()
+	deliver    func() error
+	release    func()
+	onDelivery func(uint32, error)
 }
 
 func (writer *dataWriter) Columns() Columns {

@@ -248,6 +248,7 @@ func testStore(t *testing.T, s Store) {
 	unlock()
 
 	t.Run("LeaseOwnership", func(t *testing.T) { testLeaseOwnership(t, s) })
+	t.Run("LeasePublication", func(t *testing.T) { testLeasePublication(t, s) })
 
 	// Erasures, counted by domain.
 	if n, err := s.Erased(ctx, "people"); err != nil || n != 0 {
@@ -281,6 +282,12 @@ func testLeaseOwnership(t *testing.T, s Store) {
 		if err := l.Renew(ctx); !errors.Is(err, ErrLeaseLost) {
 			t.Fatalf("stale token %d renewed: %v", l.Token(), err)
 		}
+		if err := l.Publish(ctx, func() error {
+			t.Fatalf("stale token %d published", l.Token())
+			return nil
+		}); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("stale token %d: %v", l.Token(), err)
+		}
 	}
 
 	a := acquire("a", 10*time.Millisecond)
@@ -307,6 +314,38 @@ func testLeaseOwnership(t *testing.T, s Store) {
 	if err := again.Renew(ctx); err != nil {
 		t.Fatalf("renew current token after stale release: %v", err)
 	}
+}
+
+func testLeasePublication(t *testing.T, s Store) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const ttl = 100 * time.Millisecond
+	a, err := AcquireLease(ctx, s, "publishing", "a", ttl, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	failed := errors.New("append failed")
+	err = a.Publish(ctx, func() error {
+		time.Sleep(ttl + 20*time.Millisecond)
+		if _, err := AcquireLease(ctx, s, "publishing", "b", time.Minute, 0); !errors.Is(err, ErrBusy) {
+			t.Fatalf("took a publishing writer's expired lease: %v", err)
+		}
+		other, err := AcquireLease(ctx, s, "unrelated", "b", time.Minute, 0)
+		if err != nil {
+			t.Fatalf("unrelated domain blocked: %v", err)
+		}
+		other.Release()
+		return failed
+	})
+	if !errors.Is(err, failed) {
+		t.Fatalf("append error: %v", err)
+	}
+	b, err := AcquireLease(ctx, s, "publishing", "b", time.Minute, 0)
+	if err != nil {
+		t.Fatalf("lease still blocked after failed append: %v", err)
+	}
+	defer b.Release()
 }
 
 func TestAllocateInvalidCounter(t *testing.T) {

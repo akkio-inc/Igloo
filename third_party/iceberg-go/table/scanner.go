@@ -99,6 +99,7 @@ func (p partitionRecord) Set(pos int, val any) { p[pos] = val }
 type manifestEntries struct {
 	dataEntries             []iceberg.ManifestEntry
 	positionalDeleteEntries []iceberg.ManifestEntry
+	positionPaths           PositionDeletePaths
 	equalityDeleteEntries   []iceberg.ManifestEntry
 	dvEntries               []iceberg.ManifestEntry
 	mu                      sync.Mutex
@@ -154,30 +155,34 @@ func GetPartitionRecord(dataFile iceberg.DataFile, partitionType *iceberg.Struct
 
 func openManifest(io io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
-) ([]iceberg.ManifestEntry, error) {
+	keepPaths bool,
+) ([]iceberg.ManifestEntry, []string, error) {
+	var excluded []string
 	// Counts may be -1 (unset) on V1 manifests, so clamp before allocating.
 	out := make([]iceberg.ManifestEntry, 0, max(0, int(manifest.AddedDataFiles())+int(manifest.ExistingDataFiles())))
 	for entry, err := range manifest.Entries(io, true) {
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		p, err := partitionFilter(entry.DataFile())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		m, err := metricsEval(entry.DataFile())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if p && m {
 			out = append(out, entry)
+		} else if keepPaths {
+			excluded = append(excluded, entry.DataFile().FilePath())
 		}
 	}
 
-	return out, nil
+	return out, excluded, nil
 }
 
 // isDeletionVector reports whether df is a deletion vector: a Puffin
@@ -360,8 +365,8 @@ func minSequenceNum(manifests []iceberg.ManifestFile) int64 {
 	return n
 }
 
-// CanonicalFilePath is the identity used to match position deletes. Keep
-// storage backends and authorities distinct, but accept their URI aliases.
+// CanonicalFilePath groups possible aliases. It is not an object identity:
+// S3 can store both A and %41, or keys differing only by a repeated slash.
 func CanonicalFilePath(path string) string {
 	prefix := ""
 	if scheme, rest, ok := strings.Cut(path, "://"); ok {
@@ -395,6 +400,58 @@ func CanonicalFilePath(path string) string {
 	return prefix + strings.TrimSuffix(path, "/")
 }
 
+// PositionDeletePaths indexes literal paths before narrowing a scan or change set.
+type PositionDeletePaths map[string][]string
+
+// Add indexes one data file. Finish adding paths before sharing the index.
+func (paths PositionDeletePaths) Add(path string) {
+	key := CanonicalFilePath(path)
+	if !slices.Contains(paths[key], path) {
+		paths[key] = append(paths[key], path)
+	}
+}
+
+// Resolve prefers an exact path and rejects nonliteral matches with multiple candidates.
+func (paths PositionDeletePaths) Resolve(path string) (string, error) {
+	candidates := paths[CanonicalFilePath(path)]
+	switch len(candidates) {
+	case 0:
+		return "", nil
+	case 1:
+		return candidates[0], nil
+	}
+	if i := slices.Index(candidates, path); i >= 0 {
+		return candidates[i], nil
+	}
+	return "", fmt.Errorf("%w: ambiguous position delete path %q matches multiple live files", ErrInvalidMetadata, path)
+}
+
+// PositionDeleteResolver returns the literal data path named by a delete,
+// or the empty string for an unknown target.
+type PositionDeleteResolver func(string) (string, error)
+
+// MatchesReference checks a delete file's optional referenced_data_file.
+func (resolve PositionDeleteResolver) MatchesReference(path string, ref *string) (bool, error) {
+	if ref == nil {
+		return true, nil
+	}
+	target, err := resolve(*ref)
+	return target == path, err
+}
+
+// NewPositionDeleteResolver includes colliding paths outside the chosen
+// tasks. A filtered scan must not turn an ambiguous path into a match.
+func NewPositionDeleteResolver(tasks []FileScanTask) PositionDeleteResolver {
+	paths := make(PositionDeletePaths, len(tasks))
+	for _, task := range tasks {
+		paths.Add(task.File.FilePath())
+		for _, peer := range task.PositionPeers {
+			paths.Add(peer)
+		}
+	}
+	return paths.Resolve
+}
+
 // PositionDeleteMayMatch applies the same conservative test to manifest
 // and Parquet path bounds. Different URI spellings need not sort together.
 func PositionDeleteMayMatch(path, lo, hi string) bool {
@@ -421,21 +478,33 @@ func PositionDeleteMayMatch(path, lo, hi string) bool {
 	return lo[i] <= path[i] && path[i] <= hi[i]
 }
 
-func matchDeletesToData(entry iceberg.ManifestEntry, positionalDeletes []iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
+func matchDeletesToData(entry iceberg.ManifestEntry, positionalDeletes []iceberg.ManifestEntry, resolve PositionDeleteResolver) ([]iceberg.DataFile, error) {
 	idx, _ := slices.BinarySearchFunc(positionalDeletes, entry, func(me1, me2 iceberg.ManifestEntry) int {
 		return cmp.Compare(me1.SequenceNum(), me2.SequenceNum())
 	})
 
 	path := entry.DataFile().FilePath()
-	want := CanonicalFilePath(path)
 	pathID := iceberg.PositionalDeleteSchema.Field(0).ID
 	var out []iceberg.DataFile
 	for _, relevant := range positionalDeletes[idx:] {
 		df := relevant.DataFile()
-		if ref := df.ReferencedDataFile(); ref != nil && CanonicalFilePath(*ref) != want {
+		matches, err := resolve.MatchesReference(path, df.ReferencedDataFile())
+		if err != nil {
+			return nil, err
+		}
+		if !matches {
 			continue
 		}
-		if !PositionDeleteMayMatch(path, string(df.LowerBoundValues()[pathID]), string(df.UpperBoundValues()[pathID])) {
+		lo, hi := string(df.LowerBoundValues()[pathID]), string(df.UpperBoundValues()[pathID])
+		if lo != "" && lo == hi {
+			target, err := resolve(lo)
+			if err != nil {
+				return nil, err
+			}
+			if target != path {
+				continue
+			}
+		} else if !PositionDeleteMayMatch(path, lo, hi) {
 			continue
 		}
 		out = append(out, df)
@@ -494,41 +563,45 @@ func partitionsMatch(a, b map[int]any) bool {
 	return true
 }
 
-// fetchPartitionSpecFilteredManifests retrieves the table's current snapshot,
-// fetches its manifest files, and applies partition-spec filters to remove irrelevant manifests.
-func (scan *Scan) fetchPartitionSpecFilteredManifests(ctx context.Context) ([]iceberg.ManifestFile, error) {
+func (scan *Scan) fetchManifests(ctx context.Context) (selected, pruned []iceberg.ManifestFile, err error) {
 	snap := scan.Snapshot()
 	if snap == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	afs, err := scan.ioF(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Fetch all manifests for the current snapshot.
 	manifestList, err := snap.Manifests(afs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	// Build per-spec manifest evaluators and filter out irrelevant manifests.
+	// Keep the pruned data manifests for a path-only pass if the scan
+	// actually finds position deletes. Other scans need never open them.
 	manifestEvaluators := newKeyDefaultMapWrapErr(scan.buildManifestEvaluator)
-	manifestList = slices.DeleteFunc(manifestList, func(mf iceberg.ManifestFile) bool {
+	selected = manifestList[:0]
+	for _, mf := range manifestList {
 		eval := manifestEvaluators.Get(int(mf.PartitionSpecID()))
 		use, err := eval(mf)
-
-		return !use || err != nil
-	})
-
-	return manifestList, nil
+		if err != nil {
+			return nil, nil, err
+		}
+		if use {
+			selected = append(selected, mf)
+		} else if mf.ManifestContent() == iceberg.ManifestContentData {
+			pruned = append(pruned, mf)
+		}
+	}
+	return selected, pruned, nil
 }
 
 // collectManifestEntries concurrently opens manifests, applies partition and metrics
 // filters, and accumulates both data entries and positional-delete entries.
 func (scan *Scan) collectManifestEntries(
 	ctx context.Context,
-	manifestList []iceberg.ManifestFile,
+	selected, pruned []iceberg.ManifestFile,
 ) (*manifestEntries, error) {
 	metricsEval, err := newInclusiveMetricsEvaluator(
 		scan.metadata.CurrentSchema(),
@@ -540,12 +613,14 @@ func (scan *Scan) collectManifestEntries(
 		return nil, err
 	}
 
-	minSeqNum := minSequenceNum(manifestList)
-	concurrencyLimit := min(scan.concurrency, len(manifestList))
+	minSeqNum := minSequenceNum(selected)
+	hasDeletes := slices.ContainsFunc(selected, func(mf iceberg.ManifestFile) bool {
+		return mf.ManifestContent() == iceberg.ManifestContentDeletes && scan.checkSequenceNumber(minSeqNum, mf)
+	})
 
 	entries := newManifestEntries()
-	g, _ := errgroup.WithContext(ctx)
-	g.SetLimit(concurrencyLimit)
+	var g errgroup.Group
+	g.SetLimit(min(scan.concurrency, len(selected)))
 
 	partitionEvaluators := newKeyDefaultMapWrapErr(scan.buildPartitionEvaluator)
 
@@ -553,8 +628,9 @@ func (scan *Scan) collectManifestEntries(
 	// manifest's, rather than in the order the manifests finish opening, so
 	// that a scan's files are listed in the order DuckDB's own Iceberg scan
 	// reads them.
-	perManifest := make([][]iceberg.ManifestEntry, len(manifestList))
-	for i, mf := range manifestList {
+	perManifest := make([][]iceberg.ManifestEntry, len(selected))
+	filtered := make([][]string, len(selected))
+	for i, mf := range selected {
 		if !scan.checkSequenceNumber(minSeqNum, mf) {
 			continue
 		}
@@ -565,13 +641,9 @@ func (scan *Scan) collectManifestEntries(
 				return err
 			}
 			partEval := partitionEvaluators.Get(int(mf.PartitionSpecID()))
-			manifestEntries, err := openManifest(fs, mf, partEval, metricsEval)
-			if err != nil {
-				return err
-			}
-			perManifest[i] = manifestEntries
-
-			return nil
+			keepPaths := hasDeletes && mf.ManifestContent() == iceberg.ManifestContentData
+			perManifest[i], filtered[i], err = openManifest(fs, mf, partEval, metricsEval, keepPaths)
+			return err
 		})
 	}
 
@@ -600,7 +672,53 @@ func (scan *Scan) collectManifestEntries(
 		}
 	}
 
+	if len(entries.positionalDeleteEntries) != 0 && len(entries.dataEntries) != 0 {
+		entries.positionPaths, err = scan.indexPositionPaths(ctx, entries.dataEntries, filtered, pruned)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return entries, nil
+}
+
+// indexPositionPaths includes live paths excluded by both file and manifest
+// filters. Reading only the selected tasks can make an alias look unique.
+func (scan *Scan) indexPositionPaths(ctx context.Context, data []iceberg.ManifestEntry, filtered [][]string, pruned []iceberg.ManifestFile) (PositionDeletePaths, error) {
+	var g errgroup.Group
+	g.SetLimit(min(scan.concurrency, len(pruned)))
+	offset := len(filtered)
+	filtered = append(filtered, make([][]string, len(pruned))...)
+	for i, mf := range pruned {
+		g.Go(func() error {
+			fs, err := scan.ioF(ctx)
+			if err != nil {
+				return err
+			}
+			var paths []string
+			for entry, err := range mf.Entries(fs, true) {
+				if err != nil {
+					return err
+				}
+				paths = append(paths, entry.DataFile().FilePath())
+			}
+			filtered[offset+i] = paths
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	index := make(PositionDeletePaths, len(data))
+	for _, entry := range data {
+		index.Add(entry.DataFile().FilePath())
+	}
+	for _, paths := range filtered {
+		for _, path := range paths {
+			index.Add(path)
+		}
+	}
+	return index, nil
 }
 
 // PlanFiles orchestrates the fetching and filtering of manifests, and then
@@ -623,14 +741,14 @@ func (scan *Scan) PlanFiles(ctx context.Context) ([]FileScanTask, error) {
 		scan.snapshotID = &snapshot.SnapshotID
 		scan.asOfTimestamp = nil
 	}
-	// Step 1: Retrieve filtered manifests based on snapshot and partition specs.
-	manifestList, err := scan.fetchPartitionSpecFilteredManifests(ctx)
+	// Step 1: Retrieve the snapshot's manifests.
+	manifestList, pruned, err := scan.fetchManifests(ctx)
 	if err != nil || len(manifestList) == 0 {
 		return nil, err
 	}
 
 	// Step 2: Read manifest entries concurrently, accumulating data and positional deletes.
-	entries, err := scan.collectManifestEntries(ctx, manifestList)
+	entries, err := scan.collectManifestEntries(ctx, manifestList, pruned)
 	if err != nil {
 		return nil, err
 	}
@@ -650,7 +768,7 @@ func (scan *Scan) PlanFiles(ctx context.Context) ([]FileScanTask, error) {
 
 	results := make([]FileScanTask, 0, len(entries.dataEntries))
 	for _, e := range entries.dataEntries {
-		deleteFiles, err := matchDeletesToData(e, entries.positionalDeleteEntries)
+		deleteFiles, err := matchDeletesToData(e, entries.positionalDeleteEntries, entries.positionPaths.Resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -663,6 +781,11 @@ func (scan *Scan) PlanFiles(ctx context.Context) ([]FileScanTask, error) {
 			DeletionVectorFiles: dvIndex[e.DataFile().FilePath()],
 			Start:               0,
 			Length:              e.DataFile().FileSizeBytes(),
+		}
+		if entries.positionPaths != nil {
+			if peers := entries.positionPaths[CanonicalFilePath(task.File.FilePath())]; len(peers) > 1 {
+				task.PositionPeers = peers
+			}
 		}
 		// Row lineage constants: readers use these to synthesize _row_id and
 		// _last_updated_sequence_number when requested.
@@ -677,7 +800,10 @@ func (scan *Scan) PlanFiles(ctx context.Context) ([]FileScanTask, error) {
 }
 
 type FileScanTask struct {
-	File                iceberg.DataFile
+	File iceberg.DataFile
+	// PositionPeers is the immutable set of literal paths colliding with
+	// File, including File itself. It is nil for a unique path.
+	PositionPeers       []string
 	DeleteFiles         []iceberg.DataFile // positional delete files
 	EqualityDeleteFiles []iceberg.DataFile // equality delete files
 	DeletionVectorFiles []iceberg.DataFile // deletion vectors (puffin files)

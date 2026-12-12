@@ -965,3 +965,44 @@ func TestExpandingLocalExchange(t *testing.T) {
 		t.Fatalf("control without the cap: %v, held %d", err, w.local.held)
 	}
 }
+
+func TestExchangeRemovalDuringPublication(t *testing.T) {
+	w, _, _ := exchangeWorker(t)
+	l := w.local
+	const name = "s1/0/a0/__b=0/data_0.parquet"
+	for _, last := range []string{"success", "failure"} {
+		t.Run(last, func(t *testing.T) {
+			path := writeExchange(t, w, "q", name, "old", true)
+			a, ok := l.reserveFor("q", 10)
+			if !ok {
+				t.Fatal("first writer")
+			}
+			b, ok := l.reserveFor("q", 20)
+			if !ok {
+				t.Fatal("second writer")
+			}
+			if err := l.remove("q"); err != nil {
+				t.Fatal(err)
+			}
+			if a(map[string]int64{"new": 7}) || l.held != 3 || l.reserved != 20 {
+				t.Fatalf("first writer published after DELETE: held %d reserved %d", l.held, l.reserved)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal("removed a pinned directory", err)
+			}
+			if err := l.remove("q"); err != nil {
+				t.Fatal(err)
+			}
+			var files map[string]int64
+			if last == "success" {
+				files = map[string]int64{"last": 9}
+			}
+			if b(files) || l.held != 0 || l.reserved != 0 || l.statements() != 0 || len(l.writing) != 0 {
+				t.Fatalf("retained removed query: held %d reserved %d writers %v", l.held, l.reserved, l.writing)
+			}
+			if _, err := os.Stat(filepath.Join(l.root, "q")); !os.IsNotExist(err) {
+				t.Fatalf("directory remains: %v", err)
+			}
+		})
+	}
+}

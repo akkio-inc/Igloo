@@ -195,7 +195,8 @@ type lakekeeper struct {
 	headers  []http.Header
 	bodies   []string
 	// fail makes every request fail with this status.
-	fail int
+	fail            int
+	namespaceStatus int // fail only the namespace metadata lookup
 }
 
 const (
@@ -270,6 +271,10 @@ func (l *lakekeeper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case len(parts) == 2 && r.Method == "GET":
+			if l.namespaceStatus != 0 {
+				w.WriteHeader(l.namespaceStatus)
+				return
+			}
 			writeJSON(w, 200, map[string]any{"namespace": strings.Split(ns, "\x1f"), "properties": map[string]string{"owner": "x", "location": warehouse}})
 		case len(parts) == 2 && r.Method == "HEAD":
 			w.WriteHeader(204)
@@ -2008,5 +2013,39 @@ func TestCreateSurvivesCredentialOutage(t *testing.T) {
 	loaded := h.request("GET", w.Header().Get("Location"), token, nil, vended...)
 	if loaded.Code != http.StatusOK || !strings.Contains(loaded.Body.String(), "scoped-write") {
 		t.Fatalf("recovery: %d %s", loaded.Code, loaded.Body)
+	}
+}
+
+func TestCreateSurvivesCredentialNamespaceOutage(t *testing.T) {
+	h := newHarness(t)
+	token := h.login("walt", "walt-password")
+	vended := []string{accessDelegation, vendedCredentials}
+	const path = "/v1/namespaces/team/tables"
+	setStatus := func(status int) {
+		h.cat.mu.Lock()
+		h.cat.namespaceStatus = status
+		h.cat.mu.Unlock()
+	}
+	setStatus(http.StatusServiceUnavailable)
+	w := h.request("POST", path, token, map[string]any{"name": "created"}, vended...)
+	if w.Code != http.StatusOK || w.Header().Get("Location") != path+"/created" || !strings.Contains(w.Header().Get("X-Igloo-Credentials"), "GET") {
+		t.Fatalf("creation and recovery: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "metadata-location") || strings.Contains(w.Body.String(), "storage-credentials") || strings.Contains(w.Body.String(), "lakekeeper") {
+		t.Fatalf("unexpected metadata: %s", w.Body)
+	}
+	if got := h.request("GET", path+"/created", token, nil, vended...); got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ordinary load: %d %s", got.Code, got.Body)
+	}
+	if got := h.request("POST", path, token, map[string]any{"name": "staged", "stage-create": true}, vended...); got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("staged creation: %d %s", got.Code, got.Body)
+	}
+	setStatus(http.StatusForbidden)
+	if got := h.request("POST", path, token, map[string]any{"name": "denied"}, vended...); got.Code != http.StatusInternalServerError || got.Header().Get("X-Igloo-Credentials") != "" {
+		t.Fatalf("catalog access refusal: %d %s", got.Code, got.Body)
+	}
+	setStatus(0)
+	if got := h.request("GET", path+"/created", token, nil, vended...); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "scoped-") {
+		t.Fatalf("recovery: %d %s", got.Code, got.Body)
 	}
 }

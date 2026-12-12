@@ -450,7 +450,11 @@ func (s *Server) vend(c *call, ns []string, o auth.Object, t *loadResult, write 
 	if !c.who.admin() {
 		assigned, err := s.assignedLocation(c, ns, t)
 		if err != nil {
-			return nil, err
+			var api *apiError
+			if errors.As(err, &api) && api.catalogDenied {
+				return nil, err
+			}
+			return nil, c.credentialFailure(ns, o, err)
 		}
 		if !assigned {
 			s.log.Warn("no storage credentials for a table that is not where the catalog put it",
@@ -468,19 +472,22 @@ func (s *Server) vend(c *call, ns []string, o auth.Object, t *loadResult, write 
 	}
 	if err != nil {
 		s.log.Warn("could not vend storage credentials", "location", location, "err", err)
-		if c.created {
-			// Creation already committed. Return the sanitized load result
-			// without credentials, as when vending is unavailable, and point
-			// clients at the existing table for recovery instead of a new POST.
-			c.detail = "table created, storage credentials unavailable"
-			c.w.Header().Set("Location", "/v1/"+tablePathOf(ns, o.Table))
-			c.w.Header().Set("X-Igloo-Credentials", "unavailable, reload the created table with GET to obtain credentials")
-			return nil, nil
-		}
-		return nil, errorf(http.StatusServiceUnavailable, errUnavailable, "could not get storage credentials for the table; try again")
+		return nil, c.credentialFailure(ns, o, errorf(http.StatusServiceUnavailable, errUnavailable, "could not get storage credentials for the table; try again"))
 	}
 	c.detail = access.credentials()
 	return &creds, nil
+}
+
+// After a committed create, return sanitized metadata without credentials.
+// Clients can reload the existing table instead of repeating the POST.
+func (c *call) credentialFailure(ns []string, o auth.Object, err error) error {
+	if !c.created {
+		return err
+	}
+	c.detail = "table created, storage credentials unavailable"
+	c.w.Header().Set("Location", "/v1/"+tablePathOf(ns, o.Table))
+	c.w.Header().Set("X-Igloo-Credentials", "unavailable, reload the created table with GET to obtain credentials")
+	return nil
 }
 
 // assignedLocation reports whether table t is where Lakekeeper put it when

@@ -116,7 +116,7 @@ type Job struct {
 	// schedule, or is suspended.
 	NextRun   time.Time
 	CreatedAt time.Time
-	// LastRun is the latest run recorded, if any. Jobs and Job fill it in.
+	// LastRun is the latest run of this generation, if any. Jobs and Job fill it in.
 	LastRun *Run
 	// Refresh is what a materialized view or dynamic table keeps between
 	// refreshes, as its runner encodes it: its options, and what its last
@@ -205,6 +205,9 @@ type Store interface {
 	SetState(ctx context.Context, kind, name, state string, next time.Time) error
 	// SetSchedule changes a job's schedule and next run.
 	SetSchedule(ctx context.Context, kind, name, schedule, timezone string, next time.Time) error
+	// SetRefreshSchedule changes the refresh settings and schedule together
+	// and advances the generation, provided j still names the current generation.
+	SetRefreshSchedule(ctx context.Context, j Job) error
 	// SetRefresh changes a job's Refresh.
 	SetRefresh(ctx context.Context, kind, name, refresh string) error
 	DropJob(ctx context.Context, kind, name string) error

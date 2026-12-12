@@ -1080,17 +1080,19 @@ func (p *Plan) pinned(ctx context.Context, pins []Pin) (node, error) {
 				return n, false, err
 			}
 			sel := list(n["select_list"])
-			// A star passes it on as it does the view's other columns.
-			if !slices.ContainsFunc(sel, func(s any) bool {
+			// Union casts bind user columns by position. Keep the sign out of
+			// every matching star, then project it once after all user columns.
+			for _, s := range sel {
 				sn := s.(node)
-				return str(sn["class"]) == "STAR" && (str(sn["relation_name"]) == "" || strings.EqualFold(str(sn["relation_name"]), alias))
-			}) {
-				c, err := p.expr(ctx, quoteIdent(alias)+".__igloo_sign")
-				if err != nil {
-					return nil, false, err
+				if str(sn["class"]) == "STAR" && (str(sn["relation_name"]) == "" || strings.EqualFold(str(sn["relation_name"]), alias)) {
+					sn["exclude_list"] = append(list(sn["exclude_list"]), "__igloo_sign")
 				}
-				n["select_list"] = append(sel, c)
 			}
+			c, err := p.expr(ctx, quoteIdent(alias)+".__igloo_sign")
+			if err != nil {
+				return nil, false, err
+			}
+			n["select_list"] = append(sel, c)
 			return n, true, nil
 		case "SET_OPERATION_NODE":
 			start := i

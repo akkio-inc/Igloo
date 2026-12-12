@@ -1031,6 +1031,10 @@ func (s *Server) runAlert(ctx context.Context, j tasks.Job) (int64, error) {
 		return finish(notify.StateConditionFailed, -1, err)
 	}
 	es.sess.method = methodTask
+	if err := s.stillDue(ctx, j); err != nil {
+		_ = es.Close()
+		return finish(notify.StateSkipped, -1, err)
+	}
 	err = es.RunQuery(ctx, def.Condition, res)
 	_ = es.Close()
 	if err != nil {
@@ -1054,6 +1058,11 @@ func (s *Server) runAlert(ctx context.Context, j tasks.Job) (int64, error) {
 		return finish(notify.StateActionFailed, rows, err)
 	}
 	msg := alertMessage(j.Name, owner.Name, def, res)
+	// The condition and integration lookup may both take time. Recheck
+	// before handing the message to an independent outbox.
+	if err := s.stillDue(ctx, j); err != nil {
+		return finish(notify.StateSkipped, rows, err)
+	}
 	rec.Rows = rows
 	if run.Trigger == tasks.TriggerSchedule {
 		s.notify.Deliver(in, msg, false, func(attempts int, err error) {

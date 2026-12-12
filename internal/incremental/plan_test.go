@@ -322,3 +322,31 @@ func TestPinnedUnionPreservesSign(t *testing.T) {
 		t.Fatal(sql, typ, sign, err)
 	}
 }
+
+func TestSignedUnionWithStarAndExtraColumn(t *testing.T) {
+	env := testEnv(t)
+	ctx := t.Context()
+	p, err := Analyze(ctx, env, `SELECT g, src, count(*) FROM (
+		SELECT *, 1 AS src FROM dim UNION ALL SELECT d.*, 2 AS src FROM dim d
+	) u GROUP BY g, src`)
+	if err != nil || p.Reason != "" {
+		t.Fatal(p, err)
+	}
+	db := env.Parser.(dbParser).db
+	if _, err := db.Exec("CREATE TEMP VIEW signed_rows AS SELECT 'gone' AS g, 'bob' AS name, -1 AS __igloo_sign"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		pins := []Pin{{Version: -1}, {Version: -1}}
+		pins[i] = Pin{View: "signed_rows", Changed: true, Signed: true}
+		sql, err := p.Input(ctx, pins, "u")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var key string
+		var source, sign int
+		if err := db.QueryRow("SELECT __k0,__k1,__s FROM ("+sql+")").Scan(&key, &source, &sign); err != nil || key != "gone" || source != i+1 || sign != -1 {
+			t.Fatal(sql, key, source, sign, err)
+		}
+	}
+}

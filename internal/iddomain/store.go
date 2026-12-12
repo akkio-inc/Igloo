@@ -40,10 +40,11 @@ func checkAllocation(domain string, next, n int64) error {
 }
 
 type lease struct {
-	holder    string
-	expires   time.Time
-	token     int64
-	reentrant bool // only the legacy Lock operation can reenter by holder
+	holder     string
+	expires    time.Time
+	token      int64
+	reentrant  bool // only the legacy Lock operation can reenter by holder
+	publishing bool // the dictionary append still holds this domain past expiry
 }
 
 // NewMemoryStore returns an empty store.
@@ -108,7 +109,7 @@ func (m *MemoryStore) Next(_ context.Context, domain string) (int64, int, error)
 // emulating token-checked renewal with Lock on older implementations.
 type leaseStore interface {
 	tryAcquire(context.Context, *Lease, bool) (bool, error)
-	renew(context.Context, *Lease) error
+	withLease(context.Context, *Lease, func() error) error
 	release(*Lease)
 }
 
@@ -121,7 +122,7 @@ type Lease struct {
 }
 
 // AcquireLease waits up to wait for exclusive ownership, even if holder
-// is the same as a previous caller. Only Renew extends this acquisition.
+// is the same as a previous caller. Renew and Publish extend this acquisition.
 func AcquireLease(ctx context.Context, s Store, domain, holder string, ttl, wait time.Duration) (*Lease, error) {
 	store, ok := s.(leaseStore)
 	if !ok {
@@ -140,7 +141,15 @@ func (l *Lease) Token() int64 { return l.token }
 
 // Renew extends a live lease by its original ttl from now. On any error
 // stop publishing. An expired or superseded lease returns ErrLeaseLost.
-func (l *Lease) Renew(ctx context.Context) error { return l.store.renew(ctx, l) }
+func (l *Lease) Renew(ctx context.Context) error { return l.store.withLease(ctx, l, nil) }
+
+// Publish renews this acquisition and prevents another writer from
+// acquiring the domain until appendIDs returns, even if the append takes
+// longer than the lease. A stale writer gets ErrLeaseLost without running
+// appendIDs and must recompute its candidates.
+func (l *Lease) Publish(ctx context.Context, appendIDs func() error) error {
+	return l.store.withLease(ctx, l, appendIDs)
+}
 
 // Release gives up this acquisition without disturbing a later one.
 func (l *Lease) Release() { l.store.release(l) }
@@ -175,6 +184,9 @@ func (m *MemoryStore) tryAcquire(_ context.Context, l *Lease, reentrant bool) (b
 	defer m.mu.Unlock()
 	now := time.Now()
 	prev := m.leases[l.domain]
+	if prev.publishing {
+		return false, nil
+	}
 	if prev.expires.After(now) {
 		if !reentrant || !prev.reentrant || prev.holder != l.holder {
 			return false, nil
@@ -190,7 +202,7 @@ func (m *MemoryStore) tryAcquire(_ context.Context, l *Lease, reentrant bool) (b
 	return true, nil
 }
 
-func (m *MemoryStore) renew(ctx context.Context, l *Lease) error {
+func (m *MemoryStore) renew(ctx context.Context, l *Lease, publishing bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -201,16 +213,36 @@ func (m *MemoryStore) renew(ctx context.Context, l *Lease) error {
 	if cur.token != l.token || cur.holder != l.holder || !cur.expires.After(now) {
 		return ErrLeaseLost
 	}
+	if cur.publishing {
+		return ErrBusy
+	}
 	cur.expires = now.Add(l.ttl)
+	cur.publishing = publishing
 	m.leases[l.domain] = cur
 	return nil
+}
+
+func (m *MemoryStore) withLease(ctx context.Context, l *Lease, appendIDs func() error) error {
+	if err := m.renew(ctx, l, appendIDs != nil); err != nil || appendIDs == nil {
+		return err
+	}
+	// Pin only this domain. Unrelated assignments and catalog reads must
+	// not wait for the dictionary's Iceberg commit.
+	defer func() {
+		m.mu.Lock()
+		cur := m.leases[l.domain]
+		cur.publishing = false
+		m.leases[l.domain] = cur
+		m.mu.Unlock()
+	}()
+	return appendIDs()
 }
 
 func (m *MemoryStore) release(l *Lease) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if cur := m.leases[l.domain]; cur.token == l.token && cur.holder == l.holder {
-		m.leases[l.domain] = lease{token: l.token}
+		m.leases[l.domain] = lease{token: l.token, publishing: cur.publishing}
 	}
 }
 
@@ -402,8 +434,12 @@ func (s *PostgresStore) Lock(ctx context.Context, domain, holder string, ttl, wa
 }
 
 func (s *PostgresStore) tryAcquire(ctx context.Context, l *Lease, reentrant bool) (bool, error) {
+	// A publication can hold the row longer than the caller's wait. Skip
+	// locked rows before the upsert so waitLease controls the deadline.
 	err := s.pool.QueryRow(ctx, `INSERT INTO igloo_iddomain.leases AS old (domain, holder, expires_at, reentrant)
-		VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3), $4)
+		SELECT $1, $2, clock_timestamp() + make_interval(secs => $3), $4
+		WHERE NOT EXISTS (SELECT FROM igloo_iddomain.leases WHERE domain = $1)
+		   OR EXISTS (SELECT FROM igloo_iddomain.leases WHERE domain = $1 FOR UPDATE SKIP LOCKED)
 		ON CONFLICT (domain) DO UPDATE SET
 			holder = EXCLUDED.holder, reentrant = EXCLUDED.reentrant,
 			token = CASE WHEN old.expires_at > clock_timestamp() THEN old.token ELSE old.token + 1 END,
@@ -417,23 +453,29 @@ func (s *PostgresStore) tryAcquire(ctx context.Context, l *Lease, reentrant bool
 	return err == nil, err
 }
 
-func (s *PostgresStore) renew(ctx context.Context, l *Lease) error {
+func (s *PostgresStore) withLease(ctx context.Context, l *Lease, appendIDs func() error) error {
 	// Check the wall clock after locking the row: waiting for a concurrent
 	// transaction can outlast the lease even if it leaves the row unchanged.
-	tag, err := s.pool.Exec(ctx, `WITH held AS MATERIALIZED (
-			SELECT domain, expires_at FROM igloo_iddomain.leases
-			WHERE domain = $1 AND holder = $2 AND token = $3 FOR UPDATE
-		)
-		UPDATE igloo_iddomain.leases AS l SET expires_at = clock_timestamp() + make_interval(secs => $4)
-		FROM held WHERE l.domain = held.domain AND held.expires_at > clock_timestamp()`,
-		l.domain, l.holder, l.token, l.ttl.Seconds())
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrLeaseLost
-	}
-	return nil
+	// Keep that same lock through publication in the dictionary.
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `WITH held AS MATERIALIZED (
+				SELECT domain, expires_at FROM igloo_iddomain.leases
+				WHERE domain = $1 AND holder = $2 AND token = $3 FOR UPDATE
+			)
+			UPDATE igloo_iddomain.leases AS l SET expires_at = clock_timestamp() + make_interval(secs => $4)
+			FROM held WHERE l.domain = held.domain AND held.expires_at > clock_timestamp()`,
+			l.domain, l.holder, l.token, l.ttl.Seconds())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrLeaseLost
+		}
+		if appendIDs != nil {
+			return appendIDs()
+		}
+		return nil
+	})
 }
 
 func (s *PostgresStore) release(l *Lease) {

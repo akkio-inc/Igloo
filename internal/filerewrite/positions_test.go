@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -187,7 +188,7 @@ func TestFilePositionsNonCanonicalPaths(t *testing.T) {
 			df := posDeleteFile(t, delPath, tc.ref, int64(len(tc.deleteRows)))
 			task := table.FileScanTask{File: dataFileMeta(t, tc.dataPath, 10), DeleteFiles: []iceberg.DataFile{df}}
 			bits := make([]byte, bitmapBytes(task))
-			err := filePositions(ctx, iceio.LocalFS{}, task, mem, bits)
+			err := filePositions(ctx, iceio.LocalFS{}, task, table.NewPositionDeleteResolver([]table.FileScanTask{task}), mem, bits)
 			var got []int64
 			for i := range 10 {
 				if bitutil.BitIsSet(bits, i) {
@@ -322,15 +323,15 @@ func TestOverlappingPositionDeletes(t *testing.T) {
 	}
 }
 
-// aliasFS backs an S3 data path with real local Parquet data.
+// aliasFS backs S3 data paths with real local Parquet data.
 type aliasFS struct {
 	iceio.LocalFS
-	remote, local string
+	objects map[string]string
 }
 
 func (fs aliasFS) Open(path string) (iceio.File, error) {
-	if path == fs.remote {
-		path = fs.local
+	if local, ok := fs.objects[path]; ok {
+		path = local
 	}
 	return fs.LocalFS.Open(path)
 }
@@ -354,7 +355,7 @@ func TestRewriteAliasesBothBudgets(t *testing.T) {
 			}
 			const target = "s3://bucket/data/file.parquet"
 			const alias = "s3a://bucket/data/file.parquet"
-			fs := aliasFS{remote: target, local: files[0].File.FilePath()}
+			fs := aliasFS{objects: map[string]string{target: files[0].File.FilePath()}}
 			tbl := create("logical")
 			tx := tbl.NewTransaction()
 			if err := tx.AddDataFiles(ctx, []iceberg.DataFile{dataFileMeta(t, target, 5)}, nil); err != nil {
@@ -402,6 +403,143 @@ func TestRewriteAliasesBothBudgets(t *testing.T) {
 				if err != nil || len(out) == 0 || !slices.Equal(got, []int64{0, 2, 4}) || meter.Peak() > budget {
 					t.Fatalf("budget %d peak %d, rows %v: %v", budget, meter.Peak(), got, err)
 				}
+			}
+		})
+	}
+}
+
+// S3 preserves both keys literally. The filter and the subset each hide the
+// first file from the reader, but neither can make its alias unique.
+func TestPositionDeleteObjectKeys(t *testing.T) {
+	const (
+		plain     = "s3://bucket/data/A.parquet"
+		encoded   = "s3://bucket/data/%41.parquet"
+		ambiguous = "s3://bucket/data//A.parquet"
+	)
+	ctx := t.Context()
+	cat := clonetest.New(t.TempDir())
+	create := func(name string) *table.Table {
+		t.Helper()
+		tbl, err := cat.Create(table.Identifier{"test", name}, clonetest.Schema, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+	fs := aliasFS{objects: map[string]string{
+		plain:   clonetest.Files(t, clonetest.Append(t, create("plain"), 1, 2))[0],
+		encoded: clonetest.Files(t, clonetest.Append(t, create("encoded"), 3, 4))[0],
+	}}
+	readIDs := func(scan *table.Scan, tasks []table.FileScanTask, bounded bool) ([]int64, error) {
+		read := tasks
+		if bounded {
+			read = withoutDeletes(tasks)
+		}
+		_, recs, err := scan.ReadTasks(ctx, read)
+		if err != nil {
+			return nil, err
+		}
+		if bounded {
+			recs = applyPositions(ctx, fs, tasks, recs)
+		}
+		var got []int64
+		for rec, err := range recs {
+			if err != nil {
+				return got, err
+			}
+			got = append(got, rec.Column(0).(*array.Int64).Int64Values()...)
+			rec.Release()
+		}
+		slices.Sort(got)
+		return got, nil
+	}
+	for _, tc := range []struct {
+		name    string
+		deletes []posEntry
+		bounds  bool
+		want    []int64
+	}{
+		{"literal", []posEntry{{plain, 0}}, false, []int64{2, 3, 4}},
+		{"both_literals", []posEntry{{encoded, 1}, {plain, 0}}, false, []int64{2, 3}},
+		{"literal_with_bounds", []posEntry{{plain, 0}}, true, []int64{2, 3, 4}},
+		{"ambiguous", []posEntry{{ambiguous, 0}}, false, nil},
+		{"ambiguous_with_bounds", []posEntry{{ambiguous, 0}}, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := create(tc.name).NewTransaction()
+			files, err := tx.DataFilesFrom(ctx, fs, []string{plain, encoded})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.AddDataFiles(ctx, files, nil); err != nil {
+				t.Fatal(err)
+			}
+			tbl, err := tx.Commit(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := writePosDeletes(t, t.TempDir(), "positions.parquet", 2, tc.deletes)
+			d, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, nil, nil, nil, int64(len(tc.deletes)), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.bounds {
+				bound := map[int][]byte{iceberg.PositionalDeleteSchema.Field(0).ID: []byte(tc.deletes[0].path)}
+				d.LowerBoundValues(bound).UpperBoundValues(bound)
+			}
+			tx = tbl.NewTransaction()
+			if err := tx.NewRowDelta(nil).AddDeletes(d.Build()).Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			tbl, err = tx.Commit(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl = table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), func(context.Context) (iceio.IO, error) { return fs, nil }, cat)
+			for _, mode := range []string{"full", "subset", "filtered"} {
+				t.Run(mode, func(t *testing.T) {
+					scan := tbl.Scan()
+					if mode == "filtered" {
+						scan = tbl.Scan(table.WithRowFilter(iceberg.GreaterThan(iceberg.Reference("id"), int64(2))))
+					}
+					tasks, err := scan.PlanFiles(ctx)
+					if tc.bounds && tc.want == nil {
+						if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+							t.Fatalf("expected an ambiguous path planning error, got %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if mode == "subset" {
+						tasks = slices.DeleteFunc(tasks, func(task table.FileScanTask) bool { return task.File.FilePath() == plain })
+					}
+					want := tc.want
+					if mode != "full" {
+						if len(tasks) != 1 || tasks[0].File.FilePath() != encoded {
+							t.Fatal("expected only the literal %41 key")
+						}
+						if want != nil {
+							want = want[1:] // the first survivor is from the plain key
+						}
+					}
+					for _, task := range tasks {
+						if tc.bounds && task.File.FilePath() == encoded && len(task.DeleteFiles) != 0 {
+							t.Error("planner assigned the exact A delete to %41")
+						}
+					}
+					for _, bounded := range []bool{false, true} {
+						got, err := readIDs(scan, tasks, bounded)
+						if tc.want == nil {
+							if err == nil || !strings.Contains(err.Error(), "ambiguous") || len(got) > 0 {
+								t.Errorf("bounded %v: got %v, %v, want ambiguity before any rows", bounded, got, err)
+							}
+						} else if err != nil || !slices.Equal(got, want) {
+							t.Errorf("bounded %v: got %v, %v, want %v", bounded, got, err, want)
+						}
+					}
+				})
 			}
 		})
 	}

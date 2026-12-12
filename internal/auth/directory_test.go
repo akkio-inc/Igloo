@@ -522,3 +522,56 @@ func TestPostgresAccountsMigration(t *testing.T) {
 		t.Error("an unknown user type was accepted")
 	}
 }
+
+func TestConcurrentSCIMAdminDeactivation(t *testing.T) {
+	url := testdb.URL()
+	if url == "" {
+		t.Skip("IGLOO_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := OpenPostgresStore(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.pool.Exec(ctx, "TRUNCATE igloo_auth.users CASCADE"); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"alice", "bob"}
+	for _, name := range names {
+		if err := s.Create(ctx, User{Name: name, Role: RoleAdmin, Kind: KindPerson}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutSCIMUser(ctx, SCIMUser{User: name, UserName: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start, results := make(chan struct{}), make(chan error, 2)
+	for _, name := range names {
+		go func() {
+			<-start
+			results <- s.ModifySCIMUser(ctx, name, func(u *User, _ *SCIMUser) error {
+				// Check serialization even if the goroutines happen to run in turn.
+				var locked bool
+				if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+					WHERE relation = 'igloo_auth.users'::regclass AND mode = 'ShareRowExclusiveLock' AND granted)`).Scan(&locked); err != nil {
+					return err
+				}
+				if !locked {
+					return errors.New("SCIM locked an individual user before serializing administrator changes")
+				}
+				u.Disabled = true
+				return nil
+			})
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrLastAdmin) {
+		t.Fatalf("expected one deactivation and one last-admin refusal, got %v and %v", first, second)
+	}
+}

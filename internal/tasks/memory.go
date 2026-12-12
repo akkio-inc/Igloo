@@ -65,7 +65,7 @@ func (m *MemoryStore) Job(ctx context.Context, kind, name string) (Job, error) {
 
 func (m *MemoryStore) lastRun(j Job) *Run {
 	for i := len(m.runs) - 1; i >= 0; i-- {
-		if r := m.runs[i]; r.Kind == j.Kind && strings.EqualFold(r.Name, j.Name) && (r.Generation == 0 || r.Generation == j.Generation) {
+		if r := m.runs[i]; r.Kind == j.Kind && strings.EqualFold(r.Name, j.Name) && r.Generation == j.Generation {
 			return &r
 		}
 	}
@@ -108,6 +108,17 @@ func (m *MemoryStore) SetSchedule(ctx context.Context, kind, name, schedule, tim
 		m.generation++
 		j.Generation = m.generation
 		j.Schedule, j.Timezone, j.NextRun = schedule, timezone, next
+	})
+}
+
+func (m *MemoryStore) SetRefreshSchedule(ctx context.Context, j Job) error {
+	if j.Generation == 0 {
+		return ErrNotFound
+	}
+	return m.update(WithGeneration(ctx, j), j.Kind, j.Name, func(current *Job) {
+		m.generation++
+		current.Generation = m.generation
+		current.Refresh, current.Schedule, current.Timezone, current.NextRun = j.Refresh, j.Schedule, j.Timezone, j.NextRun
 	})
 }
 

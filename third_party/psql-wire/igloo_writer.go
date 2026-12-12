@@ -159,10 +159,22 @@ type Drainer interface {
 type PortalWriter interface {
 	Drainer
 	DeferRows(deliver func() error, release func())
+	// OnDelivery registers a callback only if rows were deferred. It runs
+	// once after release, with the number of rows sent and the final error
+	// (ErrSuspendedHandlerClosed if the client stopped fetching).
+	OnDelivery(done func(uint32, error)) bool
 }
 
 func (writer *dataWriter) DeferRows(deliver func() error, release func()) {
 	writer.deliver, writer.release = deliver, release
+}
+
+func (writer *dataWriter) OnDelivery(done func(uint32, error)) bool {
+	if writer.deliver == nil {
+		return false
+	}
+	writer.onDelivery = done
+	return true
 }
 
 // Drains reports whether the client takes every row in the first Execute.

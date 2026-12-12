@@ -462,12 +462,17 @@ type copyGate struct {
 	net.Listener
 	through       []byte
 	sent, release chan struct{}
+	cancel        chan struct{} // optional gate before CopyDone, opened by the cancel connection
 }
 
 func (g *copyGate) Accept() (net.Conn, error) {
 	conn, err := g.Listener.Accept()
 	if err != nil {
 		return nil, err
+	}
+	select {
+	case g.cancel <- struct{}{}:
+	default:
 	}
 	return &copyGateConn{conn, g}, nil
 }
@@ -483,7 +488,26 @@ func (c *copyGateConn) Write(b []byte) (int, error) {
 	if i < 0 {
 		return c.Conn.Write(b)
 	}
-	n, err := c.Conn.Write(b[:i+len(g.through)])
+	var prefix int
+	if g.cancel != nil {
+		// Leave CopyDone unread until the interrupted reader starts cleanup.
+		// Only the cancel connection is opened while this COPY is stalled.
+		n, err := c.Conn.Write(b[:i])
+		if err != nil {
+			return n, err
+		}
+		select {
+		case g.sent <- struct{}{}:
+			select {
+			case <-g.cancel:
+			case <-g.release:
+			}
+		case <-g.release:
+		}
+		prefix = n
+	}
+	n, err := c.Conn.Write(b[prefix : i+len(g.through)])
+	n += prefix
 	if err != nil {
 		return n, err
 	}
@@ -503,9 +527,11 @@ func TestPostgresCancelAfterCopyDone(t *testing.T) {
 	for _, tc := range []struct {
 		waitingFor string
 		through    []byte
+		beforeDone bool
 	}{
-		{"CommandComplete", done},
-		{"ReadyForQuery", complete},
+		{"CommandComplete", done, false},
+		{"ReadyForQuery", complete, false},
+		{"BeforeCopyDone", complete, true},
 	} {
 		t.Run(tc.waitingFor, func(t *testing.T) {
 			listen := listenAny
@@ -516,7 +542,11 @@ func TestPostgresCancelAfterCopyDone(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				return &copyGate{ln, tc.through, sent, release}, nil
+				gate := &copyGate{Listener: ln, through: tc.through, sent: sent, release: release}
+				if tc.beforeDone {
+					gate.cancel = make(chan struct{})
+				}
+				return gate, nil
 			}
 			fake := &fakeSnowflake{cat: testCatalog(t)}
 			fake.batches = func(context.Context, string) ([]sfBatch, error) {
@@ -544,6 +574,13 @@ func TestPostgresCancelAfterCopyDone(t *testing.T) {
 			case <-time.After(150 * time.Millisecond):
 			}
 			cancel()
+			if tc.beforeDone {
+				select {
+				case <-sent: // CopyDone and CommandComplete sent, ReadyForQuery still held.
+				case <-time.After(3 * time.Second):
+					t.Fatal("cleanup did not request cancellation before CopyDone")
+				}
+			}
 			select {
 			case r := <-result:
 				if !errors.Is(r.err, context.Canceled) {

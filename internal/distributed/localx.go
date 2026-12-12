@@ -97,7 +97,7 @@ type localExchanges struct {
 
 	mu      sync.Mutex
 	queries map[string]*localQuery
-	writing map[string]int // pins the directory while COPY runs
+	writing map[string]*localWriters // pins the directory while COPY runs
 	// reserved are the bytes tasks running expect to write or fetch, which
 	// the free space does not count yet; held are those of the written
 	// exchange files kept for running statements; fetched are those of files
@@ -107,6 +107,13 @@ type localExchanges struct {
 
 	serving chan struct{}
 	waiting atomic.Int32
+}
+
+// A coordinator can request removal between the last file inspection and
+// registration. Keep the directory pinned until every writer lets go.
+type localWriters struct {
+	count    int
+	removing bool
 }
 
 // localQuery is one statement's exchange files on a worker: their names,
@@ -129,7 +136,7 @@ func newLocalExchanges(dir string) (*localExchanges, error) {
 		return nil, err
 	}
 	return &localExchanges{root: filepath.Clean(dir), real: real, dirRoot: root, free: freeSpace, now: time.Now,
-		queries: map[string]*localQuery{}, writing: map[string]int{}, serving: make(chan struct{}, maxServing)}, nil
+		queries: map[string]*localQuery{}, writing: map[string]*localWriters{}, serving: make(chan struct{}, maxServing)}, nil
 }
 
 // reserveWait reserves n bytes of the disk for a task to fetch, as reserve
@@ -176,27 +183,43 @@ func (l *localExchanges) reserveFor(qid string, n int64) (func(map[string]int64)
 	free, err := l.free(l.root)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err != nil || n < 0 || n > free/localShare-l.reserved || l.limit > 0 && n > l.limit-l.reserved-l.held-l.fetched {
+	writers := l.writing[qid]
+	if writers != nil && writers.removing || err != nil || n < 0 || n > free/localShare-l.reserved || l.limit > 0 && n > l.limit-l.reserved-l.held-l.fetched {
 		return func(map[string]int64) bool { return false }, false
 	}
 	l.reserved += n
 	if qid != "" {
-		l.writing[qid]++
+		if writers == nil {
+			writers = &localWriters{}
+			l.writing[qid] = writers
+		}
+		writers.count++
 	}
 	var once sync.Once
 	var accepted bool
 	return func(files map[string]int64) bool {
 		once.Do(func() {
 			l.mu.Lock()
-			defer l.mu.Unlock()
 			l.reserved -= n
-			if qid != "" {
-				l.writing[qid]--
-				if l.writing[qid] == 0 {
+			if writers != nil {
+				writers.count--
+				if writers.count == 0 {
 					delete(l.writing, qid)
+				}
+				if writers.removing {
+					var trash string
+					if writers.count == 0 {
+						trash, _ = l.detachLocked(qid)
+					}
+					l.mu.Unlock()
+					if trash != "" {
+						_ = os.RemoveAll(trash)
+					}
+					return
 				}
 			}
 			accepted = files == nil || l.registerLocked(qid, files)
+			l.mu.Unlock()
 		})
 		return accepted
 	}, true
@@ -322,9 +345,32 @@ func (l *localExchanges) remove(qid string) error {
 		return errNoExchange
 	}
 	l.mu.Lock()
-	l.drop(qid)
+	if writers := l.writing[qid]; writers != nil {
+		writers.removing = true
+		l.mu.Unlock()
+		return nil
+	}
+	trash, err := l.detachLocked(qid)
 	l.mu.Unlock()
-	return os.RemoveAll(filepath.Join(l.root, qid))
+	if trash == "" {
+		return err
+	}
+	return os.RemoveAll(trash)
+}
+
+// Rename under the lock so cleanup cannot delete a new writer's directory.
+// A missing directory still needs its accounting released.
+func (l *localExchanges) detachLocked(qid string) (string, error) {
+	trash := filepath.Join(l.root, ".removed-"+newID())
+	err := os.Rename(filepath.Join(l.root, qid), trash)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	l.drop(qid)
+	if err != nil {
+		return "", nil
+	}
+	return trash, nil
 }
 
 // sweep removes the exchange files of statements nothing wrote, served or
@@ -361,20 +407,19 @@ func (l *localExchanges) sweep(now time.Time) []string {
 // Rename under the lock so a later registration owns a different directory.
 func (l *localExchanges) sweepOne(qid string, q *localQuery, used time.Time, info os.FileInfo) bool {
 	path := filepath.Join(l.root, qid)
-	trash := filepath.Join(l.root, ".removed-"+newID())
 	l.mu.Lock()
-	if l.writing[qid] != 0 || l.queries[qid] != q || q != nil && q.used != used {
+	if l.writing[qid] != nil || l.queries[qid] != q || q != nil && q.used != used {
 		l.mu.Unlock()
 		return false
 	}
 	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || os.Rename(path, trash) != nil {
+	if err != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
 		l.mu.Unlock()
 		return false
 	}
-	l.drop(qid)
+	trash, _ := l.detachLocked(qid)
 	l.mu.Unlock()
-	return os.RemoveAll(trash) == nil
+	return trash != "" && os.RemoveAll(trash) == nil
 }
 
 // serveExchangeFile sends an exchange file this worker wrote.
@@ -511,7 +556,7 @@ func (w *Worker) shuffleLocal(ctx context.Context, conn *duckdb.Conn, req *taskR
 	}
 	if !finish(files) {
 		_ = os.RemoveAll(dir)
-		return nil, unsupported("the exchange would exceed the worker's disk limit")
+		return nil, unsupported("the exchange was removed or would exceed the worker's disk limit")
 	}
 	return res, nil
 }

@@ -141,6 +141,11 @@ func testStore(t *testing.T, s Store) {
 			Start: now.Add(time.Second), End: now.Add(2 * time.Second), Outcome: OutcomeSucceeded, Rows: 5},
 	}
 	for _, r := range runs {
+		current, err := s.Job(ctx, r.Kind, r.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Generation = current.Generation
 		if err := s.WriteRun(ctx, r); err != nil {
 			t.Fatal(err)
 		}
@@ -805,4 +810,72 @@ func testGeneration(t *testing.T, store Store) {
 	if err != nil || now.Generation == old.Generation || now.LastRun != nil || now.State != StateStarted || now.Refresh != "" || !now.NextRun.Equal(due) {
 		t.Fatal(now, err)
 	}
+}
+
+func TestConcurrentRefreshSchedule(t *testing.T) {
+	stores(t, func(t *testing.T, store Store) {
+		ctx := t.Context()
+		j := Job{Kind: KindDynamicTable, Name: "public.d", State: StateStarted, Owner: "ana", Statement: "SELECT 1"}
+		if err := store.CreateJob(ctx, j, false); err != nil {
+			t.Fatal(err)
+		}
+		j, err := store.Job(ctx, j.Kind, j.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		down, hourly := j, j
+		down.Refresh = "DOWNSTREAM"
+		hourly.Refresh, hourly.Schedule, hourly.Timezone, hourly.NextRun = "1 hour", "1 hour", "UTC", Truncate(time.Now().Add(time.Hour))
+		var wg sync.WaitGroup
+		var results [2]error
+		for i, change := range []Job{down, hourly} {
+			wg.Go(func() { results[i] = store.SetRefreshSchedule(ctx, change) })
+		}
+		wg.Wait()
+		want := down
+		switch {
+		case results[0] == nil && errors.Is(results[1], ErrNotFound):
+		case results[1] == nil && errors.Is(results[0], ErrNotFound):
+			want = hourly
+		default:
+			t.Fatalf("expected one winner and one stale generation, got %v", results)
+		}
+		got, err := store.Job(ctx, j.Kind, j.Name)
+		if err != nil || got.Generation == j.Generation || got.Refresh != want.Refresh || got.Schedule != want.Schedule ||
+			got.Timezone != want.Timezone || !got.NextRun.Equal(want.NextRun) {
+			t.Fatalf("stored %+v, %v, winner %+v", got, err, want)
+		}
+	})
+}
+
+func TestLegacyRunStaysInHistory(t *testing.T) {
+	stores(t, func(t *testing.T, store Store) {
+		ctx := t.Context()
+		j := Job{Kind: KindTask, Name: "legacy", Owner: "ana", State: StateStarted, Statement: "SELECT 1"}
+		if err := store.CreateJob(ctx, j, false); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now()
+		run := Run{ID: audit.NewID(at), Kind: j.Kind, Name: j.Name, User: j.Owner, Trigger: TriggerManual,
+			Start: at, End: at, Outcome: OutcomeFailed, Error: "old owner error"}
+		if err := store.WriteRun(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DropJob(ctx, j.Kind, j.Name); err != nil {
+			t.Fatal(err)
+		}
+		j.Owner = "bob"
+		if err := store.CreateJob(ctx, j, false); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.Job(ctx, j.Kind, j.Name); err != nil || got.LastRun != nil {
+			t.Fatalf("replacement job: %+v, %v", got, err)
+		}
+		if jobs, err := store.Jobs(ctx, j.Kind); err != nil || len(jobs) != 1 || jobs[0].LastRun != nil {
+			t.Fatalf("replacement listing: %+v, %v", jobs, err)
+		}
+		if history, err := store.Runs(ctx, audit.Viewer{All: true}, audit.Page{}); err != nil || len(history) != 1 || history[0].Error != run.Error {
+			t.Fatalf("legacy history: %+v, %v", history, err)
+		}
+	})
 }

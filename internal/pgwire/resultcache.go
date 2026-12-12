@@ -509,8 +509,7 @@ func (s *Server) memoStatement(ctx context.Context, sess *session, user auth.Use
 				used = &audit.Resources{}
 				c.metrics.resultCached("unprepared")
 			}
-			s.metrics.query(start, err)
-			s.recordQuery(sess, queryRecord{text: q.Query, start: start, err: err, rows: tw.rows(), used: used,
+			s.recordResult(sess, tw, queryRecord{text: q.Query, start: start, err: err, used: used,
 				stmtType: duckdb.STATEMENT_TYPE_SELECT})
 			return pgError(err)
 		}

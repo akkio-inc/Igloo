@@ -188,9 +188,13 @@ compact large tables within `IGLOO_MAINTENANCE_MEMORY`:
   every partition field was skipped, and manifests were written and read
   without their partition values, with no error.
 
-- In `table/transaction.go`, snapshot expiration checks the age of each
-  candidate, including staged writes and snapshots detached by rollback.
-  Explicit snapshot removal for erasure remains independent of retention.
+- In `table/transaction.go`, each retained branch controls how far back
+  to keep its ancestors. A snapshot survives if any branch keeps it or a
+  retained tag points to it. Only snapshots outside all retained branches,
+  such as staged writes and snapshots detached by rollback, get the table
+  age limit as a fallback. `table/igloo_expiration_test.go` checks a branch
+  with a shorter limit than the table. Explicit snapshot removal for
+  erasure remains independent of retention.
   `table/snapshot_producers.go` has a formatting-only change to the
   indentation of the snapshot updates and requirements.
 
@@ -201,12 +205,22 @@ compact large tables within `IGLOO_MAINTENANCE_MEMORY`:
   mask releases its data reference. `table/delete_reader_test.go` covers
   null slots and integer widening.
 
-- `table/scanner.go` supplies `CanonicalFilePath` and `PositionDeleteMayMatch`
-  for both scan planning and Igloo's bounded rewrite reader. They recognize
-  storage aliases and keep ambiguous path ranges. `table/arrow_scanner.go`
-  streams position deletes by dictionary index and retains positions only
-  for planned targets, grouped by delete file. Scans and delete generation
-  in `table/transaction.go` apply only the files assigned to each task.
+- `table/scanner.go` resolves position deletes against literal paths in
+  the entire live snapshot, including files excluded by partition or
+  column filters. A task keeps any colliding keys when read on its own. For
+  example, S3 can store both `A.parquet` and `%41.parquet`. An exact path
+  selects only its own file. An alternate spelling that matches multiple
+  live files fails the read. Incremental refresh uses the same
+  `PositionDeletePaths` index. Workers receive colliding paths with their
+  tasks so splitting a scan cannot turn an ambiguous alias into a match.
+  `codec/file_scan_task.go` carries these keys in an optional Avro array
+  after the task, preserving the original encoding for unique paths.
+  `PositionDeleteMayMatch` keeps uncertain path ranges for both scan
+  planning and Igloo's bounded rewrite reader.
+  `table/arrow_scanner.go` streams position deletes by dictionary index
+  and retains positions only for planned targets, grouped by delete file.
+  Scans and delete generation in `table/transaction.go` apply only the
+  files assigned to each task.
   `table/snapshots.go` excludes deleted entries from live file checks so
   a reintroduced path can be added and compacted. Igloo's maintenance
   and file rewrite tests cover sequence numbers, aliases and peak memory.

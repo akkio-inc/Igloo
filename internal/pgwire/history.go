@@ -122,10 +122,49 @@ func (s *Server) runMemory(workers int, large bool) int64 {
 	return 0
 }
 
+// recordResult accounts for a run that may have handed its rows to a
+// limited portal. Other commands may change the session between fetches.
+// Capture the run now, but count it only when delivery ends.
+func (s *Server) recordResult(sess *session, w *tagWriter, r queryRecord) {
+	r.rows = w.rows()
+	a := s.prepareRecord(sess, r)
+	start := r.start
+	if p := limitedPortal(w); p != nil && p.OnDelivery(func(rows uint32, err error) {
+		if errors.Is(err, wire.ErrSuspendedHandlerClosed) {
+			// A client can close a portal after reading as much as it wants.
+			err = ErrStopRows
+		}
+		s.metrics.query(start, err)
+		if a.q != nil {
+			recordOutcome(a.q, err)
+			// Even a failed delivery knows how many rows made it through.
+			a.q.Rows = int64(rows)
+			a.q.Duration = time.Since(start)
+			s.submitRecord(a)
+		}
+	}) {
+		return
+	}
+	s.metrics.query(start, r.err)
+	s.submitRecord(a)
+}
+
 // recordQuery sends a statement to the history.
 func (s *Server) recordQuery(sess *session, r queryRecord) {
+	s.submitRecord(s.prepareRecord(sess, r))
+}
+
+func recordOutcome(q *audit.Query, err error) {
+	q.Outcome = queryOutcome(err)
+	if q.Outcome != audit.OutcomeOK {
+		q.SQLState = string(pgerror.GetCode(pgError(err)))
+		q.Rows = -1
+	}
+}
+
+func (s *Server) prepareRecord(sess *session, r queryRecord) analysis {
 	if s.audit == nil || sess == nil {
-		return
+		return analysis{}
 	}
 	// What its steps waited for the catalog lock since the session's last
 	// statement was recorded is this one's; a record held and recorded
@@ -135,7 +174,7 @@ func (s *Server) recordQuery(sess *session, r queryRecord) {
 	}
 	if sess.held != nil {
 		*sess.held = append(*sess.held, r)
-		return
+		return analysis{}
 	}
 	user := sess.currentUser()
 	q := audit.Query{
@@ -144,7 +183,6 @@ func (s *Server) recordQuery(sess *session, r queryRecord) {
 		Role:            string(user.Role),
 		Start:           r.start,
 		Duration:        time.Since(r.start),
-		Outcome:         queryOutcome(r.err),
 		Rows:            r.rows,
 		StatementType:   statementKind(r.text),
 		Text:            redactQuery(r.text),
@@ -171,10 +209,7 @@ func (s *Server) recordQuery(sess *session, r queryRecord) {
 		q.AI = &audit.AIUsage{Calls: sp.Calls, CacheHits: sp.CacheHits, InputTokens: sp.InputTokens, OutputTokens: sp.OutputTokens,
 			CostUSD: sp.CostUSD, Models: sp.Models}
 	}
-	if r.err != nil && q.Outcome != audit.OutcomeOK {
-		q.SQLState = string(pgerror.GetCode(pgError(r.err)))
-		q.Rows = -1
-	}
+	recordOutcome(&q, r.err)
 	q.Policies = r.policies
 	q.Job = sess.job
 	known := statementObjects{read: r.read, written: r.written, locations: r.locations}
@@ -185,16 +220,27 @@ func (s *Server) recordQuery(sess *session, r queryRecord) {
 		// statement reads.
 		known.read, readKnown = r.acc.read, user.Role == auth.RoleNone
 	}
+	a := analysis{q: &q, text: r.analyze, kind: r.stmtType, known: known, readKnown: readKnown}
 	if r.analyze != "" && !readKnown && q.Outcome == audit.OutcomeOK && s.analyzer != nil && s.catalogName() != "" &&
 		s.analyzer.worthwhile(r.stmtType, r.analyze) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		names, err := s.names(ctx, sess)
 		cancel()
-		if err == nil && s.analyzer.add(analysis{q: &q, text: r.analyze, kind: r.stmtType, names: names, known: known, readKnown: readKnown}) {
-			return
+		if err == nil {
+			a.names = names
 		}
 	}
-	s.finishRecord(&q, known.read, known.written, known.locations)
+	return a
+}
+
+func (s *Server) submitRecord(a analysis) {
+	if a.q == nil {
+		return
+	}
+	if a.q.Outcome == audit.OutcomeOK && a.names != nil && s.analyzer.add(a) {
+		return
+	}
+	s.finishRecord(a.q, a.known.read, a.known.written, a.known.locations)
 }
 
 // finishRecord writes q to the history with what it read and wrote, tells

@@ -477,3 +477,73 @@ func TestCancellationAndDeliveryHistory(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseWaitsForDeliveryHistory(t *testing.T) {
+	rc := newReceiver(t, false)
+	s := newTestService(t, Options{})
+	in := Integration{Name: "ops", Type: TypeWebhook, Enabled: true, URL: rc.URL}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	caller := make(chan error, 1)
+	go func() {
+		_, err := s.SendWithCallback(ctx, in, testMessage(), func(attempts int, err error) {
+			close(entered)
+			<-release
+			s.RecordDelivery(Record{ID: "late", Type: RecordCall, Start: time.Now(), Integration: in.Name}, attempts, err)
+		})
+		caller <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("callback never started")
+	}
+	cancel()
+	if err := <-caller; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	<-s.ctx.Done()
+	select {
+	case <-closed:
+		t.Fatal("Close returned before history was written")
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not finish after the callback")
+	}
+	records, err := s.Store().Records(t.Context(), audit.Viewer{All: true}, audit.Page{})
+	if err != nil || len(records) != 1 || records[0].State != StateTriggered {
+		t.Fatalf("history at Close: %+v, %v", records, err)
+	}
+}
+
+func TestCloseRacingQueueAdmission(t *testing.T) {
+	s := newTestService(t, Options{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	pause := sync.OnceFunc(func() { close(entered); <-release })
+	s.nowFunc = func() time.Time { pause(); return time.Now() }
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.Send(t.Context(), Integration{Name: "ops", Type: TypeWebhook, Enabled: true}, testMessage())
+		result <- err
+	}()
+	<-entered
+	s.Close()
+	close(release)
+	if err := <-result; err == nil || !strings.Contains(err.Error(), "shutting down") {
+		t.Fatalf("late admission: %v", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.outboxes) != 0 {
+		t.Fatal("an outbox was opened after Close")
+	}
+}

@@ -87,6 +87,7 @@ func withoutDeletes(tasks []table.FileScanTask) []table.FileScanTask {
 func applyPositions(ctx context.Context, fs iceio.IO, tasks []table.FileScanTask, recs func(yield func(arrow.RecordBatch, error) bool)) func(yield func(arrow.RecordBatch, error) bool) {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		mem := compute.GetAllocator(ctx)
+		resolve := table.NewPositionDeleteResolver(tasks)
 		i, at := 0, int64(0) // the file being read, and the position of its next row
 		var deleted []byte
 		release := func() {
@@ -101,7 +102,7 @@ func applyPositions(ctx context.Context, fs iceio.IO, tasks []table.FileScanTask
 			if i < len(tasks) && bitmapBytes(tasks[i]) > 0 {
 				deleted = mem.Allocate(int(bitmapBytes(tasks[i])))
 				clear(deleted)
-				return filePositions(ctx, fs, tasks[i], mem, deleted)
+				return filePositions(ctx, fs, tasks[i], resolve, mem, deleted)
 			}
 			return nil
 		}
@@ -189,21 +190,24 @@ func dropPositions(ctx context.Context, mem memory.Allocator, rec arrow.RecordBa
 }
 
 // filePositions marks positions in the current task's bitmap as they arrive.
-func filePositions(ctx context.Context, fs iceio.IO, task table.FileScanTask, mem memory.Allocator, deleted []byte) error {
+func filePositions(ctx context.Context, fs iceio.IO, task table.FileScanTask, resolve table.PositionDeleteResolver, mem memory.Allocator, deleted []byte) error {
 	path := task.File.FilePath()
-	want := table.CanonicalFilePath(path)
 	for _, d := range task.DeleteFiles {
-		if ref := d.ReferencedDataFile(); ref != nil && table.CanonicalFilePath(*ref) != want {
+		matches, err := resolve.MatchesReference(path, d.ReferencedDataFile())
+		if err != nil {
+			return err
+		}
+		if !matches {
 			continue
 		}
-		if err := deletePositions(ctx, fs, d.FilePath(), path, want, mem, task.File.Count(), deleted); err != nil {
+		if err := deletePositions(ctx, fs, d.FilePath(), path, resolve, mem, task.File.Count(), deleted); err != nil {
 			return fmt.Errorf("read the deletes %s: %w", d.FilePath(), err)
 		}
 	}
 	return nil
 }
 
-func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want string, mem memory.Allocator, rows int64, deleted []byte) error {
+func deletePositions(ctx context.Context, fs iceio.IO, deletes, path string, resolve table.PositionDeleteResolver, mem memory.Allocator, rows int64, deleted []byte) error {
 	f, err := fs.Open(deletes)
 	if err != nil {
 		return err
@@ -251,24 +255,39 @@ func deletePositions(ctx context.Context, fs iceio.IO, deletes, path, want strin
 		if paths.NullN() != 0 || pos.NullN() != 0 {
 			return fmt.Errorf("null path or position")
 		}
-		// Canonicalize once per dictionary entry, even for long paths
+		// Resolve once per dictionary entry, even for long paths
 		// repeated at every row of a large delete file.
 		dict, _ := paths.(*array.Dictionary)
 		var matches []bool
 		if dict != nil {
 			matches = make([]bool, dict.Dictionary().Len())
 			for j := range matches {
-				matches[j] = table.CanonicalFilePath(stringAt(dict.Dictionary(), j)) == want
+				target, err := resolve(stringAt(dict.Dictionary(), j))
+				if err != nil {
+					return err
+				}
+				matches[j] = target == path
 			}
 		}
 		for r := range pos.Len() {
-			if dict != nil && matches[dict.GetValueIndex(r)] || dict == nil && table.CanonicalFilePath(stringAt(paths, r)) == want {
-				v := pos.Value(r)
-				if v < 0 || v >= rows {
-					return fmt.Errorf("position %d outside file with %d rows", v, rows)
+			if dict != nil {
+				if !matches[dict.GetValueIndex(r)] {
+					continue
 				}
-				bitutil.SetBit(deleted, int(v))
+			} else {
+				target, err := resolve(stringAt(paths, r))
+				if err != nil {
+					return err
+				}
+				if target != path {
+					continue
+				}
 			}
+			v := pos.Value(r)
+			if v < 0 || v >= rows {
+				return fmt.Errorf("position %d outside file with %d rows", v, rows)
+			}
+			bitutil.SetBit(deleted, int(v))
 		}
 	}
 	return rr.Err()

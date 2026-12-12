@@ -192,8 +192,14 @@ func (s *Service) transport() *http.Transport {
 // Store is where integrations, who may use them and the alert history are.
 func (s *Service) Store() Store { return s.store }
 
-// Close ends every delivery under way, as Igloo stops; those waiting fail.
-func (s *Service) Close() { s.cancel() }
+// Close stops admission and waits for delivery callbacks to finish writing
+// history before the caller closes the store.
+func (s *Service) Close() {
+	s.mu.Lock()
+	s.cancel()
+	s.mu.Unlock()
+	s.pending.Wait()
+}
 
 // Guard is what decides which hosts may be reached.
 func (s *Service) Guard() *Guard { return s.guard }
@@ -330,19 +336,22 @@ func (s *Service) enqueue(ctx context.Context, in Integration, m Message, low bo
 		fail(fmt.Errorf("the notification integration %s is disabled", in.Name))
 		return
 	}
-	if s.ctx.Err() != nil {
-		fail(errors.New("Igloo is shutting down"))
-		return
-	}
-	if err := ctx.Err(); err != nil {
-		fail(err)
-		return
-	}
 	if m.Time.IsZero() {
 		m.Time = s.nowFunc()
 	}
 	d := delivery{queued: ctx, in: in, msg: capped(m), low: low, done: done}
 	s.mu.Lock()
+	// Close cancels under this same lock before it waits on pending.
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		fail(errors.New("Igloo is shutting down"))
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		fail(err)
+		return
+	}
 	q, ok := s.outboxes[in.Name]
 	if !ok {
 		q = make(chan delivery, queueSize)

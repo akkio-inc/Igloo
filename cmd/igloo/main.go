@@ -385,7 +385,7 @@ func serve() (result error) {
 		Metrics:    notify.NewMetrics(reg),
 		Log:        log,
 	})
-	defer notifier.Close()
+	defer notifier.Close() // Join delivery callbacks before notifyStore.Close runs.
 	eng.SetAlertHistory(notifyStore, pgwire.HistoryViewer)
 	jobs := tasks.NewScheduler(taskStore, tasks.Options{Retention: cfg.Audit.Retention, Ended: notifier.RunEnded, Log: log})
 	eng.SetJobHistory(taskStore, pgwire.HistoryViewer)
