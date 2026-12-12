@@ -2,6 +2,7 @@ package distributed
 
 import (
 	"context"
+	"fmt"
 	"testing"
 )
 
@@ -72,5 +73,18 @@ func TestDropOrders(t *testing.T) {
 	if !h.check(`SELECT * FROM (WITH g AS (SELECT l_returnflag, l_linestatus, count(*) AS n, sum(l_quantity) AS q FROM lineitem GROUP BY 1, 2)
 		SELECT * FROM g WHERE n > 1 ORDER BY q DESC) AS t0 WHERE t0.q > 0 ORDER BY t0.n DESC, t0.l_returnflag, t0.l_linestatus LIMIT 100`) {
 		t.Error("ran on one machine")
+	}
+}
+
+func TestPlannerDistinctOnOrder(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("numbers", "range(20)", 2)
+	h.exec("CREATE TEMP TABLE pairs AS SELECT * FROM (VALUES (1, 1), (1, 9)) t(k, v)")
+	for _, dir := range []string{"ASC", "DESC"} {
+		q := fmt.Sprintf(`SELECT sum(v) FROM (SELECT DISTINCT ON (k) k, v FROM pairs ORDER BY k, v %s) d
+			UNION ALL SELECT count(*) FROM numbers`, dir)
+		if !h.check(q) {
+			t.Errorf("did not distribute the other branch: %s", q)
+		}
 	}
 }

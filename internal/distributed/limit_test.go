@@ -3,6 +3,7 @@ package distributed
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -25,6 +26,9 @@ func TestAnyRows(t *testing.T) {
 	// One worker answers its tasks only after the statement could be done.
 	var slowed atomic.Int32
 	h.workers[2].beforeTask = func(rw http.ResponseWriter, r *http.Request) bool {
+		// Read the task first so the HTTP server observes cancellation
+		// while we wait, as it does when the worker executes a query.
+		_, _ = io.Copy(io.Discard, r.Body)
 		slowed.Add(1)
 		select {
 		case <-r.Context().Done():
@@ -81,7 +85,6 @@ func TestAnyRows(t *testing.T) {
 	}
 	// Auto mode: any rows of a scan stay on one machine, unless a filter
 	// keeps few of them.
-	h.workers[2].beforeTask = nil
 	ws := h.co.pool.known(ctx)
 	for q, want := range map[string]bool{
 		`SELECT l_orderkey, l_comment FROM lineitem WHERE l_quantity > 10 LIMIT 25`: false,
@@ -95,6 +98,34 @@ func TestAnyRows(t *testing.T) {
 		_, err = newPlanner(ctx, harnessEnv{h}, h.co.parser, h.co.aggregates(ctx, harnessEnv{h}), opts).plan(stmt)
 		if got := err == nil; got != want {
 			t.Errorf("%s: planned unforced %v (%v), want %v", q, got, err, want)
+		}
+	}
+}
+
+// OFFSET without LIMIT needs every worker's rows, even for OFFSET 0.
+func TestOffsetOnly(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("numbers", "range(200) AS t(id)", 4)
+	for _, order := range []string{"", " ORDER BY id"} {
+		for _, offset := range []int{0, 1, 10} {
+			q := fmt.Sprintf("SELECT id FROM numbers%s OFFSET %d", order, offset)
+			got, _, plan, _, err := h.run(t.Context(), q, ModeOn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 200-offset {
+				t.Fatalf("%s: got %d rows, want %d\n%s", q, len(got), 200-offset, plan.describe())
+			}
+			for i, row := range got {
+				if order != "" && row[0] != int64(offset+i) {
+					t.Fatalf("%s: row %d = %v", q, i, row)
+				}
+			}
+			for _, s := range plan.Stages {
+				if s.enough != 0 || hasModifier(s.fragment, "LIMIT_MODIFIER") {
+					t.Errorf("%s: worker cap %d, fragment %s", q, s.enough, s.SQL)
+				}
+			}
 		}
 	}
 }

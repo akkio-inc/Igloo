@@ -2,7 +2,14 @@
 
 package distributed
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
+
+func scratchLock(*os.File, bool) error {
+	return errors.New("scratch locks unavailable")
+}
 
 // noFollow is not needed here: workers keep no exchanges on their disks.
 const noFollow = 0

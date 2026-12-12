@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,7 +15,57 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 )
+
+// The pool's startup deadline must reach the drivers even while they're
+// still discovering the current worker count.
+func TestWorkerStartupCancellation(t *testing.T) {
+	for _, driver := range []string{"kubernetes", "ec2"} {
+		t.Run(driver, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancel()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+					t.Error("startup cancellation did not interrupt discovery")
+				}
+			}))
+			defer srv.Close()
+			var err error
+			switch driver {
+			case "kubernetes":
+				token := filepath.Join(t.TempDir(), "token")
+				if err := os.WriteFile(token, []byte("token"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				k := &Kubernetes{client: srv.Client(), base: srv.URL, tokenFile: token}
+				err = k.ScaleAtLeast(ctx, 1)
+			case "ec2":
+				e := &EC2{client: ec2.New(ec2.Options{
+					BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}, Region: "us-east-1",
+				}), ids: []string{"i-test"}}
+				err = e.StartUpTo(ctx, 1)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("discovery returned %v, want cancellation", err)
+			}
+		})
+	}
+	t.Run("command", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := (Command{StartCommand: "exit 0"}).Start(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled command returned %v", err)
+		}
+	})
+}
 
 // fakeScale is a Deployment's scale subresource as the Kubernetes API
 // serves it, with optimistic concurrency on its resource version.

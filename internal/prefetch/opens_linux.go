@@ -13,9 +13,9 @@ import (
 
 // openWatch tells which of the blocks the prefetcher wrote have been
 // opened since, from the kernel's file events (inotify) on the cache's
-// directory, which come whatever the file system does with access times:
-// cache_httpfs opens a block's file to read it. The prefetcher opens only
-// footer blocks itself, which it does not track.
+// directory, which come whatever the file system does with access times.
+// cache_httpfs opens a block's file to read it. The prefetcher parses
+// newly fetched footer blocks directly from their buffers.
 type openWatch struct {
 	f      *os.File
 	mu     sync.Mutex

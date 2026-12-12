@@ -126,3 +126,30 @@ func TestScalarJoinOverJoins(t *testing.T) {
 		}
 	}
 }
+
+func TestPlannerExistsProjection(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("orders", "range(4) AS t(id)", 2)
+	h.addTable("items", "range(2) AS t(order_id)", 2)
+	env := harnessEnv{h}
+	p := h.co.parser
+	pl := newPlanner(t.Context(), env, p, h.co.aggregates(t.Context(), env), planOptions{maxBroadcast: 1})
+	for _, item := range []string{"1", "i.order_id", "count(*)", "sum(i.order_id)", "unnest([]::INTEGER[])"} {
+		exists := "EXISTS (SELECT " + item + " FROM items i WHERE i.order_id = o.id)"
+		for _, cond := range []string{exists, "NOT " + exists, "EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id) OR " + exists} {
+			q := "SELECT o.id FROM orders o WHERE " + cond + " ORDER BY 1"
+			stmt, err := p.parse(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pl.semiJoins(stmt, nil); err != nil {
+				t.Fatal(err)
+			}
+			joined := str(child(stmt, "from_table")["type"]) == "JOIN"
+			if joined != (item == "1" || item == "i.order_id") {
+				t.Errorf("%s: converted to join = %v", q, joined)
+			}
+			checkPlannerRewrite(t, h, q, stmt)
+		}
+	}
+}

@@ -5,10 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,11 +164,21 @@ func TestCacheHTTPFSReadAheadUnderEviction(t *testing.T) {
 	local := testFile(t, 300000, 20000)
 	st, _ := os.Stat(local)
 	const etag = `"1234-5678"`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Last-Modified", st.ModTime().UTC().Format(http.TimeFormat))
 		http.ServeFile(w, r, local)
 	}))
+	if runtime.GOOS == "darwin" {
+		// Keep new connections below macOS's 16,384 ephemeral ports per
+		// 30s TIME_WAIT interval. Reads on open connections run at speed.
+		pace := time.Tick(3 * time.Millisecond)
+		srv.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+			<-pace
+			return ctx
+		}
+	}
+	srv.Start()
 	defer srv.Close()
 	const path = "s3://bucket/t/data/f.parquet"
 	// floor is above the disk's free space: cache_httpfs stores nothing and

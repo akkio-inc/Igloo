@@ -195,6 +195,7 @@ func TestDetermined(t *testing.T) {
 		{"t.b", []string{"b"}},
 		{"(a, b)", []string{"a", "b"}},
 		{"struct_pack(x := a, y := (b, c))", []string{"a", "b", "c"}},
+		{"struct_pack(x := CASE WHEN a < 0 THEN a END, y := b)", []string{"b"}},
 		{"CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN (a, b) END", []string{"a", "b"}},
 		{"CASE WHEN c > 0 THEN (a, b) WHEN c < 0 THEN (a, b) END", []string{"a", "b"}},
 		{"CASE WHEN c > 0 THEN (a, b) WHEN c < 0 THEN (b, a) END", nil},
@@ -205,6 +206,9 @@ func TestDetermined(t *testing.T) {
 		e, err := p.expr(tc.expr)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if str(e["class"]) == "CASE" && len(determinedAll(namedRows(e), sc)) != 0 {
+			t.Errorf("%s cannot fix the partition when it returns NULL", tc.expr)
 		}
 		var got []string
 		for _, ic := range determined(namedRows(e), sc) {
@@ -469,5 +473,20 @@ func TestExtensionAggregates(t *testing.T) {
 	p := h.planOf(q)
 	if final, _ := h.co.parser.print(p.final); strings.Contains(p.describe(), "rb_count_distinct") || !strings.Contains(final, "rb_count_distinct") {
 		t.Errorf("workers count rb_count_distinct(id, key):\n%s", p.describe())
+	}
+}
+
+func TestAggregateStructFields(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("pairs", "(VALUES (1,9), (9,1), (2,7)) t(x,y)", 2)
+	for _, q := range []string{
+		`SELECT sum(struct_extract(struct_pack(a := x, b := y), 'a')),
+			sum(struct_extract(struct_pack(b := x, a := y), 'a')) FROM pairs`,
+		`SELECT sum(struct_extract(struct_extract(struct_pack(s := struct_pack(a := x, b := y)), 's'), 'a')),
+			sum(struct_extract(struct_extract(struct_pack(s := struct_pack(b := x, a := y)), 's'), 'a')) FROM pairs`,
+	} {
+		if !h.check(q) {
+			t.Errorf("did not distribute %s", q)
+		}
 	}
 }

@@ -2,6 +2,7 @@ package activity
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -27,6 +28,30 @@ func TestTracker(t *testing.T) {
 	if running != 0 || idle < 20*time.Millisecond {
 		t.Fatalf("after end: running %d, idle %v", running, idle)
 	}
+}
+
+func TestSnapshotAtLastEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := New()
+		for range 1000 {
+			end := tr.Begin()
+			time.Sleep(time.Hour)
+			go end()
+			for {
+				n, idle := tr.Snapshot()
+				if n == 0 {
+					if idle != 0 {
+						t.Fatalf("just finished, idle for %v", idle)
+					}
+					break
+				}
+				if n != 1 || idle != time.Hour {
+					t.Fatalf("running %d, idle %v", n, idle)
+				}
+				synctest.Wait()
+			}
+		}
+	})
 }
 
 func TestNilTracker(t *testing.T) {

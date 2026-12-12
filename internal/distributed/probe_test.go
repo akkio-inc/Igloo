@@ -451,3 +451,80 @@ func (a *armOnMeasure) Handle(_ context.Context, r slog.Record) error {
 	}
 	return nil
 }
+
+// Stages reading the measured exchange have not started when the holder
+// fails. Recovery must see them before the second wave is launched.
+func TestProbeRepairBetweenWaves(t *testing.T) {
+	fastBeats(t, 50*time.Millisecond, 200*time.Millisecond, 5*time.Second)
+	h := localHarness(t, 3)
+	h.co.aggregation = aggGather
+	const q = "WITH aud AS (SELECT DISTINCT l_orderkey AS k FROM lineitem WHERE l_quantity=4) SELECT o.o_orderpriority,count(*) FROM orders o JOIN aud ON aud.k=o.o_orderkey GROUP BY 1 ORDER BY 1"
+	want, _, err := h.query(t.Context(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := mustPlan(t, h, q)
+	if len(plan.uncertain) != 1 || plan.replan == nil {
+		t.Fatal("missing probe")
+	}
+	plan.uncertain[0].small = true
+	repaired := make(chan struct{}, 1)
+	hook := func(r slog.Record) {
+		if strings.Contains(r.Message, "ran again only its tasks that readers still need") && attr(r, "found_by") == "its heartbeat" {
+			select {
+			case repaired <- struct{}{}:
+			default:
+			}
+		}
+	}
+	h.hook.Store(&hook)
+	observed := false
+	plan.replan = func(map[string]knownSize) (*Plan, error) {
+		// The measured relation may have just one final writer. Lose
+		// that worker, not one whose partials have already been consumed.
+		stage := slices.IndexFunc(plan.Stages, func(s *Stage) bool { return s.Out == plan.uncertain[0].out })
+		if stage < 0 {
+			t.Fatal("no measured producer")
+		}
+		prefix := fmt.Sprintf("s%d/", plan.Stages[stage].ID)
+		holder := slices.IndexFunc(h.workers, func(w *Worker) bool {
+			w.local.mu.Lock()
+			defer w.local.mu.Unlock()
+			for _, q := range w.local.queries {
+				for file := range q.files {
+					if strings.HasPrefix(file, prefix) {
+						return true
+					}
+				}
+			}
+			return false
+		})
+		if holder < 0 {
+			t.Fatal("no measured files")
+		}
+		h.stopWorker(holder)
+		select {
+		case <-repaired:
+			observed = true
+		case <-time.After(8 * time.Second):
+		}
+		return plan, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	ex, err := h.co.Execute(ctx, plan, h.settings(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ex.Close()
+	if !observed {
+		t.Fatal("holder repair missed pending readers")
+	}
+	got, _, err := h.query(ctx, ex.SQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg := compareRows(want, got, true); msg != "" {
+		t.Fatal(msg)
+	}
+}

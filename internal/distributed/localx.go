@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -96,6 +97,7 @@ type localExchanges struct {
 
 	mu      sync.Mutex
 	queries map[string]*localQuery
+	writing map[string]int // pins the directory while COPY runs
 	// reserved are the bytes tasks running expect to write or fetch, which
 	// the free space does not count yet; held are those of the written
 	// exchange files kept for running statements; fetched are those of files
@@ -127,7 +129,7 @@ func newLocalExchanges(dir string) (*localExchanges, error) {
 		return nil, err
 	}
 	return &localExchanges{root: filepath.Clean(dir), real: real, dirRoot: root, free: freeSpace, now: time.Now,
-		queries: map[string]*localQuery{}, serving: make(chan struct{}, maxServing)}, nil
+		queries: map[string]*localQuery{}, writing: map[string]int{}, serving: make(chan struct{}, maxServing)}, nil
 }
 
 // reserveWait reserves n bytes of the disk for a task to fetch, as reserve
@@ -144,7 +146,7 @@ func (l *localExchanges) reserveWait(ctx context.Context, n int64) (release func
 		free, err := l.free(l.root)
 		l.mu.Lock()
 		none := l.reserved == 0 && l.fetched == 0
-		over := l.limit > 0 && n+l.held > l.limit
+		over := l.limit > 0 && n > l.limit-l.held
 		avail := free + l.fetched
 		l.mu.Unlock()
 		if err != nil || none || over || n > avail/localShare {
@@ -163,21 +165,40 @@ func (l *localExchanges) reserveWait(ctx context.Context, n int64) (release func
 // they fit localShare of its free space with what other tasks reserved, and
 // returns what releases them once the free space counts the files.
 func (l *localExchanges) reserve(n int64) (release func(), ok bool) {
+	finish, ok := l.reserveFor("", n)
+	return func() { finish(nil) }, ok
+}
+
+// reserveFor pins a writer's directory until COPY ends. Its completion
+// replaces the estimate with actual sizes under the same lock. Passing
+// nil just releases the reservation, as for a fetch or failed write.
+func (l *localExchanges) reserveFor(qid string, n int64) (func(map[string]int64) bool, bool) {
 	free, err := l.free(l.root)
-	n = max(n, 0)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err != nil || n+l.reserved > free/localShare || l.limit > 0 && n+l.reserved+l.held+l.fetched > l.limit {
-		return func() {}, false
+	if err != nil || n < 0 || n > free/localShare-l.reserved || l.limit > 0 && n > l.limit-l.reserved-l.held-l.fetched {
+		return func(map[string]int64) bool { return false }, false
 	}
 	l.reserved += n
+	if qid != "" {
+		l.writing[qid]++
+	}
 	var once sync.Once
-	return func() {
+	var accepted bool
+	return func(files map[string]int64) bool {
 		once.Do(func() {
 			l.mu.Lock()
+			defer l.mu.Unlock()
 			l.reserved -= n
-			l.mu.Unlock()
+			if qid != "" {
+				l.writing[qid]--
+				if l.writing[qid] == 0 {
+					delete(l.writing, qid)
+				}
+			}
+			accepted = files == nil || l.registerLocked(qid, files)
 		})
+		return accepted
 	}, true
 }
 
@@ -191,20 +212,30 @@ func (l *localExchanges) dir(local string) (qid, dir string, err error) {
 	return qid, filepath.Join(l.root, qid, filepath.FromSlash(rest)), nil
 }
 
-// register records files a task wrote under root/{qid}, by name and size.
-func (l *localExchanges) register(qid string, files map[string]int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// registerLocked charges the actual sizes or publishes nothing.
+func (l *localExchanges) registerLocked(qid string, files map[string]int64) bool {
 	q := l.queries[qid]
 	if q == nil {
 		q = &localQuery{files: map[string]int64{}}
-		l.queries[qid] = q
 	}
+	held := l.held
 	for name, size := range files {
-		l.held += size - q.files[name]
+		held -= q.files[name]
+		if size < 0 || size > math.MaxInt64-held {
+			return false
+		}
+		held += size
+	}
+	if l.limit > 0 && held > l.limit-l.reserved-l.fetched {
+		return false
+	}
+	l.held = held
+	l.queries[qid] = q
+	for name, size := range files {
 		q.files[name] = size
 	}
 	q.used = l.now()
+	return true
 }
 
 // drop forgets statement qid's files, as removed. l.mu must be held.
@@ -301,36 +332,49 @@ func (l *localExchanges) remove(qid string) error {
 // without removing them, and the directories of tasks that failed before
 // they listed theirs, as old.
 func (l *localExchanges) sweep(now time.Time) []string {
-	l.mu.Lock()
-	var stale []string
-	for qid, q := range l.queries {
-		if now.Sub(q.used) >= staleExchanges {
-			stale = append(stale, qid)
-		}
-	}
-	held := map[string]bool{}
-	for qid := range l.queries {
-		held[qid] = true
-	}
-	l.mu.Unlock()
-	if entries, err := os.ReadDir(l.root); err == nil {
-		for _, e := range entries {
-			info, err := e.Info()
-			if err == nil && !held[e.Name()] && now.Sub(info.ModTime()) >= staleExchanges {
-				stale = append(stale, e.Name())
-			}
-		}
-	}
 	var removed []string
-	for _, qid := range stale {
+	entries, _ := os.ReadDir(l.root)
+	for _, entry := range entries {
+		qid := entry.Name()
 		l.mu.Lock()
-		l.drop(qid)
+		q := l.queries[qid]
+		var used time.Time
+		if q != nil {
+			used = q.used
+		}
 		l.mu.Unlock()
-		if err := os.RemoveAll(filepath.Join(l.root, filepath.Base(qid))); err == nil {
+		if now.Sub(used) < staleExchanges {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || q == nil && now.Sub(info.ModTime()) < staleExchanges {
+			continue
+		}
+		if l.sweepOne(qid, q, used, info) {
 			removed = append(removed, qid)
 		}
 	}
 	return removed
+}
+
+// sweepOne rechecks the exact entry observed before filesystem inspection.
+// Rename under the lock so a later registration owns a different directory.
+func (l *localExchanges) sweepOne(qid string, q *localQuery, used time.Time, info os.FileInfo) bool {
+	path := filepath.Join(l.root, qid)
+	trash := filepath.Join(l.root, ".removed-"+newID())
+	l.mu.Lock()
+	if l.writing[qid] != 0 || l.queries[qid] != q || q != nil && q.used != used {
+		l.mu.Unlock()
+		return false
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || os.Rename(path, trash) != nil {
+		l.mu.Unlock()
+		return false
+	}
+	l.drop(qid)
+	l.mu.Unlock()
+	return os.RemoveAll(trash) == nil
 }
 
 // serveExchangeFile sends an exchange file this worker wrote.
@@ -422,8 +466,11 @@ func (w *Worker) shuffleLocal(ctx context.Context, conn *duckdb.Conn, req *taskR
 		return nil, err
 	}
 	// Room for its files, and for the copies of them its readers fetch.
-	release, ok := w.local.reserve(2 * req.Expect)
-	defer release()
+	if req.Expect < 0 || req.Expect > math.MaxInt64/2 {
+		return nil, fmt.Errorf("invalid exchange size estimate %d", req.Expect)
+	}
+	finish, ok := w.local.reserveFor(qid, 2*req.Expect)
+	defer finish(nil)
 	if !ok {
 		// A warning at most once a minute, and the rest at debug level: on a
 		// disk short of room, a line for each task held the tasks up behind
@@ -462,7 +509,10 @@ func (w *Worker) shuffleLocal(ctx context.Context, conn *duckdb.Conn, req *taskR
 		files[name] = info.Size()
 		res.Files[i].Path, res.Files[i].Size = qid+"/"+name, info.Size()
 	}
-	w.local.register(qid, files)
+	if !finish(files) {
+		_ = os.RemoveAll(dir)
+		return nil, unsupported("the exchange would exceed the worker's disk limit")
+	}
 	return res, nil
 }
 

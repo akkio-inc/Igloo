@@ -415,6 +415,11 @@ func (w *Worker) writeFiles(ctx context.Context, conn *duckdb.Conn, req *taskReq
 		if !rok || !sok {
 			return nil, fmt.Errorf("unexpected statistics of file %s", f)
 		}
+		// COPY may create an empty file for empty input. It stays in the
+		// attempt directory for cleanup and is never offered for commit.
+		if rows == 0 {
+			continue
+		}
 		out.Files = append(out.Files, shuffleFile{Path: f, Rows: rows, Size: size})
 		out.Rows += rows
 	}
@@ -476,10 +481,13 @@ func (w *Worker) writeSecret(ctx context.Context, conn *duckdb.Conn, wr *writeRe
 // its directory, dir, plainly, and together the rows it says. A worker that
 // says otherwise is not believed about anything.
 func checkWritten(dir string, files []shuffleFile, rows int64) error {
+	if rows < 0 {
+		return fmt.Errorf("%w: negative task row count", ErrWriteRefused)
+	}
 	var listed int64
 	seen := make(map[string]bool, len(files))
 	for _, f := range files {
-		if !UnderDir(f.Path, dir) || !strings.HasSuffix(f.Path, ".parquet") || f.Rows < 0 || f.Size < 0 || seen[f.Path] {
+		if !UnderDir(f.Path, dir) || !strings.HasSuffix(f.Path, ".parquet") || f.Rows <= 0 || f.Rows > rows-listed || f.Size < 0 || seen[f.Path] {
 			return fmt.Errorf("%w: %s, for a task asked to write under %s", ErrWriteRefused, f.Path, dir)
 		}
 		seen[f.Path] = true
@@ -553,6 +561,24 @@ func (ex *Execution) ErasedNow(ctx context.Context) (bool, error) {
 		}
 	}
 	return ex.ErasedSince(), nil
+}
+
+// ErrErasedBeforeCommit means the prepared files must be discarded and
+// the statement must read its inputs again.
+var ErrErasedBeforeCommit = errors.New("an erasure deleted files after the statement began")
+
+// CheckCommit is the gate for each publication attempt, including retries.
+// Validate immutable file footers once, then call this immediately before
+// every append or replacement, even if the validated file list is empty.
+func (ex *Execution) CheckCommit(ctx context.Context) error {
+	erased, err := ex.ErasedNow(ctx)
+	if err != nil {
+		return fmt.Errorf("read the latest deletion of erasure requests: %w", err)
+	}
+	if erased {
+		return ErrErasedBeforeCommit
+	}
+	return nil
 }
 
 // workersMayWrite says workers may be asked to write tables' files.

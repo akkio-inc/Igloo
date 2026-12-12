@@ -200,12 +200,13 @@ type Coordinator struct {
 	// aggs are the aggregate functions statements may call: the parser's,
 	// and once a session has listed them, its extensions' (see
 	// aggregates), under aggsMu.
-	aggsMu     sync.Mutex
-	aggs       map[string]bool
-	aggsListed bool
-	dir        string
-	log        *slog.Logger
-	stop       context.CancelFunc
+	aggsMu         sync.Mutex
+	aggs           map[string]bool
+	aggsListed     bool
+	dir            string
+	releaseScratch func() error
+	log            *slog.Logger
+	stop           context.CancelFunc
 	// background are the pool's checks and the sweeps, until stop.
 	background sync.WaitGroup
 	// history is what statements took before, for auto mode (see choose).
@@ -275,17 +276,15 @@ func NewCoordinator(opts Options, log *slog.Logger) (*Coordinator, error) {
 	if err := rows.Close(); err != nil {
 		return nil, errors.Join(err, p.close())
 	}
-	dir := filepath.Join(opts.TempDir, "igloo-distributed")
-	// Partial results of statements that were running when Igloo stopped.
-	_ = os.RemoveAll(dir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir, releaseScratch, err := claimScratch(filepath.Join(opts.TempDir, "igloo-distributed"))
+	if err != nil {
 		return nil, errors.Join(fmt.Errorf("create directory for partial results: %w", err), p.close())
 	}
 	log = log.With("component", "distributed")
 	ctx, stop := context.WithCancel(context.Background())
 	removeCtx, cancelRemovals := context.WithCancel(context.Background())
 	co := &Coordinator{
-		opts: opts, parser: p, aggs: aggs, dir: dir, log: log, stop: stop,
+		opts: opts, parser: p, aggs: aggs, dir: dir, releaseScratch: releaseScratch, log: log, stop: stop,
 		pool: newPool(opts.Pool, t, opts.Version, opts.Metrics, log), history: newHistory(), outcomes: &outcomes{byKey: map[string]outcome{}},
 		running: map[string]bool{}, heartbeat: heartbeatEvery, removeCtx: removeCtx, cancelRemovals: cancelRemovals,
 		learned: newLearned(), plans: newRecentPlans(),
@@ -325,7 +324,7 @@ func (co *Coordinator) Close() error {
 		<-removed
 	}
 	co.cancelRemovals()
-	return co.parser.close()
+	return errors.Join(co.parser.close(), co.releaseScratch())
 }
 
 // Table returns a catalog table as recently loaded (see Source.Table), its
@@ -1106,9 +1105,12 @@ func (co *Coordinator) Execute(ctx context.Context, plan *Plan, settings []Setti
 	var ws []*worker
 	if plan.mayStart {
 		if plan.force && p == co.pool {
-			want = max(want, co.opts.Pool.MaxWorkers, len(p.ready(ctx)))
+			want = max(want, co.opts.Pool.MaxWorkers)
 		}
 		ws, err = p.ensure(ctx, want, true)
+		if plan.force && p == co.pool {
+			want = max(want, len(ws))
+		}
 	} else {
 		ws = p.ready(ctx)
 	}
@@ -1195,7 +1197,7 @@ func (co *Coordinator) Execute(ctx context.Context, plan *Plan, settings []Setti
 				releaseLocal()
 				co.removeLater(id, r.roots...)
 				if local {
-					co.removeLocalLater(id, r.ws)
+					co.removeLocalLater(id, r.workers())
 				}
 			})
 			return r
@@ -1290,7 +1292,7 @@ func (co *Coordinator) Execute(ctx context.Context, plan *Plan, settings []Setti
 			}
 			replaced := false
 			rewrite(final, func(n node) (node, bool) {
-				if str(n["type"]) == "BASE_TABLE" && str(n["table_name"]) == s.placeholder {
+				if isStageRef(n) && str(n["table_name"]) == s.placeholder {
 					replaced = true
 					return clone(ref).(node), true
 				}
@@ -1600,6 +1602,8 @@ func (co *Coordinator) dispatch(ctx context.Context, task *taskRequest, ws []*wo
 			co.opts.Metrics.task("ok")
 			if t.Write != nil {
 				head.attempt = t.Write.Dir
+			} else if t.Shuffle != "" {
+				head.shuffleAttempt = "a" + attempt
 			}
 			return w, head, nil
 		}
@@ -1738,8 +1742,10 @@ func readHeadLine(br *bufio.Reader) ([]byte, error) {
 	}
 }
 
-// fetchTask is fetch without the watch.
+// fetchTask monitors response progress independently of worker health.
 func (co *Coordinator) fetchTask(ctx context.Context, w *worker, body []byte, path string, sp *spool) (*taskResult, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+w.addr+tasksPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -1750,13 +1756,22 @@ func (co *Coordinator) fetchTask(ctx context.Context, w *worker, body []byte, pa
 		return nil, &transportError{err}
 	}
 	defer resp.Body.Close() //nolint:errcheck
-	br := bufio.NewReaderSize(resp.Body, 1<<16)
+	// Execution can take arbitrarily long. Once headers arrive the
+	// worker has finished computing and must keep sending bytes.
+	timeout := stallTimeout
+	stall := time.AfterFunc(timeout, cancel)
+	defer stall.Stop()
+	stream := &bodyReader{r: resp.Body, progress: func() { stall.Reset(timeout) }}
+	br := bufio.NewReaderSize(stream, 1<<16)
 	if resp.StatusCode >= 500 {
 		return nil, &transportError{fmt.Errorf("worker answered %s", resp.Status)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		var res taskResult
 		if err := json.NewDecoder(io.LimitReader(br, 1<<20)).Decode(&res); err != nil || res.Error == nil {
+			if stream.err != nil {
+				return nil, &transportError{stream.err}
+			}
 			return nil, fmt.Errorf("worker answered %s", resp.Status)
 		}
 		if res.Error.Unsupported {
@@ -1803,9 +1818,14 @@ func (co *Coordinator) fetchTask(ctx context.Context, w *worker, body []byte, pa
 	if err != nil {
 		return nil, &transportError{fmt.Errorf("read result header: %w", err)}
 	}
-	var head taskResult
+	// A missing or null total must never look like a successful empty
+	// write. Unmarshal leaves the sentinel unchanged in both cases.
+	head := taskResult{Rows: -1}
 	if err := json.Unmarshal(line, &head); err != nil {
 		return nil, fmt.Errorf("read result header: %w", err)
+	}
+	if head.Rows < 0 || head.Error != nil {
+		return nil, errors.New("invalid task result header")
 	}
 	if path == "" {
 		// A shuffle task's rows are in object storage.
@@ -1819,6 +1839,16 @@ func (co *Coordinator) fetchTask(ctx context.Context, w *worker, body []byte, pa
 	n, err := io.Copy(f, src)
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if err != nil {
+		// The next attempt replaces this destination. Release only this
+		// copy's reservation, and only after removing the partial file.
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return nil, errors.Join(err, removeErr)
+		}
+		if sp != nil {
+			sp.used.Add(-src.charged)
+		}
 	}
 	switch {
 	case err == nil:
@@ -1892,9 +1922,10 @@ func (co *Coordinator) spoolLimit() int64 {
 // error that sends the statement back to the coordinator, once the spool
 // is full. err is the error reading from the worker, if any.
 type spoolReader struct {
-	r   io.Reader
-	sp  *spool
-	err error
+	r       io.Reader
+	sp      *spool
+	charged int64
+	err     error
 }
 
 func (s *spoolReader) Read(p []byte) (int, error) {
@@ -1902,6 +1933,7 @@ func (s *spoolReader) Read(p []byte) (int, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		s.err = err
 	}
+	s.charged += int64(n)
 	if s.sp != nil && s.sp.used.Add(int64(n)) > s.sp.limit {
 		return n, unsupported("its partial results would take more than %d MiB of the coordinator's disk", s.sp.limit>>20)
 	}
@@ -1930,7 +1962,7 @@ func (co *Coordinator) partials(r *jobResult) (node, error) {
 		}
 		from = "read_parquet([" + strings.Join(files, ", ") + "])"
 	}
-	n, err := co.parser.parse("SELECT * FROM (SELECT " + strings.Join(cols, ", ") + " FROM " + from + ") AS __igloo_p")
+	n, err := co.parser.parse("SELECT * FROM (SELECT " + strings.Join(cols, ", ") + " FROM " + from + ") AS " + partialsAlias)
 	if err != nil {
 		return nil, err
 	}

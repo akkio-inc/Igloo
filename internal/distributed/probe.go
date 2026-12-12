@@ -469,6 +469,8 @@ func (co *Coordinator) runProbing(ctx context.Context, plan *Plan, run *executio
 	defer cancel()
 	decided := make(chan struct{})
 	finished := make(chan error, 1)
+	run.prepare(runCtx, plan.Stages)
+	defer run.stopWatching()
 	if speculate {
 		// What reads the relations, but for what writes them, waits to
 		// know which plan runs.
@@ -480,7 +482,7 @@ func (co *Coordinator) runProbing(ctx context.Context, plan *Plan, run *executio
 		}
 		wait := run.start(runCtx, plan.Stages)
 		go func() { finished <- wait() }()
-	} else if err := run.run(ctx, first); err != nil {
+	} else if err := run.start(runCtx, first)(); err != nil {
 		return run, plan, err
 	}
 	sizes := map[string]knownSize{}
@@ -499,7 +501,9 @@ func (co *Coordinator) runProbing(ctx context.Context, plan *Plan, run *executio
 			// Failed before the relation was written, or done.
 			return run, plan, err
 		}
+		x.mu.Lock()
 		sizes[u.key] = knownSize{bytes: x.bytes, rows: x.rows}
+		x.mu.Unlock()
 	}
 	next, err := plan.replan(sizes)
 	if err != nil || sameStages(next, plan) {
@@ -515,7 +519,7 @@ func (co *Coordinator) runProbing(ctx context.Context, plan *Plan, run *executio
 		as := *plan
 		as.uncertain = nil
 		if !speculate {
-			return run, &as, run.run(ctx, stagesExcept(plan.Stages, first))
+			return run, &as, run.start(runCtx, stagesExcept(plan.Stages, first))()
 		}
 		close(decided)
 		return run, &as, <-finished
@@ -529,6 +533,7 @@ func (co *Coordinator) runProbing(ctx context.Context, plan *Plan, run *executio
 			return run, plan, ctx.Err()
 		}
 	}
+	run.stopWatching()
 	// The tables only the new plan reads, at their current snapshots, now
 	// that no stage of the first reads the list of them.
 	if err := load(next.Stages); err != nil {

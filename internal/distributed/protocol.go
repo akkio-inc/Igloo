@@ -114,7 +114,9 @@ type purgeRequest struct {
 
 // retireRequest retires a worker, or with Retire false takes it back.
 type retireRequest struct {
-	Retire bool `json:"retire"`
+	Retire     bool   `json:"retire"`
+	Boot       string `json:"boot,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // setting is a session setting the fragment runs with.
@@ -208,6 +210,9 @@ type taskResult struct {
 	// attempt is the directory the attempt that answered was given to
 	// write under, as the coordinator knows it (see checkWritten).
 	attempt string
+	// shuffleAttempt names the winning attempt under both shuffle roots.
+	// Only dispatch sets it, never the worker.
+	shuffleAttempt string
 }
 
 // shuffleFile is a file of rows a shuffle task wrote for one partition.
@@ -316,6 +321,9 @@ type workerStatus struct {
 	// stopped (see pool.shrink).
 	Instance string `json:"instance,omitempty"`
 	Retiring bool   `json:"retiring,omitempty"`
+	// Generation changes with each admitted task in this boot.
+	Generation uint64 `json:"generation,omitempty"`
+	Exchanges  int    `json:"exchanges,omitempty"`
 	// Boot is random to each run of the worker.
 	Boot        string  `json:"boot,omitempty"`
 	Running     int     `json:"running"`

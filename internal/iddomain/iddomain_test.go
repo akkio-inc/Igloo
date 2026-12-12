@@ -3,6 +3,7 @@ package iddomain
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -97,13 +98,38 @@ func testStore(t *testing.T, s Store) {
 	if err := s.Update(ctx, func(c *Catalog) error { return c.DropDomain("people") }); !errors.Is(err, ErrInUse) {
 		t.Errorf("drop in use: %v", err)
 	}
+	// An UNSET planned against snap races an index committed after it.
+	x := BitmapIndex{Name: "by_person", Schema: "S", Table: "T", Column: "PERSON_ID"}
+	if err := s.Update(ctx, func(c *Catalog) error { return c.AddIndex(x) }); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Update(ctx, func(c *Catalog) error {
+		if c.RemoveMember(m.Schema, m.Table, m.Column) {
+			return errors.New("removed a member with a dependent bitmap index")
+		}
+		return c.RemoveMemberChecked(m.Schema, m.Table, m.Column)
+	}); !errors.Is(err, ErrInUse) {
+		t.Fatalf("unset a newly indexed member: %v", err)
+	}
+	after, err := s.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Version != snap.Version+1 || after.MemberOf(m.Schema, m.Table, m.Column) == nil || after.Index(x.Name) == nil {
+		t.Fatalf("failed removal changed the catalog: %+v", after)
+	}
+	if err := s.Update(ctx, func(c *Catalog) error {
+		c.DropIndex(x.Name)
 		if !c.RemoveMember("s", "t", "person_id") {
 			return errors.New("not a member")
 		}
 		return c.DropDomain("people")
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// If UNSET wins instead, an index cannot be added afterwards.
+	if err := s.Update(ctx, func(c *Catalog) error { return c.AddIndex(x) }); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("add index after unset: %v", err)
 	}
 	if err := s.Update(ctx, func(c *Catalog) error { return c.DropDomain("people") }); !errors.Is(err, ErrNotFound) {
 		t.Errorf("drop again: %v", err)
@@ -153,6 +179,12 @@ func testStore(t *testing.T, s Store) {
 	}
 	if _, err := s.Allocate(ctx, "people", 1, 0); !errors.Is(err, ErrInvalid) {
 		t.Errorf("zero ids: %v", err)
+	}
+	if _, err := s.Allocate(ctx, "people", 1, math.MaxInt64); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("overflowing allocation: %v", err)
+	}
+	if next, gen, err := s.Next(ctx, "people"); err != nil || next != at || gen != 1 {
+		t.Fatalf("counter after refused allocation: %d, %d, %v; want %d, 1", next, gen, err, at)
 	}
 
 	// The last ids below 2^32, and none after them.
@@ -215,6 +247,8 @@ func testStore(t *testing.T, s Store) {
 	}
 	unlock()
 
+	t.Run("LeaseOwnership", func(t *testing.T) { testLeaseOwnership(t, s) })
+
 	// Erasures, counted by domain.
 	if n, err := s.Erased(ctx, "people"); err != nil || n != 0 {
 		t.Errorf("erasures at first: %d, %v", n, err)
@@ -229,6 +263,59 @@ func testStore(t *testing.T, s Store) {
 	}
 	if n, err := s.Erased(ctx, "other"); err != nil || n != 0 {
 		t.Errorf("another domain's erasures: %d, %v", n, err)
+	}
+}
+
+func testLeaseOwnership(t *testing.T, s Store) {
+	ctx := t.Context()
+	acquire := func(holder string, ttl time.Duration) *Lease {
+		t.Helper()
+		l, err := AcquireLease(ctx, s, "people", holder, ttl, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	lost := func(l *Lease) {
+		t.Helper()
+		if err := l.Renew(ctx); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("stale token %d renewed: %v", l.Token(), err)
+		}
+	}
+
+	a := acquire("a", 10*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	lost(a) // even before a successor takes the expired lease
+	b := acquire("b", time.Minute)
+	b.Release()
+	lost(a) // a missed b's entire assignment
+	lost(b)
+
+	again := acquire("a", time.Minute)
+	defer again.Release()
+	if a.Token() <= 0 || a.Token() >= b.Token() || b.Token() >= again.Token() {
+		t.Fatalf("tokens did not increase: %d, %d, %d", a.Token(), b.Token(), again.Token())
+	}
+	lost(a) // also reject a stale token with the same holder
+	a.Release()
+	if _, err := AcquireLease(ctx, s, "people", "a", time.Minute, 0); !errors.Is(err, ErrBusy) {
+		t.Fatalf("reacquired a live token by holder: %v", err)
+	}
+	if _, err := s.Lock(ctx, "people", "a", time.Minute, 0); !errors.Is(err, ErrBusy) {
+		t.Fatalf("legacy Lock took a token lease by holder: %v", err)
+	}
+	if err := again.Renew(ctx); err != nil {
+		t.Fatalf("renew current token after stale release: %v", err)
+	}
+}
+
+func TestAllocateInvalidCounter(t *testing.T) {
+	for _, next := range []int64{-1, MaxIDs + 1} {
+		s := NewMemoryStore()
+		s.counters["people"] = counter{generation: 1, next: next}
+		if _, err := s.Allocate(t.Context(), "people", 1, 1); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("next id %d: %v", next, err)
+		}
 	}
 }
 

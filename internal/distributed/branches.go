@@ -115,7 +115,7 @@ func (b *brancher) filters(sel node, scope cteScope) {
 			case "FUNCTION":
 				// Evaluated here, on constants, it must say what it says there.
 				name := strings.ToLower(str(n["function_name"]))
-				if _, t := timeFunctions[name]; t || volatileFunctions[name] {
+				if _, t := timeFunctions[name]; t || volatileFunctions[name] || sessionFunctions[name] {
 					one = false
 				}
 			}
@@ -159,7 +159,17 @@ func (b *brancher) restrict(q node, c filtered, pred node, scope cteScope) bool 
 	switch str(q["type"]) {
 	case "SET_OPERATION_NODE":
 		branches := unionBranches(q, str(q["setop_type"]), q["setop_all"])
-		if branches == nil || c.at < 0 {
+		if branches == nil || c.at < 0 || len(c.path) != 0 {
+			return false
+		}
+		// The predicate sees the bound UNION column, not a branch's
+		// original constant. Carry that conversion down with the predicate.
+		// A nested field would need the enclosing struct's conversion.
+		cols, err := b.pl.describe(q, scope)
+		if err != nil || c.at >= len(cols) {
+			return false
+		}
+		if pred = b.typedFilter(pred, cols[c.at].Type); pred == nil {
 			return false
 		}
 		keep := make([]bool, len(branches))
@@ -173,7 +183,7 @@ func (b *brancher) restrict(q node, c filtered, pred node, scope cteScope) bool 
 		if kept == 0 {
 			return true
 		}
-		if kept < len(branches) && b.rebuild(q, branches, keep, scope) {
+		if kept < len(branches) && b.rebuild(q, branches, keep, cols) {
 			b.dropped += len(branches) - kept
 		}
 		return false
@@ -283,8 +293,19 @@ func (b *brancher) arms(sel, item node, path []string, pred node) bool {
 		values = append(values, child(c.(node), "then_expr"))
 	}
 	values = append(values, child(item, "else_expr"))
-	keep := make([]bool, len(values))
-	kept := 0
+	yes, err := b.pl.p.expr("true")
+	if err != nil {
+		return false
+	}
+	no, err := b.pl.p.expr("false")
+	if err != nil {
+		return false
+	}
+	// Bind all arms together so each value gets the CASE's common type
+	// before any outer conversion. For example, an integer arm of a DOUBLE
+	// CASE becomes '1.0', not '1', in a union with text.
+	probe := bare(item)
+	arms := list(probe, "case_checks")
 	for i, v := range values {
 		// Kinds, each arm a constant: a CASE of any other value, such as a
 		// masking policy's, stays as it is.
@@ -292,7 +313,30 @@ func (b *brancher) arms(sel, item node, path []string, pred node) bool {
 		if f == nil || !constant(f) {
 			return false
 		}
-		k, known := b.holds(pred, f)
+		values[i] = bare(f)
+		if i < len(arms) {
+			arms[i].(node)["when_expr"] = no
+			arms[i].(node)["then_expr"] = values[i]
+		} else {
+			probe["else_expr"] = values[i]
+		}
+	}
+	selType, err := b.pl.p.template("SELECT 1")
+	if err != nil {
+		return false
+	}
+	selType["select_list"] = []any{probe}
+	cols, err := b.pl.describe(selType, nil)
+	if err != nil || len(cols) != 1 {
+		return false
+	}
+	if pred = b.typedFilter(pred, cols[0].Type); pred == nil {
+		return false
+	}
+	keep := make([]bool, len(values))
+	kept := 0
+	for i, v := range values {
+		k, known := b.holds(pred, v)
 		if keep[i] = !known || k; keep[i] {
 			kept++
 		}
@@ -301,14 +345,6 @@ func (b *brancher) arms(sel, item node, path []string, pred node) bool {
 	case 0:
 		return true
 	case len(values):
-		return false
-	}
-	yes, err := b.pl.p.expr("true")
-	if err != nil {
-		return false
-	}
-	no, err := b.pl.p.expr("false")
-	if err != nil {
 		return false
 	}
 	cond := clone(item).(node)
@@ -460,13 +496,10 @@ func (b *brancher) source(sel node, ref node, scope cteScope) (q node, c filtere
 		return nil, filtered{}, nil, false
 	}
 	c = filtered{name: rest[0], path: slices.Clone(rest[1:])}
-	var cols []string
+	var entry node
 	switch str(leaf["type"]) {
 	case "SUBQUERY":
 		q, inScope = subqueryNode(leaf), scope
-		for _, a := range list(leaf, "column_name_alias") {
-			cols = append(cols, str(a))
-		}
 	case "BASE_TABLE":
 		if str(leaf["schema_name"]) != "" || str(leaf["catalog_name"]) != "" {
 			return nil, filtered{}, nil, false
@@ -476,24 +509,23 @@ func (b *brancher) source(sel node, ref node, scope cteScope) (q node, c filtere
 			return nil, filtered{}, nil, false
 		}
 		q, inScope = def.query(), def.scope
-		for _, a := range list(def.entry, "aliases") {
-			cols = append(cols, str(a))
-		}
+		entry = def.entry
 	default:
 		return nil, filtered{}, nil, false
 	}
+	aliases := referenceAliases(entry, leaf)
 	out := outputNames(q)
 	if out == nil {
 		// A star: known by name, unless the relation renames its columns.
-		if len(cols) > 0 {
+		if len(aliases) > 0 {
 			return nil, filtered{}, nil, false
 		}
 		c.at = -1
 		return q, c, inScope, true
 	}
-	copy(out, cols)
+	out = referenceNames(out, aliases)
 	c.at = slices.IndexFunc(out, func(n string) bool { return strings.EqualFold(n, c.name) })
-	if c.at < 0 || slices.IndexFunc(out[c.at+1:], func(n string) bool { return strings.EqualFold(n, c.name) }) >= 0 {
+	if c.at < 0 {
 		return nil, filtered{}, nil, false
 	}
 	return q, c, inScope, true
@@ -540,7 +572,7 @@ func constant(e node) bool {
 			ok = false
 		case "FUNCTION":
 			name := strings.ToLower(str(n["function_name"]))
-			if _, t := timeFunctions[name]; t || volatileFunctions[name] {
+			if _, t := timeFunctions[name]; t || volatileFunctions[name] || sessionFunctions[name] {
 				ok = false
 			}
 		}
@@ -549,17 +581,37 @@ func constant(e node) bool {
 	return ok
 }
 
-// holds evaluates pred with value in its column's place, and reports whether
-// it is true; known is false where it cannot be evaluated here.
-func (b *brancher) holds(pred, value node) (keep, known bool) {
-	e := rewrite(clone(pred), func(n node) (node, bool) {
+// typedFilter applies the conversion that happens before pred reads a
+// UNION or CASE result. A type that cannot be expressed keeps every row.
+func (b *brancher) typedFilter(pred node, typ string) node {
+	ref, err := b.pl.p.expr(placeholder)
+	if err != nil {
+		return nil
+	}
+	cast, err := b.pl.cast(ref, typ)
+	if err != nil {
+		return nil
+	}
+	return withFilterValue(pred, cast)
+}
+
+func withFilterValue(pred, value node) node {
+	return rewrite(clone(pred), func(n node) (node, bool) {
 		if str(n["class"]) == "COLUMN_REF" && slices.Equal(columnNames(n), []string{placeholder}) {
-			v := clone(value).(node)
-			v["alias"] = ""
-			return v, true
+			return bare(value), true
 		}
 		return nil, false
 	}).(node)
+}
+
+// holds evaluates pred with value in its column's place, and reports whether
+// it is true; known is false where it cannot be evaluated here.
+func (b *brancher) holds(pred, value node) (keep, known bool) {
+	// The parser database uses its own default collation.
+	if collation, err := b.pl.collation(); err != nil || collation != "" {
+		return false, false
+	}
+	e := withFilterValue(pred, value)
 	sel, err := b.pl.p.parse("SELECT NULL AS __igloo_holds")
 	if err != nil {
 		return false, false
@@ -603,12 +655,11 @@ func unionBranches(q node, setop string, all any) []node {
 // and rebuild returns false, if it cannot be described, or the first branch
 // left is no plain SELECT of as many columns, or the one left of such a UNION
 // has modifiers.
-func (b *brancher) rebuild(q node, branches []node, keep []bool, scope cteScope) bool {
-	cols, err := b.pl.describe(q, scope)
+func (b *brancher) rebuild(q node, branches []node, keep []bool, cols []Column) bool {
 	at := slices.Index(keep, true)
-	first := branches[at]
+	first := clone(branches[at]).(node)
 	items := list(first, "select_list")
-	if err != nil || str(first["type"]) != "SELECT_NODE" || len(items) != len(cols) || hasClass(items, "STAR") {
+	if str(first["type"]) != "SELECT_NODE" || len(items) != len(cols) || hasClass(items, "STAR") {
 		return false
 	}
 	var distinct any
@@ -622,18 +673,11 @@ func (b *brancher) rebuild(q node, branches []node, keep []bool, scope cteScope)
 	}
 	cast := make([]any, len(items))
 	for i, it := range items {
-		e, err := b.pl.p.expr("CAST(__igloo_x AS " + cols[i].Type + ")")
+		e, err := b.pl.cast(bare(it.(node)), cols[i].Type)
 		if err != nil {
 			return false
 		}
-		v := clone(it).(node)
-		v["alias"] = ""
-		cast[i] = aliased(rewrite(e, func(n node) (node, bool) {
-			if str(n["class"]) == "COLUMN_REF" && slices.Equal(columnNames(n), []string{"__igloo_x"}) {
-				return v, true
-			}
-			return nil, false
-		}).(node), cols[i].Name)
+		cast[i] = aliased(e, cols[i].Name)
 	}
 	first["select_list"] = cast
 	if distinct != nil {
@@ -648,6 +692,9 @@ func (b *brancher) rebuild(q node, branches []node, keep []bool, scope cteScope)
 			if !keep[i] {
 				continue
 			}
+			if i == at {
+				br = first
+			}
 			text, err := b.pl.p.print(br)
 			if err != nil {
 				return false
@@ -658,6 +705,7 @@ func (b *brancher) rebuild(q node, branches []node, keep []bool, scope cteScope)
 		if q["setop_all"] != true {
 			op = " UNION "
 		}
+		var err error
 		if tree, err = b.pl.p.parse(strings.Join(texts, op)); err != nil {
 			return false
 		}

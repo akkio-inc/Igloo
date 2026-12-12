@@ -466,6 +466,11 @@ func newPlanner(ctx context.Context, env Env, p *parser, aggs map[string]bool, o
 // plan splits stmt, a parsed SELECT, into jobs. It returns an
 // errUnsupported error when no part of it can run distributed.
 func (pl *planner) plan(stmt node) (*Plan, error) {
+	// Parquet carries the values but loses their expression collations.
+	// Even an outer query can compare a collated column through an alias.
+	if hasClass(stmt, "COLLATE") {
+		return nil, unsupported("explicit COLLATE")
+	}
 	q := clone(stmt).(node)
 	pl.gov = pl.newGovernance(q)
 	pl.dropOrders(q)
@@ -563,7 +568,7 @@ func (pl *planner) pinReads(final node) (map[string]string, error) {
 	pins := map[string]string{}
 	var err error
 	walk(final, func(n node) bool {
-		if err != nil || str(n["type"]) != "BASE_TABLE" || strings.HasPrefix(str(n["table_name"]), "__igloo_partials_") {
+		if err != nil || str(n["type"]) != "BASE_TABLE" || isStageRef(n) {
 			return err == nil
 		}
 		parts := tableParts(n)
@@ -1564,6 +1569,9 @@ func (pl *planner) expandView(ref node, parts []string) (node, bool, error) {
 	if err != nil {
 		return nil, false, unsupported("view %s: %v", name, err)
 	}
+	if hasClass(body, "COLLATE") {
+		return nil, false, unsupported("view %s uses explicit COLLATE", name)
+	}
 	if len(pl.opts.values) > 0 && callsFunction(body, "getvariable") {
 		// It could read a variable of the values computed for the stages,
 		// which workers would set and the coordinator not.
@@ -2375,11 +2383,20 @@ func (pl *planner) finish(j *job, b *jobBuild) (node, error) {
 	return b.combine, nil
 }
 
+// A user table can have the same name and alias. The mark survives a plan
+// clone, but never comes from parsing SQL.
+const stageRefMark = "__igloo_stage_ref"
+const partialsAlias = "__igloo_p"
+
+func isStageRef(n node) bool {
+	return str(n["type"]) == "BASE_TABLE" && n[stageRefMark] == true
+}
+
 // placeholderRef is a reference to a coordinator-bound stage's partial
 // results, which Execute replaces with a read of them.
 func placeholderRef(name string) node {
 	return node{
-		"type": "BASE_TABLE", "alias": "__igloo_p", "sample": nil, "query_location": json.Number(queryLocationNone),
+		"type": "BASE_TABLE", "alias": partialsAlias, stageRefMark: true, "sample": nil, "query_location": json.Number(queryLocationNone),
 		"schema_name": "", "table_name": name, "column_name_alias": []any{}, "catalog_name": "", "at_clause": nil,
 	}
 }

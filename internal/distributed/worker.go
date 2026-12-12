@@ -125,12 +125,16 @@ type Worker struct {
 	// beforeStatus, if set, runs before each status answer; tests use it to
 	// make a worker answer late.
 	beforeStatus func()
-	// retiring says a coordinator retired the worker: it takes no more
-	// tasks and is not ready, so that it is stopped alone (see Retiring).
-	retiring atomic.Bool
-	// draining says it is stopping (see Drain): it takes no more tasks,
-	// and says it is retiring, whatever a coordinator asks.
-	draining atomic.Bool
+	// admission serializes accepting tasks with retirement and shutdown.
+	// A lost coordinator cannot leave this boot retired indefinitely.
+	admission         sync.Mutex
+	retireUntil       time.Time
+	generation        uint64
+	draining, closing bool
+	handlers          sync.WaitGroup
+	cancelHandlers    context.CancelFunc
+	releaseScratch    func() error
+	stopErr           error
 
 	// slots bound the tasks that run at once (see taskSlots), of which a
 	// task takes one or more (taskRequest.Slots), and slotCount is how
@@ -201,24 +205,25 @@ func NewWorker(opts WorkerOptions, log *slog.Logger) (*Worker, error) {
 	if opts.Cores <= 0 {
 		opts.Cores = runtime.GOMAXPROCS(0)
 	}
-	dir := filepath.Join(opts.TempDir, "igloo-worker")
-	// Results of tasks that were running when the worker stopped.
-	_ = os.RemoveAll(dir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir, releaseScratch, err := claimScratch(filepath.Join(opts.TempDir, "igloo-worker"))
+	if err != nil {
 		return nil, fmt.Errorf("create result directory: %w", err)
 	}
 	opts.TempDir = dir
 	local, err := newLocalExchanges(filepath.Join(dir, "exchanges"))
 	if err != nil {
+		_ = releaseScratch()
 		return nil, err
 	}
 	local.limit = opts.ExchangeBytes
 	fetchRoot := filepath.Join(dir, "fetched")
 	if err := os.MkdirAll(fetchRoot, 0o700); err != nil {
+		_ = local.dirRoot.Close()
+		_ = releaseScratch()
 		return nil, fmt.Errorf("create directory for fetched exchanges: %w", err)
 	}
 	w := &Worker{opts: opts, transport: t, log: log.With("component", "worker"), activity: activity.New(),
-		local: local, fetchRoot: filepath.Clean(fetchRoot), stopSweep: make(chan struct{}),
+		local: local, releaseScratch: releaseScratch, fetchRoot: filepath.Clean(fetchRoot), stopSweep: make(chan struct{}),
 		slotCount: cmp.Or(opts.Tasks, taskSlots(opts.Cores, opts.MemoryBytes)),
 		peers: &http.Client{
 			Transport: &http.Transport{TLSClientConfig: t.client.Clone(), MaxIdleConnsPerHost: fetchesPerTask, IdleConnTimeout: time.Minute,
@@ -247,8 +252,22 @@ func NewWorker(opts WorkerOptions, log *slog.Logger) (*Worker, error) {
 	mux.HandleFunc("GET "+exchangesPath+"{qid}/{file...}", w.serveExchangeFile)
 	mux.HandleFunc("POST "+exchangesPath+"{qid}/keep", w.serveExchangeKeep)
 	mux.HandleFunc("DELETE "+exchangesPath+"{qid}", w.serveExchangeRemove)
+	base, cancelHandlers := context.WithCancel(context.Background())
+	w.cancelHandlers = cancelHandlers
 	w.srv = &http.Server{
-		Handler:           mux,
+		BaseContext: func(net.Listener) context.Context { return base },
+		Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			w.admission.Lock()
+			if w.closing {
+				w.admission.Unlock()
+				http.Error(rw, "worker shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			w.handlers.Add(1)
+			w.admission.Unlock()
+			defer w.handlers.Done()
+			mux.ServeHTTP(rw, r)
+		}),
 		TLSConfig:         t.server,
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
@@ -258,10 +277,14 @@ func NewWorker(opts WorkerOptions, log *slog.Logger) (*Worker, error) {
 
 // Serve accepts coordinators' connections on ln until Shutdown.
 func (w *Worker) Serve(ln net.Listener) error {
-	go w.sweepLoop(w.stopSweep)
-	if w.opts.Erasure.Isolated > 0 {
-		go w.isolationLoop(w.stopSweep)
+	w.admission.Lock()
+	if !w.closing {
+		w.handlers.Go(func() { w.sweepLoop(w.stopSweep) })
+		if w.opts.Erasure.Isolated > 0 {
+			w.handlers.Go(func() { w.isolationLoop(w.stopSweep) })
+		}
 	}
+	w.admission.Unlock()
 	err := w.srv.ServeTLS(ln, "", "")
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -269,11 +292,33 @@ func (w *Worker) Serve(ln net.Listener) error {
 	return err
 }
 
-// Shutdown stops accepting tasks and waits for running ones until ctx is
-// done.
+// Shutdown stops admission and gives active requests until ctx ends to
+// finish. On expiry, cancel execution and close their connections, then
+// join all handlers before the caller can close the engine and its cache.
 func (w *Worker) Shutdown(ctx context.Context) error {
-	w.stopOnce.Do(func() { close(w.stopSweep) })
-	return w.srv.Shutdown(ctx)
+	w.stopOnce.Do(func() {
+		w.admission.Lock()
+		w.draining, w.closing = true, true
+		close(w.stopSweep)
+		w.admission.Unlock()
+		err := w.srv.Shutdown(ctx)
+		// A handler waiting on something other than a socket read may
+		// not see a closed connection until it resumes.
+		w.cancelHandlers()
+		if err != nil {
+			err = errors.Join(err, w.srv.Close())
+		}
+		w.handlers.Wait()
+		w.peers.CloseIdleConnections()
+		w.stopErr = errors.Join(err, w.local.dirRoot.Close(), w.releaseScratch())
+	})
+	return w.stopErr
+}
+
+// Close is the backstop for startup and serving errors. Defer it before
+// starting Serve. On an orderly stop, call Drain and Shutdown first.
+func (w *Worker) Close() error {
+	return w.Shutdown(context.Background())
 }
 
 // drainCheck is how often Drain checks what the worker still runs and
@@ -289,7 +334,9 @@ var drainCheck = 250 * time.Millisecond
 // run the parts that wrote them again, as if it had been lost. It returns
 // ctx's error if ctx ended first.
 func (w *Worker) Drain(ctx context.Context) error {
-	w.draining.Store(true)
+	w.admission.Lock()
+	w.draining = true
+	w.admission.Unlock()
 	t := time.NewTicker(drainCheck)
 	defer t.Stop()
 	logged := false
@@ -318,11 +365,14 @@ func (w *Worker) serveStatus(rw http.ResponseWriter, _ *http.Request) {
 	if w.beforeStatus != nil {
 		w.beforeStatus()
 	}
+	w.admission.Lock()
 	running, idle := w.activity.Snapshot()
+	retiring, generation := w.retiringLocked(), w.generation
+	w.admission.Unlock()
 	rw.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(rw).Encode(workerStatus{
 		ID: w.opts.ID, Version: w.opts.Version, Cores: w.opts.Cores, MemoryBytes: w.opts.MemoryBytes, Threads: w.opts.Threads, Slots: w.slotCount,
-		InstanceType: w.opts.InstanceType, Region: w.opts.Region, Spot: w.opts.Spot, Instance: w.opts.Instance, Retiring: w.retiring.Load() || w.draining.Load(),
+		InstanceType: w.opts.InstanceType, Region: w.opts.Region, Spot: w.opts.Spot, Instance: w.opts.Instance, Retiring: retiring, Generation: generation, Exchanges: w.local.statements(),
 		Boot:    w.boot,
 		Running: int(running), IdleSeconds: idle.Seconds(),
 		LocalRoom: w.localRoom(),
@@ -339,16 +389,39 @@ func (w *Worker) serveRetire(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "bad retire: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if w.retiring.Swap(req.Retire) != req.Retire {
-		w.log.Info("a coordinator changed whether this worker takes tasks", "retiring", req.Retire)
+	w.admission.Lock()
+	running, _ := w.activity.Snapshot()
+	if req.Retire && (w.draining || running != 0 || w.local.statements() != 0 ||
+		req.Boot != "" && (w.boot != req.Boot || w.generation != req.Generation)) {
+		w.admission.Unlock()
+		http.Error(rw, "worker is no longer idle", http.StatusConflict)
+		return
 	}
+	if req.Retire {
+		w.retireUntil = time.Now().Add(retirementLease)
+	} else {
+		w.retireUntil = time.Time{}
+	}
+	w.admission.Unlock()
 	w.serveStatus(rw, r)
 }
 
 // Retiring reports whether a coordinator retired the worker, or it is
 // stopping: its readiness fails, so that Kubernetes, scaling its
 // Deployment down, stops it rather than a worker running tasks.
-func (w *Worker) Retiring() bool { return w.retiring.Load() || w.draining.Load() }
+func (w *Worker) Retiring() bool {
+	w.admission.Lock()
+	defer w.admission.Unlock()
+	return w.retiringLocked()
+}
+
+// Longer than the coordinator's give-up interval. The worker can recover
+// even if its owner loses all record of the retirement.
+const retirementLease = 4 * time.Minute
+
+func (w *Worker) retiringLocked() bool {
+	return w.draining || time.Now().Before(w.retireUntil)
+}
 
 // localRoom is the room the worker's disk has for exchanges: the share of
 // its exchange directory's free space a task may take, within
@@ -464,13 +537,18 @@ func (w *Worker) begin(t *runningTask) func() {
 
 func (w *Worker) serveTask(rw http.ResponseWriter, r *http.Request) {
 	w.hear()
-	if w.retiring.Load() || w.draining.Load() {
+	w.admission.Lock()
+	if w.retiringLocked() {
+		w.admission.Unlock()
 		// Retired, or stopping: the coordinator runs the task on another
 		// worker.
 		http.Error(rw, "this worker is retiring", http.StatusServiceUnavailable)
 		return
 	}
-	defer w.activity.Begin()()
+	end := w.activity.Begin()
+	w.generation++
+	w.admission.Unlock()
+	defer end()
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
 	r = r.WithContext(ctx)
@@ -731,7 +809,11 @@ func (w *Worker) run(ctx context.Context, req *taskRequest) (string, *taskResult
 	}
 	if w.opts.Prefetch != nil {
 		if scans := w.prefetchScans(req); len(scans) > 0 {
-			w.opts.Prefetch(ctx, scans)
+			// Prefetch ends with execution, before the purge barrier in
+			// serveTask opens. A slow HTTP reader may outlive both.
+			reads, stop := prefetch.TaskContext(ctx)
+			defer stop()
+			w.opts.Prefetch(reads, scans)
 		}
 	}
 	conn, err := w.opts.Engine.Connect(ctx)
@@ -1126,10 +1208,8 @@ func (w *Worker) writePartitions(ctx context.Context, conn *duckdb.Conn, dir, qu
 		f, _ := dest[0].(string)
 		rows, rok := asInt64(dest[1])
 		size, sok := asInt64(dest[2])
-		rest, ok := strings.CutPrefix(f, dir+"/__b=")
-		part, _, _ := strings.Cut(rest, "/")
-		n, err := strconv.Atoi(part)
-		if !ok || err != nil || !rok || !sok {
+		n, ok := shufflePartition(dir, f)
+		if !ok || !rok || !sok || rows < 0 || size < 0 {
 			return nil, fmt.Errorf("unexpected shuffle file %s", f)
 		}
 		out.Files = append(out.Files, shuffleFile{Path: f, Partition: n, Rows: rows, Size: size})

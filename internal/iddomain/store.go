@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -28,9 +29,21 @@ type counter struct {
 	next       int64
 }
 
+func checkAllocation(domain string, next, n int64) error {
+	if next < 0 || next > MaxIDs {
+		return fmt.Errorf("%w: ID domain %s has next id %d", ErrInvalid, domain, next)
+	}
+	if n > MaxIDs-next {
+		return fmt.Errorf("ID domain %s %w", domain, ErrExhausted)
+	}
+	return nil
+}
+
 type lease struct {
-	holder  string
-	expires time.Time
+	holder    string
+	expires   time.Time
+	token     int64
+	reentrant bool // only the legacy Lock operation can reenter by holder
 }
 
 // NewMemoryStore returns an empty store.
@@ -75,8 +88,8 @@ func (m *MemoryStore) Allocate(_ context.Context, domain string, generation int,
 	case c.generation < generation:
 		c = counter{generation: generation}
 	}
-	if c.next+n > MaxIDs {
-		return 0, fmt.Errorf("ID domain %s %w", domain, ErrExhausted)
+	if err := checkAllocation(domain, c.next, n); err != nil {
+		return 0, err
 	}
 	first := c.next
 	c.next += n
@@ -91,27 +104,114 @@ func (m *MemoryStore) Next(_ context.Context, domain string) (int64, int, error)
 	return c.next, c.generation, nil
 }
 
-func (m *MemoryStore) Lock(ctx context.Context, domain, holder string, ttl, wait time.Duration) (func(), error) {
+// leaseStore extends the built-in stores without changing Store or
+// emulating token-checked renewal with Lock on older implementations.
+type leaseStore interface {
+	tryAcquire(context.Context, *Lease, bool) (bool, error)
+	renew(context.Context, *Lease) error
+	release(*Lease)
+}
+
+// Lease identifies a single period of ownership of a domain.
+type Lease struct {
+	store          leaseStore
+	domain, holder string
+	ttl            time.Duration
+	token          int64
+}
+
+// AcquireLease waits up to wait for exclusive ownership, even if holder
+// is the same as a previous caller. Only Renew extends this acquisition.
+func AcquireLease(ctx context.Context, s Store, domain, holder string, ttl, wait time.Duration) (*Lease, error) {
+	store, ok := s.(leaseStore)
+	if !ok {
+		return nil, fmt.Errorf("%w: store does not support assignment lease tokens", ErrInvalid)
+	}
+	l := &Lease{store: store, domain: domain, holder: holder, ttl: ttl}
+	if err := l.acquire(ctx, wait, false); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// Token increases with each acquisition of this domain, including after
+// a release. Renewal leaves it unchanged.
+func (l *Lease) Token() int64 { return l.token }
+
+// Renew extends a live lease by its original ttl from now. On any error
+// stop publishing. An expired or superseded lease returns ErrLeaseLost.
+func (l *Lease) Renew(ctx context.Context) error { return l.store.renew(ctx, l) }
+
+// Release gives up this acquisition without disturbing a later one.
+func (l *Lease) Release() { l.store.release(l) }
+
+func (l *Lease) acquire(ctx context.Context, wait time.Duration, reentrant bool) error {
+	if l.ttl <= 0 {
+		return fmt.Errorf("%w: nonpositive lease duration", ErrInvalid)
+	}
 	err := waitLease(ctx, wait, func() (bool, error) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		now := time.Now()
-		if l, ok := m.leases[domain]; ok && l.holder != holder && l.expires.After(now) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return l.store.tryAcquire(ctx, l, reentrant)
+	})
+	return wrapBusy(l.domain, err)
+}
+
+func lock(ctx context.Context, s leaseStore, domain, holder string, ttl, wait time.Duration) (func(), error) {
+	l := &Lease{store: s, domain: domain, holder: holder, ttl: ttl}
+	if err := l.acquire(ctx, wait, true); err != nil {
+		return nil, err
+	}
+	return l.Release, nil
+}
+
+func (m *MemoryStore) Lock(ctx context.Context, domain, holder string, ttl, wait time.Duration) (func(), error) {
+	return lock(ctx, m, domain, holder, ttl, wait)
+}
+
+func (m *MemoryStore) tryAcquire(_ context.Context, l *Lease, reentrant bool) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	prev := m.leases[l.domain]
+	if prev.expires.After(now) {
+		if !reentrant || !prev.reentrant || prev.holder != l.holder {
 			return false, nil
 		}
-		m.leases[domain] = lease{holder: holder, expires: now.Add(ttl)}
-		return true, nil
-	})
-	if err != nil {
-		return nil, wrapBusy(domain, err)
-	}
-	return func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if l, ok := m.leases[domain]; ok && l.holder == holder {
-			delete(m.leases, domain)
+	} else {
+		if prev.token == math.MaxInt64 {
+			return false, errors.New("assignment lease token exhausted")
 		}
-	}, nil
+		prev.token++
+	}
+	l.token = prev.token
+	m.leases[l.domain] = lease{holder: l.holder, expires: now.Add(l.ttl), token: l.token, reentrant: reentrant}
+	return true, nil
+}
+
+func (m *MemoryStore) renew(ctx context.Context, l *Lease) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cur := m.leases[l.domain]
+	now := time.Now()
+	if cur.token != l.token || cur.holder != l.holder || !cur.expires.After(now) {
+		return ErrLeaseLost
+	}
+	cur.expires = now.Add(l.ttl)
+	m.leases[l.domain] = cur
+	return nil
+}
+
+func (m *MemoryStore) release(l *Lease) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur := m.leases[l.domain]; cur.token == l.token && cur.holder == l.holder {
+		m.leases[l.domain] = lease{token: l.token}
+	}
 }
 
 func (m *MemoryStore) Erased(_ context.Context, domain string) (int64, error) {
@@ -164,12 +264,16 @@ var migrations = []string{
 		generation integer NOT NULL,
 		next_id    bigint NOT NULL CHECK (next_id >= 0 AND next_id <= 4294967296)
 	)`,
-	// Each domain's assignment lease, while someone holds it.
+	// Keep the last token even when the lease is released. Existing
+	// leases were all acquired through the reentrant Lock API.
 	`CREATE TABLE IF NOT EXISTS igloo_iddomain.leases (
 		domain     text PRIMARY KEY,
 		holder     text NOT NULL,
 		expires_at timestamptz NOT NULL
 	)`,
+	`ALTER TABLE igloo_iddomain.leases
+		ADD COLUMN IF NOT EXISTS token bigint NOT NULL DEFAULT 1,
+		ADD COLUMN IF NOT EXISTS reentrant boolean NOT NULL DEFAULT true`,
 	// How many times erasures deleted from each domain's dictionary.
 	`CREATE TABLE IF NOT EXISTS igloo_iddomain.erasures (
 		domain text PRIMARY KEY,
@@ -273,8 +377,8 @@ func (s *PostgresStore) Allocate(ctx context.Context, domain string, generation 
 		case gen < generation:
 			next = 0
 		}
-		if next+n > MaxIDs {
-			return fmt.Errorf("ID domain %s %w", domain, ErrExhausted)
+		if err := checkAllocation(domain, next, n); err != nil {
+			return err
 		}
 		first = next
 		_, err := tx.Exec(ctx, `UPDATE igloo_iddomain.counters SET generation = $2, next_id = $3 WHERE domain = $1`, domain, generation, next+n)
@@ -294,27 +398,50 @@ func (s *PostgresStore) Next(ctx context.Context, domain string) (int64, int, er
 }
 
 func (s *PostgresStore) Lock(ctx context.Context, domain, holder string, ttl, wait time.Duration) (func(), error) {
-	err := waitLease(ctx, wait, func() (bool, error) {
-		var got string
-		err := s.pool.QueryRow(ctx, `INSERT INTO igloo_iddomain.leases (domain, holder, expires_at)
-			VALUES ($1, $2, now() + make_interval(secs => $3))
-			ON CONFLICT (domain) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
-			WHERE igloo_iddomain.leases.expires_at < now() OR igloo_iddomain.leases.holder = EXCLUDED.holder
-			RETURNING holder`, domain, holder, ttl.Seconds()).Scan(&got)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		return err == nil && got == holder, err
-	})
-	if err != nil {
-		return nil, wrapBusy(domain, err)
+	return lock(ctx, s, domain, holder, ttl, wait)
+}
+
+func (s *PostgresStore) tryAcquire(ctx context.Context, l *Lease, reentrant bool) (bool, error) {
+	err := s.pool.QueryRow(ctx, `INSERT INTO igloo_iddomain.leases AS old (domain, holder, expires_at, reentrant)
+		VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3), $4)
+		ON CONFLICT (domain) DO UPDATE SET
+			holder = EXCLUDED.holder, reentrant = EXCLUDED.reentrant,
+			token = CASE WHEN old.expires_at > clock_timestamp() THEN old.token ELSE old.token + 1 END,
+			expires_at = clock_timestamp() + make_interval(secs => $3)
+		WHERE old.expires_at <= clock_timestamp()
+			OR (old.reentrant AND EXCLUDED.reentrant AND old.holder = EXCLUDED.holder)
+		RETURNING token`, l.domain, l.holder, l.ttl.Seconds(), reentrant).Scan(&l.token)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	return func() {
-		// A lease that cannot be let go now runs out at its expiry.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _ = s.pool.Exec(ctx, `DELETE FROM igloo_iddomain.leases WHERE domain = $1 AND holder = $2`, domain, holder)
-	}, nil
+	return err == nil, err
+}
+
+func (s *PostgresStore) renew(ctx context.Context, l *Lease) error {
+	// Check the wall clock after locking the row: waiting for a concurrent
+	// transaction can outlast the lease even if it leaves the row unchanged.
+	tag, err := s.pool.Exec(ctx, `WITH held AS MATERIALIZED (
+			SELECT domain, expires_at FROM igloo_iddomain.leases
+			WHERE domain = $1 AND holder = $2 AND token = $3 FOR UPDATE
+		)
+		UPDATE igloo_iddomain.leases AS l SET expires_at = clock_timestamp() + make_interval(secs => $4)
+		FROM held WHERE l.domain = held.domain AND held.expires_at > clock_timestamp()`,
+		l.domain, l.holder, l.token, l.ttl.Seconds())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+func (s *PostgresStore) release(l *Lease) {
+	// A lease that cannot be let go now runs out at its expiry.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _ = s.pool.Exec(ctx, `UPDATE igloo_iddomain.leases SET expires_at = '-infinity'
+		WHERE domain = $1 AND holder = $2 AND token = $3`, l.domain, l.holder, l.token)
 }
 
 func (s *PostgresStore) Erased(ctx context.Context, domain string) (int64, error) {

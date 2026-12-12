@@ -54,7 +54,8 @@ const hiddenPrefix = "_igloo_id_"
 var (
 	ErrNotFound = errors.New("does not exist")
 	ErrExists   = errors.New("already exists")
-	// ErrInUse refuses to drop a domain that columns are members of.
+	// ErrInUse refuses to drop a domain with members or remove a member
+	// with a bitmap index.
 	ErrInUse = errors.New("is in use")
 	// ErrInvalid is a name, type or member that does not fit.
 	ErrInvalid = errors.New("invalid")
@@ -62,6 +63,9 @@ var (
 	ErrExhausted = errors.New("has assigned every id below 2^32")
 	// ErrBusy says another assignment holds the domain's lease.
 	ErrBusy = errors.New("is busy with another assignment")
+	// ErrLeaseLost means the assignment must recheck its candidates under
+	// a new lease before publishing them.
+	ErrLeaseLost = errors.New("assignment lease lost")
 	// ErrErased says an erasure deleted from the domain's dictionary
 	// while an assignment looked for new values, which it then appends
 	// none of (see Store.Erased).
@@ -373,12 +377,27 @@ func (c *Catalog) DropIndex(name string) bool {
 	return len(c.Indexes) < n
 }
 
-// RemoveMember removes column schema.table.column from its domain,
-// reporting whether it was a member.
+// RemoveMember reports whether it removed the member. A bitmap index
+// that uses the member's ids prevents removal.
 func (c *Catalog) RemoveMember(schema, table, column string) bool {
-	n := len(c.Members)
+	return c.RemoveMemberChecked(schema, table, column) == nil
+}
+
+// RemoveMemberChecked distinguishes a missing member (ErrNotFound) from
+// one required by a bitmap index (ErrInUse). Call it inside Store.Update
+// so the check sees any index added since the caller's last snapshot.
+func (c *Catalog) RemoveMemberChecked(schema, table, column string) error {
+	m := c.MemberOf(schema, table, column)
+	if m == nil {
+		return fmt.Errorf("ID domain member %s.%s.%s %w", schema, table, column, ErrNotFound)
+	}
+	for _, x := range c.Indexes {
+		if m.Is(x.Schema, x.Table, x.Column) {
+			return fmt.Errorf("ID domain member %s %w by bitmap index %s", m, ErrInUse, x.Name)
+		}
+	}
 	c.Members = slices.DeleteFunc(c.Members, func(m Member) bool { return m.Is(schema, table, column) })
-	return len(c.Members) < n
+	return nil
 }
 
 // Snapshot is a catalog as a store read it, with its version.
@@ -408,7 +427,8 @@ type Store interface {
 	// Lock takes domain's assignment lease for holder, waiting up to wait
 	// for another holder to let it go, and returns ErrBusy if it does not.
 	// A lease lasts ttl, so a holder that stops does not hold it for good;
-	// unlock lets it go early. Holding it again renews it.
+	// unlock lets it go early. Holding it again renews it, but cannot
+	// detect a gap in ownership. Use AcquireLease for assignments.
 	Lock(ctx context.Context, domain, holder string, ttl, wait time.Duration) (unlock func(), err error)
 	// Erased returns how many times erasures have deleted from domain's
 	// dictionary under its lease (MarkErased), which an assignment reads

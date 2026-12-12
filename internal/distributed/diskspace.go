@@ -2,7 +2,23 @@
 
 package distributed
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
+
+func scratchLock(f *os.File, exclusive bool) error {
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX | syscall.LOCK_NB
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), mode)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
 
 // noFollow opens a file without following a symbolic link in its place.
 const noFollow = syscall.O_NOFOLLOW

@@ -140,3 +140,21 @@ func TestResolveMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestPlannerCollation(t *testing.T) {
+	h := newHarness(t, 0, 0, 2)
+	h.addTable("words", "(VALUES ('Z'), ('a'), ('A')) t(word)", 2)
+	for _, q := range []string{
+		"SELECT word FROM words ORDER BY word COLLATE NOCASE LIMIT 1",
+		"SELECT word COLLATE NOCASE AS w FROM words ORDER BY w",
+		"SELECT word COLLATE NOCASE, count(*) FROM words GROUP BY 1",
+		"SELECT count(DISTINCT word COLLATE NOCASE) FROM words",
+	} {
+		if _, _, err := h.query(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.co.Plan(t.Context(), q, harnessEnv{h}, ModeOn); !IsUnsupported(err) || !strings.Contains(err.Error(), "COLLATE") {
+			t.Errorf("%s: expected collation refusal, got %v", q, err)
+		}
+	}
+}

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/akkio-inc/igloo/internal/activity"
 )
 
 // fakeCompute runs an echo server on a fixed address while "started".
@@ -245,6 +247,42 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+type failingListener struct {
+	net.Listener
+	conn net.Conn
+	err  error
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if c := l.conn; c != nil {
+		l.conn = nil
+		return c, nil
+	}
+	return nil, l.err
+}
+
+func TestServeReturnsOnAcceptFailure(t *testing.T) {
+	// A silent client may not yet have started its first read when the
+	// listener fails. Neither it nor the idle loop may hold up shutdown.
+	client, peer := net.Pipe()
+	defer peer.Close() //nolint:errcheck
+	ln := &failingListener{Listener: listenFree(t), conn: client, err: errors.New("accept failed")}
+	defer ln.Close() //nolint:errcheck
+	done := make(chan error, 1)
+	go func() { done <- New(Options{SuspendAfter: time.Hour}).Serve(t.Context(), ln) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ln.err) {
+			t.Fatalf("Serve returned %v, want %v", err, ln.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve waited for caller cancellation after an Accept error")
+	}
+	if err := peer.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("client still open after Serve: %v", err)
+	}
+}
+
 func TestResumeOnConnectAndSuspendWhenIdle(t *testing.T) {
 	compute := newFakeCompute(t)
 	addr := startGateway(t, Options{
@@ -342,19 +380,59 @@ func TestClientDuringStopGetsAFreshStart(t *testing.T) {
 	}
 }
 
+type logHook func()
+
+func (f logHook) Write(p []byte) (int, error) {
+	f()
+	return len(p), nil
+}
+
+func TestSuspendClosesOnlyOldClients(t *testing.T) {
+	compute := newFakeCompute(t)
+	g := New(Options{Compute: compute, Backend: compute.addr, ResumeTimeout: time.Second})
+	old, oldPeer := net.Pipe()
+	defer oldPeer.Close() //nolint:errcheck
+	fresh, freshPeer := net.Pipe()
+	defer freshPeer.Close() //nolint:errcheck
+	defer fresh.Close()     //nolint:errcheck
+	g.track(old, true)
+	// The stop announcement falls between setting stateStopped and
+	// closing the old sessions. Register a new client at exactly that point.
+	g.opts.Log = slog.New(slog.NewTextHandler(logHook(func() {
+		if g.state != stateStopped {
+			t.Fatalf("state at stop announcement: %v", g.state)
+		}
+		g.track(fresh, true)
+	}), nil))
+	if err := g.suspendIfIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := g.clients[fresh]; !ok {
+		t.Fatal("no client arrived at the stop announcement")
+	}
+	if err := old.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("old connection not closed: %v", err)
+	}
+	if err := fresh.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("new connection closed during suspension: %v", err)
+	}
+}
+
 func TestBusyIglooIsNotSuspended(t *testing.T) {
 	compute := newFakeCompute(t)
-	var running atomic.Int64
-	running.Store(1)
-	activity := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"running": %d, "idle_seconds": 100}`, running.Load())
+	tracker := activity.New()
+	end := tracker.Begin()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		running, idle := tracker.Snapshot()
+		_, _ = fmt.Fprintf(w, `{"running": %d, "idle_seconds": %f}`, running, idle.Seconds())
 	}))
-	defer activity.Close()
+	defer server.Close()
 
+	const suspendAfter = 200 * time.Millisecond
 	addr := startGateway(t, Options{
 		Backend:       compute.addr,
-		ActivityURL:   activity.URL + "/activity",
-		SuspendAfter:  200 * time.Millisecond,
+		ActivityURL:   server.URL + "/activity",
+		SuspendAfter:  suspendAfter,
 		ResumeTimeout: 5 * time.Second,
 		Compute:       compute,
 	})
@@ -370,8 +448,12 @@ func TestBusyIglooIsNotSuspended(t *testing.T) {
 	if _, stops := compute.counts(); stops != 0 {
 		t.Fatal("stopped while a statement was running")
 	}
-	running.Store(0)
+	ended := time.Now()
+	end()
 	waitFor(t, "suspend after the statement ended", func() bool { _, stops := compute.counts(); return stops == 1 })
+	if idle := time.Since(ended); idle < suspendAfter {
+		t.Fatalf("stopped after %v idle, want at least %v", idle, suspendAfter)
+	}
 }
 
 func TestUnansweredActivityKeepsIglooRunning(t *testing.T) {

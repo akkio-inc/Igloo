@@ -22,6 +22,14 @@ import (
 	"github.com/akkio-inc/igloo/internal/config"
 )
 
+func (l *localExchanges) register(qid string, files map[string]int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.registerLocked(qid, files) {
+		panic("test exchange exceeds limit")
+	}
+}
+
 // exchangeWorker starts a worker that serves exchange files, and returns it
 // with its address and a client holding the worker secret.
 func exchangeWorker(t *testing.T) (*Worker, string, *http.Client) {
@@ -564,8 +572,10 @@ func TestExchangeRoom(t *testing.T) {
 	}
 	r1()
 	r1()
-	if _, ok := w.local.reserve(60); !ok {
+	if release, ok := w.local.reserve(60); !ok {
 		t.Error("released, and still reserved")
+	} else {
+		release()
 	}
 	r2()
 	// Under IGLOO_EXCHANGE_MAX_SIZE, with what files on the disk hold.
@@ -872,5 +882,86 @@ func TestAutoExchanges(t *testing.T) {
 	object := testutil.ToFloat64(h.co.opts.Metrics.exchanges.WithLabelValues("object"))
 	if local != 1 || object != 0 {
 		t.Errorf("exchanged %v times on workers' disks and %v through object storage, want 1 and 0", local, object)
+	}
+}
+
+func TestExchangePublicationAndRefresh(t *testing.T) {
+	w, _, _ := exchangeWorker(t)
+	l := w.local
+	l.limit = 100
+	other, ok := l.reserve(30)
+	if !ok {
+		t.Fatal("reserve")
+	}
+	finish, ok := l.reserveFor("q", 10)
+	if !ok {
+		t.Fatal("reserve writer")
+	}
+	if finish(map[string]int64{"part": 71}) || l.held != 0 || l.reserved != 30 || l.statements() != 0 {
+		t.Fatal("published an oversized file")
+	}
+	other()
+	finish, ok = l.reserveFor("q", 10)
+	if !ok || !finish(map[string]int64{"part": 100}) || l.held != 100 || l.reserved != 0 {
+		t.Fatal("failed to exchange reservation for actual bytes")
+	}
+	if err := l.remove("q"); err != nil {
+		t.Fatal(err)
+	}
+
+	const name = "s1/0/a0/__b=0/data_0.parquet"
+	old := time.Now().Add(-2 * staleExchanges)
+	l.now = func() time.Time { return old }
+	path := writeExchange(t, w, "active", name, "old", true)
+	info, err := os.Stat(filepath.Join(l.root, "active"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := l.queries["active"]
+	// Between stale selection and removal the coordinator refreshes it.
+	l.now = time.Now
+	if !l.keep("active") || l.sweepOne("active", q, old, info) {
+		t.Fatal("swept a refreshed query")
+	}
+	if l.sweepOne("active", nil, time.Time{}, info) {
+		t.Fatal("removed a newly registered directory as an orphan")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	// Even a replacement with the old timestamp is a new generation.
+	l.mu.Lock()
+	l.drop("active")
+	l.mu.Unlock()
+	l.now = func() time.Time { return old }
+	l.register("active", map[string]int64{name: 3})
+	if l.sweepOne("active", q, old, info) {
+		t.Fatal("swept a replacement query")
+	}
+}
+
+func TestExpandingLocalExchange(t *testing.T) {
+	h := localHarness(t, 1)
+	w := h.workers[0]
+	w.local.limit = 100
+	req := &taskRequest{Query: "q", Local: "q/s1/0/a0", Shuffle: filepath.Join(h.dir, "warehouse", config.ShuffleDir, "q/s1/0/a0"), Expect: 1, Partitions: 2}
+	conn, err := w.opts.Engine.Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	const query = "SELECT i AS v, i%2 AS __b FROM range(1000) t(i)"
+	columns := []Column{{Name: "v", Type: "BIGINT"}, {Name: "__b", Type: "BIGINT"}}
+	_, err = w.shuffleLocal(t.Context(), conn, req, query, columns)
+	if !IsUnsupported(err) || w.local.held != 0 || w.local.reserved != 0 {
+		t.Fatalf("expanded file: %v, held %d, reserved %d", err, w.local.held, w.local.reserved)
+	}
+	if _, err := os.Stat(filepath.Join(w.local.root, req.Local)); !os.IsNotExist(err) {
+		t.Fatalf("oversized files remain: %v", err)
+	}
+	w.local.limit = 0
+	res, err := w.shuffleLocal(t.Context(), conn, req, query, columns)
+	if err != nil || res.Rows != 1000 || w.local.held <= 100 {
+		t.Fatalf("control without the cap: %v, held %d", err, w.local.held)
 	}
 }

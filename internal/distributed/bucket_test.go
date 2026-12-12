@@ -492,6 +492,7 @@ func TestUUIDHashOf(t *testing.T) {
 		{"no files", nil, ""},
 		{"not a UUID", []uuidSample{{12, id[:8]}}, ""},
 		{"files of both", []uuidSample{{12, id}, {2, id}}, ""},
+		{"late writer", append(slices.Repeat([]uuidSample{{12, id}}, 65), uuidSample{2, id}), ""},
 	} {
 		if got := uuidHashOf(16, tc.samples); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
@@ -516,6 +517,16 @@ func TestBucketedUUIDs(t *testing.T) {
 	h.addBucketedUUIDs("duck8", source(9000), "id", 8, uuidDuckDB)
 	h.addBucketedUUIDs("told8", source(9000), "id", 8, uuidDuckDB)
 	h.tables["told8"].Buckets[0].UUIDHash = ""
+	// Two physical layouts hold the same UUIDs. A single-table shortcut
+	// would now count some values twice, like a mixed-writer snapshot.
+	mixed := h.tables["told8"]
+	h.files[mixed.key()] = append(h.files[mixed.key()], h.files[h.tables["spec8"].key()]...)
+	h.exec("CREATE OR REPLACE VIEW main.told8 AS SELECT * FROM read_parquet([" + strings.Join(quoted(paths(h.files[mixed.key()])), ", ") + "])")
+	for _, q := range []string{"SELECT id, count(*) FROM told8 GROUP BY id", "SELECT count(DISTINCT id) FROM told8"} {
+		if !h.check(q) || strings.Contains(h.planOf(q).describe(), "buckets of main.told8") {
+			t.Errorf("expected regrouping without assuming a UUID hash: %s", q)
+		}
+	}
 	h.addTable("plain", source(5000), 2)
 	for _, tc := range []struct {
 		name, query string

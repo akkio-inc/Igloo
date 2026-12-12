@@ -115,3 +115,21 @@ func TestTopK(t *testing.T) {
 		t.Errorf("whole groups: ranked rows not kept early\n%s", plan.describe())
 	}
 }
+
+func TestPlannerRankingAliases(t *testing.T) {
+	h := newHarness(t, 0, 0, 3)
+	h.addTable("hits", "(SELECT least(i, 1000 - i) % 73 AS k FROM range(1000) t(i))", 4)
+	h.co.aggregation = aggByGroup
+	const groups = "SELECT k AS a, count(*) AS b FROM hits GROUP BY k"
+	for _, q := range []string{
+		"WITH g AS (" + groups + `), ranked AS (SELECT a, b, row_number() OVER (ORDER BY a DESC, b) AS r FROM g AS t(b, a))
+			SELECT a, b FROM ranked WHERE r <= 1`,
+		"WITH g(b, a) AS (" + groups + `), ranked(x, y, z) AS (SELECT a, b, row_number() OVER (ORDER BY a DESC, b) AS r FROM g)
+			SELECT x, y FROM ranked AS t(x, y, r) WHERE r <= 1`,
+		"SELECT a, b FROM (SELECT a, b, row_number() OVER (ORDER BY a DESC, b) AS r FROM (" + groups + ") AS t(b, a)) ranked WHERE r <= 1",
+	} {
+		if !h.check(q) || !strings.Contains(h.planOf(q).describe(), "QUALIFY") {
+			t.Errorf("ranking did not reach the grouped stage: %s", q)
+		}
+	}
+}

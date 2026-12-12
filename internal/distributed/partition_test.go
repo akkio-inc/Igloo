@@ -91,3 +91,39 @@ func TestTPCHPartitioned(t *testing.T) {
 		t.Errorf("only %d TPC-H queries partitioned a join", len(parted))
 	}
 }
+
+func TestPlannerPartitionedPredicates(t *testing.T) {
+	h := newHarness(t, 0, 0, 3)
+	h.addTable("a", "(SELECT i AS k, 0.5 AS probability FROM range(20000) t(i))", 5)
+	h.addTable("b", "range(20000) AS t(k)", 5)
+	h.co.maxBroadcast = 1
+	const join = " FROM a JOIN b ON a.k = b.k"
+	// Unmatched CASE arms produce the same NULL across partitions. A
+	// non-NULL struct can contain that same NULL field too.
+	for _, key := range []string{"CASE WHEN a.k < 0 THEN a.k END", "struct_pack(x := CASE WHEN a.k < 0 THEN a.k END)"} {
+		for _, q := range []string{
+			"SELECT " + key + " AS g, count(*)" + join + " GROUP BY 1",
+			"SELECT count(DISTINCT " + key + ")" + join,
+		} {
+			if !h.partitioned(q) {
+				t.Fatalf("no partitioned join for %s", q)
+			}
+		}
+	}
+	q := "SELECT count(*)" + join + " WHERE a.k >= 0 AND random() < a.probability"
+	got, _, plan, _, err := h.run(t.Context(), q, ModeOn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	for _, s := range plan.Stages {
+		calls += strings.Count(strings.ToLower(s.SQL), "random()")
+	}
+	if plan.exchanges("join") == 0 || calls != 1 {
+		t.Errorf("want one random draw after partitioning, got %d\n%s", calls, plan.describe())
+	}
+	// One draw keeps half the rows. Two keep a quarter.
+	if n := got[0][0].(int64); n < 9000 || n > 11000 {
+		t.Errorf("random filter kept %d of 20000 rows", n)
+	}
+}

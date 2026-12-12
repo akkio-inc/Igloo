@@ -54,7 +54,7 @@ func (pl *planner) markTopK(q node) {
 			if _, seen := defs[name]; seen {
 				dup[name] = true
 			}
-			defs[name] = child(child(child(en, "value"), "query"), "node")
+			defs[name] = child(en, "value")
 		}
 		return true
 	})
@@ -67,17 +67,18 @@ func (pl *planner) markTopK(q node) {
 	})
 	// readOnce returns the query a FROM item reads: a subquery's, or that of
 	// a common table expression nothing else reads.
-	readOnce := func(ref node) node {
+	readOnce := func(ref node) (node, []any) {
 		switch str(ref["type"]) {
 		case "SUBQUERY":
-			return subqueryNode(ref)
+			return subqueryNode(ref), referenceAliases(nil, ref)
 		case "BASE_TABLE":
 			name := strings.ToLower(str(ref["table_name"]))
 			if str(ref["schema_name"]) == "" && str(ref["catalog_name"]) == "" && refs[name] == 1 && !dup[name] {
-				return defs[name]
+				entry := defs[name]
+				return child(child(entry, "query"), "node"), referenceAliases(entry, ref)
 			}
 		}
-		return nil
+		return nil, nil
 	}
 	walk(q, func(s node) bool {
 		if str(s["type"]) == "SELECT_NODE" {
@@ -89,19 +90,19 @@ func (pl *planner) markTopK(q node) {
 
 // markConsumer marks the aggregations under s, if s keeps the rows a
 // relation it reads ranks within the first k.
-func (pl *planner) markConsumer(s node, readOnce func(node) node) {
-	r := readOnce(child(s, "from_table"))
+func (pl *planner) markConsumer(s node, readOnce func(node) (node, []any)) {
+	r, aliases := readOnce(child(s, "from_table"))
 	if !projectionOnly(r) || pl.hasAggregate(r["select_list"]) {
 		return
 	}
 	items := list(r, "select_list")
-	names := outputColumns(r, &scope{})
+	names := referenceNames(outputNames(r), aliases)
 	if len(names) != len(items) {
 		return
 	}
 	for _, c := range conjuncts(child(s, "where_clause")) {
 		if keep := pl.rankedKeep(c, names, items); keep != nil {
-			if pl.markRows(readOnce(child(r, "from_table")), keep, readOnce, 0) {
+			if pl.markRows(child(r, "from_table"), keep, readOnce, 0) {
 				// The rows it ranks are cut to the first k: its windows run
 				// where the rows come to, as before (see windowColumns).
 				r[rankedMark] = true
@@ -381,11 +382,12 @@ func substituteColumns(e node, names []string, items []any, noWindows bool) (nod
 	return out.(node), true
 }
 
-// markRows marks the aggregations whose rows make up query q with keep, a
-// condition over q's columns as names in its select list: q itself, the
+// markRows marks the aggregations read by ref with keep, a condition over
+// the columns as named at this reference: the query itself, the
 // branches of a UNION ALL, or what a projection reads. It reports whether
 // it marked every one of them.
-func (pl *planner) markRows(q node, keep node, readOnce func(node) node, depth int) bool {
+func (pl *planner) markRows(ref, keep node, readOnce func(node) (node, []any), depth int) bool {
+	q, aliases := readOnce(ref)
 	if q == nil || depth > maxTopKDepth {
 		return false
 	}
@@ -400,6 +402,7 @@ func (pl *planner) markRows(q node, keep node, readOnce func(node) node, depth i
 			first = child(first, "left")
 		}
 		names, _ := pl.selectItems(first, readOnce, 0)
+		names = referenceNames(names, aliases)
 		if names == nil {
 			return false
 		}
@@ -417,13 +420,14 @@ func (pl *planner) markRows(q node, keep node, readOnce func(node) node, depth i
 				all = false
 				continue
 			}
-			k, ok := substituteColumns(byPosition(keep, names), positions(len(names)), items, false)
+			k, ok := substituteColumns(keep, names, items, false)
 			all = ok && pl.markSelect(b, k, readOnce, depth+1) && all
 		}
 		return all
 	case "SELECT_NODE":
 		names, items := pl.selectItems(q, readOnce, 0)
-		if len(names) != len(items) {
+		names = referenceNames(names, aliases)
+		if names == nil || len(names) != len(items) {
 			return false
 		}
 		if k, ok := substituteColumns(keep, names, items, false); ok {
@@ -438,24 +442,25 @@ func (pl *planner) markRows(q node, keep node, readOnce func(node) node, depth i
 // a union's branches read their common table expressions, are the columns
 // of that, which the star passes through by name. Nil if they cannot be
 // told.
-func (pl *planner) selectItems(q node, readOnce func(node) node, depth int) ([]string, []any) {
+func (pl *planner) selectItems(q node, readOnce func(node) (node, []any), depth int) ([]string, []any) {
 	items := list(q, "select_list")
 	if str(q["type"]) != "SELECT_NODE" || len(items) != 1 || !projectionOnly(q) {
-		return outputColumns(q, &scope{}), items
+		return outputNames(q), items
 	}
 	star := items[0].(node)
 	if str(star["class"]) != "STAR" || str(star["relation_name"]) != "" || len(list(star, "exclude_list")) > 0 ||
 		len(list(star, "replace_list")) > 0 || len(list(star, "rename_list")) > 0 || star["columns"] == true || depth > maxTopKDepth {
-		return outputColumns(q, &scope{}), items
+		return outputNames(q), items
 	}
-	r := readOnce(child(q, "from_table"))
+	r, aliases := readOnce(child(q, "from_table"))
 	for r != nil && str(r["type"]) == "SET_OPERATION_NODE" {
 		r = child(r, "left")
 	}
-	if r == nil || len(list(child(q, "from_table"), "column_name_alias")) > 0 {
+	if r == nil {
 		return nil, nil
 	}
 	names, _ := pl.selectItems(r, readOnce, depth+1)
+	names = referenceNames(names, aliases)
 	if names == nil {
 		return nil, nil
 	}
@@ -474,7 +479,7 @@ func (pl *planner) selectItems(q node, readOnce func(node) node, depth int) ([]s
 // columns: if q aggregates, q itself; if it only projects what a relation
 // read once computes, that relation's aggregations. It reports whether it
 // marked every one.
-func (pl *planner) markSelect(q, keep node, readOnce func(node) node, depth int) bool {
+func (pl *planner) markSelect(q, keep node, readOnce func(node) (node, []any), depth int) bool {
 	// A window function of its own sees every row it reads, and would see
 	// only those the cut keeps: row_number() OVER (ORDER BY g) numbered the
 	// five groups kept 1 to 5.
@@ -482,7 +487,7 @@ func (pl *planner) markSelect(q, keep node, readOnce func(node) node, depth int)
 		return false
 	}
 	if projectionOnly(q) && !pl.hasAggregate(q["select_list"]) {
-		return pl.markRows(readOnce(child(q, "from_table")), keep, readOnce, depth+1)
+		return pl.markRows(child(q, "from_table"), keep, readOnce, depth+1)
 	}
 	if str(q["type"]) != "SELECT_NODE" || child(q, "qualify") != nil || len(list(q, "modifiers")) > 0 || len(list(q, "group_sets")) > 1 ||
 		str(q["aggregate_handling"]) != "STANDARD_HANDLING" ||
@@ -491,35 +496,6 @@ func (pl *planner) markSelect(q, keep node, readOnce func(node) node, depth int)
 	}
 	q[topKMark] = keep
 	return true
-}
-
-// positions names columns by their positions, for byPosition.
-func positions(n int) []string {
-	out := make([]string, n)
-	for i := range out {
-		out[i] = "__igloo_col_" + strconv.Itoa(i)
-	}
-	return out
-}
-
-// byPosition returns e with each column of names, by its last name, read
-// by its position instead (see positions): a union's branches name their
-// columns as they like.
-func byPosition(e node, names []string) node {
-	return rewrite(clone(e), func(n node) (node, bool) {
-		if str(n["class"]) != "COLUMN_REF" {
-			return nil, false
-		}
-		parts := columnNames(n)
-		for i, name := range names {
-			if strings.EqualFold(name, parts[len(parts)-1]) {
-				c := clone(n).(node)
-				c["column_names"] = []any{"__igloo_col_" + strconv.Itoa(i)}
-				return c, true
-			}
-		}
-		return nil, false
-	}).(node)
 }
 
 // ownTopK marks an aggregation whose own QUALIFY keeps the rows a ranking
@@ -564,7 +540,7 @@ func (a *aggregation) ownTopK() {
 		if err != nil {
 			return "", false
 		}
-		return canonical(stripAliases(e)), true
+		return canonical(bare(e)), true
 	}
 	w, err := a.substituteAliases(items[0].(node))
 	if err != nil {
@@ -635,25 +611,4 @@ func overStage(e node) bool {
 		return ok
 	})
 	return ok
-}
-
-// stripTopK returns n without marks of markTopK, a copy if it had any.
-func stripTopK(n node) node {
-	marked := false
-	walk(n, func(m node) bool {
-		_, top := m[topKMark]
-		_, ranked := m[rankedMark]
-		marked = marked || top || ranked
-		return !marked
-	})
-	if !marked {
-		return n
-	}
-	c := clone(n).(node)
-	walk(c, func(m node) bool {
-		delete(m, topKMark)
-		delete(m, rankedMark)
-		return true
-	})
-	return c
 }
