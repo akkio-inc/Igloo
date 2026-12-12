@@ -174,7 +174,8 @@ def coverage(shape, mapper: Mapper) -> Coverage:
 class TableUse:
     key: tuple[str, str, str]
     name: str
-    read_by: int = 0  # shapes
+    shapes: int = 0
+    read_by: int = 0
     written_by: int = 0
     executions: int = 0
     elapsed_ms: float = 0.0
@@ -195,6 +196,7 @@ def table_uses(shapes, mapper: Mapper, source_info: dict) -> list[TableUse]:
     for s in shapes:
         if s.cls in ("DDL", "other"):
             continue  # SHOW, GRANT and the like name objects without reading their data
+        counted = set()
         for refs, attr in ((s.reads, "read_by"), (s.writes, "written_by")):
             seen_keys = set()
             for r in refs:
@@ -203,6 +205,10 @@ def table_uses(shapes, mapper: Mapper, source_info: dict) -> list[TableUse]:
                 seen_keys.add(r.key)
                 u = uses.setdefault(r.key, TableUse(r.key, r.name))
                 setattr(u, attr, getattr(u, attr) + 1)
+                if r.key in counted:
+                    continue
+                counted.add(r.key)
+                u.shapes += 1
                 u.executions += s.executions
                 u.elapsed_ms += s.elapsed_ms_total
     for u in uses.values():

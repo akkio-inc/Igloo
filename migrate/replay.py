@@ -118,8 +118,9 @@ def replay(shape, cov: inventory.Coverage, igloo: Igloo, settings: Settings, res
     d = settings.source_dialect
     try:
         as_written = sqltext.rename_tables(shape.text, d, cov.text_renames('"'))
-    except Exception:  # noqa: BLE001 - the tokenizer rejects it; run it untouched
-        as_written = shape.text
+    except Exception:  # noqa: BLE001 - never bypass an explicit table mapping
+        result.outcome, result.reason = "not replayed", "could not safely resolve mapped table names"
+        return result
     problem = _read_only(as_written, d)
     if problem:
         result.outcome, result.reason = "not replayed", f"not run on Igloo: {problem}"
@@ -142,16 +143,15 @@ def _read_only(sql: str, dialect: str) -> str | None:
 
 
 def _sqlglot_attempt(shape, cov, igloo, settings, kw, renames=None,
-                     allowed_scratch: tuple[str, str] | None = None, before_run=None) -> Attempt:
+                     allowed_scratch: tuple[str, str] | None = None, before_run=None, destination=None) -> Attempt:
     d = settings.source_dialect
     quote = "`" if d == "databricks" else '"'
     try:
-        src = sqltext.rename_tables(shape.text, d, renames if renames is not None else cov.text_renames(quote))
+        src = sqltext.rename_tables(shape.text, d, renames if renames is not None else cov.text_renames(quote),
+                                    destination=destination)
     except Exception as e:  # noqa: BLE001
-        if allowed_scratch is not None:
-            return Attempt(how="sqlglot", sql=None, error_class="translation",
-                           error=f"could not rewrite table names: {sqltext.first_line(sqltext.redact_message(str(e)))}")
-        src = shape.text
+        return Attempt(how="sqlglot", sql=None, error_class="translation",
+                       error=f"could not rewrite table names: {sqltext.first_line(sqltext.redact_message(str(e)))}")
     t = statements.translate(src, read=d)
     if t.sql is None:
         return Attempt(how="sqlglot", sql=None, error_class="translation", error=t.error)
@@ -202,7 +202,8 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
     name = f"{target.key[2]}__{shape.id}_{settings.scratch_run}"
     scratch_t = (catalog, scratch, name)
     renames = dict(cov.renames)
-    renames[target.written] = scratch_t
+    if shape.target_must_exist:
+        renames[target.written] = scratch_t
     conn_sql = []
     if shape.target_must_exist:
         src = cov.renames.get(target.written)
@@ -218,7 +219,8 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
     d = settings.source_dialect
     text_renames = {k: inventory.qualified(v) for k, v in renames.items()}
     try:
-        as_written = sqltext.rename_tables(shape.text, d, text_renames)
+        as_written = sqltext.rename_tables(shape.text, d, text_renames,
+                                            destination=None if shape.target_must_exist else inventory.qualified(scratch_t))
     except Exception as e:  # noqa: BLE001
         result.outcome, result.reason = "not replayed", (
             f"could not rewrite table names: {sqltext.first_line(sqltext.redact_message(str(e)))}")
@@ -241,7 +243,7 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
     if err:
         result.outcome, result.reason = "not replayed", err
         return result
-    kw = dict(search_path=cov.search_path, max_rows=settings.max_rows)
+    kw = dict(search_path=cov.search_path, max_rows=settings.max_rows, write=True)
     result.attempts.append(igloo.run(as_written, "as written", **kw))
     if not result.attempts[0].ok:
         if settings.native:
@@ -253,7 +255,8 @@ def _replay_write(shape, cov, igloo: Igloo, settings: Settings, result: Result) 
         quote = "`" if d == "databricks" else '"'
         att = _sqlglot_attempt(shape, cov, igloo, settings, kw,
                                renames={k: inventory.qualified(v, quote) for k, v in renames.items()},
-                               allowed_scratch=allowed_scratch, before_run=prepare_scratch)
+                               allowed_scratch=allowed_scratch, before_run=prepare_scratch,
+                               destination=None if shape.target_must_exist else inventory.qualified(scratch_t, quote))
         result.attempts.append(att)
     if not settings.keep_scratch:
         try:
@@ -322,8 +325,11 @@ def rerun_check(shape, attempt: Attempt, rerun, uses_by_key: dict) -> dict:
         return out
     digest = compare.Digest(attempt.rows, attempt.checksum, attempt.columns or [],
                             loose=attempt.loose) if attempt.checksum else None
-    out["verdict"] = compare.verdict(digest, rerun.rows, rerun.checksum, rerun.loose) if digest else (
-        "rows match" if attempt.rows == rerun.rows else "rows differ")
+    if digest:
+        columns = rerun.columns if attempt.columns is not None else None
+        out["verdict"] = compare.verdict(digest, rerun.rows, rerun.checksum, rerun.loose, columns)
+    else:
+        out["verdict"] = "rows match" if attempt.rows == rerun.rows else "rows differ"
     if out["verdict"] == "values differ" and attempt.values is not None and rerun.values is not None:
         t = compare.tolerant(rerun.values, attempt.values)
         if t.equal:
@@ -333,11 +339,13 @@ def rerun_check(shape, attempt: Attempt, rerun, uses_by_key: dict) -> dict:
             cols = [(rerun.columns or [])[i] if i < len(rerun.columns or []) else str(i) for i in t.differing_columns]
             out["notes"].append(f"{t.differing_rows} of {rerun.rows} rows differ"
                                 + (f", in {', '.join(cols)}" if cols else ""))
-    if attempt.columns and rerun.columns and attempt.columns != rerun.columns:
+    if out["verdict"] == "columns differ":
+        out["notes"].append(f"column count differs: source {len(rerun.columns)}, Igloo {len(attempt.columns)}")
+    elif attempt.columns and rerun.columns and attempt.columns != rerun.columns:
         out["notes"].append("column names differ: " + ", ".join(
             f"{a} / {b}" for a, b in zip(rerun.columns, attempt.columns) if a != b)[:200])
-    if out["verdict"] == "values differ" and re.search(r"\b(LIMIT|TOP|FETCH)\b", shape.normalized):
-        out["explained_by"].append("a LIMIT can pick different rows among ties")
+    if out["verdict"] == "values differ" and shape.reads and re.search(r"\b(LIMIT|TOP|FETCH)\b", shape.normalized):
+        out["notes"].append("A row limit can select different rows if the ordering leaves ties.")
     return out
 
 

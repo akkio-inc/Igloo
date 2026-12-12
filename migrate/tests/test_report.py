@@ -7,7 +7,7 @@ from unittest import mock
 
 from migrate import cli, cost, inventory, replay, report, workload
 from migrate.igloo import Attempt, IglooTable
-from migrate.sources import Meter, Spend, TableInfo
+from migrate.sources import Meter, Rerun, Spend, TableInfo
 
 PRICING = {"snowflake": {"price_per_credit": 3.0, "credits_per_hour": {"XS": 1, "S": 2}},
            "igloo": {"instance_per_hour": {"c7g.4xlarge": 0.578}}}
@@ -112,6 +112,50 @@ class ReportTest(unittest.TestCase):
         for secret in ("ann@example.com", "secret", "'big'", "= 42"):
             self.assertNotIn(secret, text)
         self.assertNotIn('"users": ["ANA"', json.dumps(rep), "user names appear only as counts")
+
+    def test_redaction_covers_every_serialized_field(self):
+        for dialect, sql, secret in [
+            ("databricks", "SELECT * FROM read_files('file_canary_183')", "file_canary_183"),
+            ("snowflake", "SELECT * FROM TABLE(information_schema.query_history(user_name=>'user_canary_731'))", "user_canary_731"),
+            ("snowflake", "SELECT '" + "x" * 100000 + "truncated_canary_419", "truncated_canary_419"),
+        ]:
+            with self.subTest(dialect=dialect, secret=secret):
+                g = workload.Group("g", sql, "q", "SELECT", "d", "s", 1, 1, 0)
+                [s] = workload.build_shapes([g], dialect)
+                mapper = inventory.Mapper([], "lake", [])
+                results, _, _ = replay.plan([s], mapper, replay.Settings(dialect, None, 100, False, None), 1, "time", 0)
+                r = results[s.id]
+                r.outcome = "failed"
+                ours = Attempt("as written", sql, ok=True, rows=1, checksum="x", columns=["x"])
+                theirs = Rerun(ok=True, rows=1, checksum="y", columns=[f"'{secret}'"])
+                r.comparison = {"rerun": replay.rerun_check(s, ours, theirs, {})}
+                r.attempts = [Attempt("sqlglot", sql, error_class="syntax", error=f"bad input '{secret}",
+                                      warnings=[f"cannot translate '{secret}'"])]
+                rep = report.build(shapes=[s], results=results, uses=inventory.table_uses([s], mapper, {}),
+                                   meta={"source": dialect}, igloo_info={}, settings={}, cost={}, dialect=dialect,
+                                   show_literals=False)
+                for text in (json.dumps(rep), report.render_html(rep), report.markdown(rep)):
+                    self.assertNotIn(secret, text)
+                if dialect == "databricks":
+                    self.assertEqual(rep["shapes"][0]["reads"], ["READ_FILES"])
+
+    def test_match_rate_includes_limited_and_explained_differences(self):
+        queries = ["SELECT 1 AS v LIMIT 1", "SELECT * FROM t ORDER BY id LIMIT 1",
+                   "SELECT * FROM t ORDER BY rank LIMIT 1", "SELECT * FROM t LIMIT 1", "SELECT CURRENT_DATE", "SELECT 42"]
+        shapes = workload.build_shapes([workload.Group(str(i), q, "q", "SELECT", "d", "s", 1, 1, 0)
+                                        for i, q in enumerate(queries)], "snowflake")
+        results = {}
+        for s in shapes:
+            a = Attempt("as written", s.text, ok=True, rows=1, checksum="x", columns=["v"])
+            rr = Rerun(ok=True, rows=1, checksum="x" if s.text == "SELECT 42" else "y", columns=["v"])
+            check = replay.rerun_check(s, a, rr, {})
+            if "LIMIT" in s.text:
+                self.assertEqual(check["explained_by"], [])
+                self.assertEqual(any("row limit" in note for note in check["notes"]), bool(s.reads))
+            results[s.id] = replay.Result(s.id, "unchanged", attempts=[a], comparison={"rerun": check})
+        rep = report.build(shapes=shapes, results=results, uses=[], meta={}, igloo_info={}, settings={}, cost={},
+                           dialect="snowflake", show_literals=False)
+        self.assertEqual(rep["comparison"]["rerun_match_rate"], 1 / 6)
 
     def test_show_literals(self):
         rep, _ = build(show_literals=True)

@@ -21,6 +21,37 @@ def burst(q01_error=None):
 
 
 class MergeTest(unittest.TestCase):
+    def test_counts_disagree_only_within_the_same_suite_and_scale(self):
+        a, b, c, other = burst(), burst(), burst(), burst()
+        a["queries"][0].update(rows=45, warm_rows=[46])
+        b.update(platform="igloo")
+        b["queries"][0]["rows"] = 45
+        c.update(platform="databricks")  # old file without counts
+        other.update(scale=100)
+        other["queries"][0]["rows"] = 47
+        for result in report.merge([a, b, c, other]):
+            summary = report.summarize(result)
+            if result["scale"] == 100:
+                self.assertEqual(summary["excluded"], {})
+                self.assertEqual(summary["cold"], 3)
+            else:
+                self.assertEqual(summary["excluded"], {"q01": {"snowflake": [45, 46], "igloo": [45]}})
+                self.assertEqual((summary["cold"], summary["warm"]), (1, 0.5))
+                self.assertNotIn("q01", summary["per_query"])
+
+    def test_saved_results_expose_the_scale_10_disagreement(self):
+        paths = sorted((PRICING.parent / "results").glob("*.json"))
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["report.py", *map(str, paths)]), contextlib.redirect_stdout(out):
+            report.main()
+        text = out.getvalue()
+        self.assertIn("q13 at scale 10 returned databricks 45 rows, igloo 45 rows, snowflake 46 rows", text)
+        # Scale 100 is unaffected, including the published per-query times.
+        heading = "## Warm run time per query at scale 100"
+        old = (PRICING.parent / "results/report.md").read_text()
+        self.assertEqual(text.split(heading)[1], old.split(heading)[1])
+        self.assertEqual(text.count("| q13 |"), 1)
+
     def test_failed_attempts_are_counted(self):
         [merged] = report.merge([burst(), burst("OperationalError: connection lost"), burst()])
         s = report.summarize(merged)

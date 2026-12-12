@@ -309,8 +309,11 @@ services:
         }
         if s3_curl -fs -o /dev/null -I "$$url"; then
           echo "bucket $$S3_BUCKET exists"
-        else
-          s3_curl -fsS -X PUT "$$url" && echo "created bucket $$S3_BUCKET"
+        elif s3_curl -fsS -X PUT "$$url"; then
+          echo "created bucket $$S3_BUCKET"
+        elif ! s3_curl -fsS -o /dev/null -I "$$url"; then
+          echo "could not create or access bucket $$S3_BUCKET" >&2
+          exit 1
         fi
         # What a stopped write had uploaded can be recovered, and so holds its
         # rows: Igloo aborts what it can see to, and this the rest. Also expire

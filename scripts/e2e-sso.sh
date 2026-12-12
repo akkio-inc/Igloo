@@ -14,10 +14,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-project="${E2E_PROJECT:-igloo-e2e-sso}"
-sql_port="${E2E_SQL_PORT:-15533}"
-http_port="${E2E_HTTP_PORT:-18532}"
-console_port="${E2E_CONSOLE_PORT:-18543}"
+# shellcheck source=/dev/null
+source "$root/scripts/e2e-common.sh"
+project="${E2E_PROJECT:-igloo-e2e-sso-$(e2e_id)}"
 image="${E2E_IMAGE:-$project:dev}"
 build=--build
 [ -z "${E2E_IMAGE:-}" ] || build=--no-build
@@ -28,13 +27,14 @@ env_file="$work/e2e.env"
 # head closing the pipe ends tr with SIGPIPE, which pipefail would report.
 keycloak_admin_password="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)"
 
-compose() {
-  docker compose -p "$project" --project-directory "$root/deploy/single-vm" \
-    -f "$root/deploy/single-vm/docker-compose.yml" -f "$work/sso.yml" --env-file "$env_file" "$@"
-}
+compose() { e2e_compose sso "$@"; }
 
 cleanup() {
   status=$?
+  if ! e2e_owns_claim || ! e2e_check_project; then
+    echo "Refusing cleanup of $project: cannot verify ownership" >&2
+    exit 1
+  fi
   if [ "$status" -ne 0 ]; then
     echo "--- igloo logs"
     compose logs --no-color --tail 80 igloo || true
@@ -48,9 +48,12 @@ cleanup() {
   else
     echo "kept the stack: docker compose -p $project -f ... --env-file $env_file ..."
   fi
+  e2e_release
   exit "$status"
 }
+e2e_start_project
 trap cleanup EXIT
+e2e_ports
 
 failures=0
 pass() { printf '  ok    %s\n' "$1"; }
@@ -65,8 +68,7 @@ printf 'e2e-only-client-secret\n' >"$work/tls/client-secret"
 chmod 644 "$work/tls/client-secret"
 
 "$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s/^IGLOO_PORT=.*/IGLOO_PORT=$sql_port/" -e "s/^IGLOO_HTTP_PORT=.*/IGLOO_HTTP_PORT=$http_port/" \
-  -e "s/^IGLOO_CONSOLE_PORT=.*/IGLOO_CONSOLE_PORT=$console_port/" -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
+sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
 admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 
 cat >"$work/sso.yml" <<EOF

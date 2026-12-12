@@ -129,6 +129,20 @@ class CostTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mixed.load_prices(mixed.parse(["run", "--coordinator", "no.such"]))
 
+    def test_missing_or_invalid_gauge_falls_back_to_history_but_zero_is_measured(self):
+        args = mixed.parse(["run"])
+        res = {"t0": 0.0, "t1": 30.0, "records": [], "skipped": {}}
+        hist = [("dashboard", "delivery.kpis", 0, 30000, 4, 0)]
+        for value in ("", "NaN", "+Inf", "-1", "bad", "0"):
+            page = "unrelated 1" if not value else "igloo_distributed_workers " + value
+            s = mixed.WorkerSampler("http://x", fetch=lambda _: page)
+            s.tick(s.read(), 1.0)
+            out = mixed.report(res, hist, args, 0.85, 0.43, s)
+            self.assertEqual(s.failures, 0 if value == "0" else 1)
+            self.assertEqual(out["worker_seconds"], 0 if value == "0" else 120)
+        s = mixed.WorkerSampler("http://x", fetch=lambda _: 'igloo_distributed_workers{pool="a"} 4 123456')
+        self.assertEqual(s.read(), 4)
+
     def test_sampler(self):
         pages = iter(["# x\nigloo_distributed_workers 2\n", "igloo_distributed_workers 4\n"])
         s = mixed.WorkerSampler("http://x", fetch=lambda u: next(pages, "igloo_distributed_workers 4\n"))

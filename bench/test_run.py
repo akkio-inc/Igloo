@@ -55,6 +55,24 @@ class IglooTest(unittest.TestCase):
             run.main()
             return conn.log, json.loads(pathlib.Path(d, "out.json").read_text())
 
+    def test_warm_results_keep_their_own_cardinality_and_fingerprint(self):
+        with mock.patch.object(FakeCursor, "fetchall", side_effect=[[(1,)], [(2,), (3,)]] * 22):
+            _, out = self.run_igloo("off")
+        for q in out["queries"]:
+            self.assertEqual((q["rows"], q["warm_rows"]), (1, [2]))
+            self.assertNotEqual(q["fingerprint"], q["warm_fingerprints"][0])
+
+    @mock.patch.dict(os.environ, {"SNOWFLAKE_WAREHOUSE": "BI_WH"})
+    def test_snowflake_generation_uses_exact_warehouse(self):
+        conn = mock.Mock()
+        cursor = conn.cursor.return_value
+        cursor.description = [("NAME",), ("GENERATION",)]
+        cursor.fetchall.return_value = [("BI1WH", "2"), ("BI_WH", "1")]
+        self.assertEqual(run.snowflake_generation(conn), 1)
+        cursor.fetchall.return_value = [("BI1WH", "2")]
+        self.assertIsNone(run.snowflake_generation(conn))
+        self.assertEqual(cursor.close.call_count, 2)
+
     def test_result_cache_off(self):
         log, out = self.run_igloo("off")
         self.assertEqual(log[:2], ["SET igloo_result_cache = off", "SHOW igloo_result_cache"])

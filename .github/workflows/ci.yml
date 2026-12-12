@@ -461,6 +461,9 @@ jobs:
       - name: Load the image
         run: docker load --input "$RUNNER_TEMP/igloo-ci.tar.gz"
 
+      - name: Check test stack isolation, port allocation and bucket initialization
+        run: python3 -W error::ResourceWarning -m unittest discover -s scripts -p test_e2e.py
+
       # scripts/e2e.sh prints Igloo's logs itself when a check fails.
       - name: Run the end-to-end tests against the Docker Compose stack
         env:

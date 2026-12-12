@@ -101,7 +101,10 @@ def account_usage_sql(f: Filters, attribution: bool, access: bool) -> tuple[str,
     scanned the whole period's access history each time)."""
     params: dict = {}
     ok = "q.execution_status = 'SUCCESS'"
-    credits = "SUM(a.credits_attributed_compute)" if attribution else "NULL"
+    credits = ("SUM(a.credits_attributed_compute) AS credits, "
+               "COUNT(a.credits_attributed_compute) AS attributed_executions, "
+               "SUM(IFF(a.credits_attributed_compute IS NULL, 0, COALESCE(q.execution_time, 0))) AS attributed_ms"
+               if attribution else "NULL AS credits, 0 AS attributed_executions, 0 AS attributed_ms")
     join = ("LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY a ON a.query_id = q.query_id "
             "AND a.start_time >= %(start)s::TIMESTAMP_TZ AND a.start_time < %(end)s::TIMESTAMP_TZ"
             if attribution else "")
@@ -109,11 +112,11 @@ def account_usage_sql(f: Filters, attribution: bool, access: bool) -> tuple[str,
     groups = f"""SELECT
   COALESCE(q.query_parameterized_hash, q.query_hash, SHA2(q.query_text)) AS key,
   q.database_name AS database, q.schema_name AS schema, q.query_type AS source_type,
-  COUNT(*) AS executions, COUNT_IF({ok}) AS succeeded, COUNT_IF(NOT ({ok})) AS failed,
+  COUNT(*) AS executions, COALESCE(COUNT_IF({ok}), 0) AS succeeded, COALESCE(COUNT_IF(NOT ({ok})), 0) AS failed,
   SUM(q.total_elapsed_time) AS elapsed_ms_total, SUM(q.execution_time) AS execution_ms_total,
   MEDIAN(IFF({ok}, q.total_elapsed_time, NULL)) AS elapsed_ms_median,
   MEDIAN(IFF({ok}, {ROWS}, NULL)) AS rows_median,
-  SUM(q.bytes_scanned) AS bytes_scanned_total, {credits} AS credits,
+  SUM(q.bytes_scanned) AS bytes_scanned_total, {credits},
   COALESCE(MAX_BY(q.query_text, IFF({ok}, q.start_time, NULL)), MAX_BY(q.query_text, q.start_time)) AS text,
   COALESCE(MAX_BY(q.query_id, IFF({ok}, q.start_time, NULL)), MAX_BY(q.query_id, q.start_time)) AS query_id,
   MAX_BY({ROWS}, IFF({ok}, q.start_time, NULL)) AS rows_last,
@@ -151,20 +154,23 @@ def groups_from_account_usage(rows: list[dict]) -> tuple[list[workload.Group], d
         read = written = None
         if r.get("direct_objects_accessed") is not None or r.get("objects_modified") is not None:
             read, written = objects_from_access_history(r)
+        succeeded, failed = int(r["succeeded"] or 0), int(r["failed"] or 0)
         groups.append(workload.Group(
             tables_read=read, tables_written=written,
             key=str(r["key"]), text=r["text"] or "", query_id=r.get("query_id"), source_type=r.get("source_type"),
             database=r.get("database"), schema=r.get("schema"), executions=int(r["executions"]),
-            succeeded=int(r["succeeded"]), failed=int(r["failed"]), elapsed_ms_total=num(r["elapsed_ms_total"]) or 0,
+            succeeded=succeeded, failed=failed, elapsed_ms_total=num(r["elapsed_ms_total"]) or 0,
             execution_ms_total=num(r["execution_ms_total"]) or 0, elapsed_ms_median=num(r.get("elapsed_ms_median")),
             rows_median=num(r.get("rows_median")),
             rows_last=None if r.get("rows_last") is None else int(r["rows_last"]),
             bytes_scanned_total=num(r.get("bytes_scanned_total")), credits=num(r.get("credits")),
+            attributed_executions=int(r["attributed_executions"]) if r.get("attributed_executions") is not None else None,
+            attributed_ms=num(r.get("attributed_ms")),
             users=json_list(r.get("users")), roles=json_list(r.get("roles")),
             warehouses=json_list(r.get("warehouses")),
             warehouse_sizes=[size_name(s) for s in json_list(r.get("warehouse_sizes"))],
             first_seen=iso(r.get("first_seen")), last_seen=iso(r.get("last_seen")), rep_start=iso(r.get("rep_start")),
-            error=r.get("error") if not int(r["succeeded"]) else None,
+            error=r.get("error") if not succeeded else None,
         ))
         totals = {"groups": int(r["all_groups"]), "executions": int(r["all_executions"]),
                   "elapsed_ms": num(r["all_elapsed_ms"])}
@@ -181,7 +187,7 @@ SELECT query_id, query_text, database_name, schema_name, query_type, user_name, 
 FROM TABLE(SNOWFLAKE.INFORMATION_SCHEMA.QUERY_HISTORY(
   END_TIME_RANGE_START => %(start)s::TIMESTAMP_LTZ, END_TIME_RANGE_END => %(end)s::TIMESTAMP_LTZ,
   RESULT_LIMIT => {INFO_SCHEMA_LIMIT}))"""
-    return sql, {"start": iso(start), "end": iso(end)}
+    return sql, {"start": start.isoformat(), "end": end.isoformat()}
 
 
 def executions_from_info_schema(rows: list[dict], f: Filters) -> list[dict]:
@@ -387,7 +393,7 @@ class Snowflake:
             else:
                 if start > f.start:
                     meta["notes"].append(f"The period was shortened to start at {iso(start)}.")
-                self._info_schema(start, f.end, rows)
+                self._info_schema(start, f.end, rows, meta["notes"])
             execs = executions_from_info_schema(rows, f)
             groups = workload.aggregate_rows(execs)
             groups.sort(key=lambda g: -g.elapsed_ms_total)
@@ -426,31 +432,35 @@ class Snowflake:
             meta["tables"] = "SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY"
         return groups_from_account_usage(rows)
 
-    def _info_schema(self, start: dt.datetime, end: dt.datetime, out: list[dict]):
+    def _info_schema(self, start: dt.datetime, end: dt.datetime, out: list[dict], notes: list[str]):
         # A day at a time; a window that hits the row limit is split.
         seen: set[str] = set()
         step = dt.timedelta(days=1)
         t = start
         while t < end:
-            self._window(t, min(t + step, end), out, seen)
+            self._window(t, min(t + step, end), out, seen, notes)
             t += step
 
-    def _window(self, start, end, out, seen: set[str] | None = None):
+    def _window(self, start, end, out, seen: set[str] | None = None, notes=None):
         if seen is None:
             seen = set()
         rows = self._run(*info_schema_sql(start, end))
-        if len(rows) >= INFO_SCHEMA_LIMIT and end - start > dt.timedelta(minutes=1):
-            mid = start + (end - start) / 2
-            self._window(start, mid, out, seen)
-            self._window(mid, end, out, seen)
-        else:
-            for r in rows:
-                qid = r.get("query_id")
-                if qid is not None:
-                    if qid in seen:
-                        continue
-                    seen.add(qid)
-                out.append(r)
+        if len(rows) >= INFO_SCHEMA_LIMIT:
+            if end - start > dt.timedelta.resolution:
+                mid = start + (end - start) // 2
+                self._window(start, mid, out, seen, notes)
+                self._window(mid, end, out, seen, notes)
+                return
+            if notes is not None:
+                notes.append(f"Incomplete extract: QUERY_HISTORY returned its limit of {INFO_SCHEMA_LIMIT:,} "
+                             f"rows between {start.isoformat()} and {end.isoformat()}.")
+        for r in rows:
+            qid = r.get("query_id")
+            if qid is not None:
+                if qid in seen:
+                    continue
+                seen.add(qid)
+            out.append(r)
 
     def table_info(self, refs) -> dict[tuple, TableInfo]:
         """Rows, bytes and last change of each table, from each database's

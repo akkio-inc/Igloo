@@ -18,31 +18,27 @@ set -Eeuo pipefail
 exec 3>&1 4>&2
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-project="${E2E_PROJECT:-igloo-e2e}"
-sql_port="${E2E_SQL_PORT:-15433}"
-http_port="${E2E_HTTP_PORT:-18432}"
-console_port="${E2E_CONSOLE_PORT:-18443}"
-flight_port="${E2E_FLIGHT_PORT:-13137}"
-iceberg_port="${E2E_ICEBERG_PORT:-18181}"
-sharing_port="${E2E_SHARING_PORT:-18444}"
+# shellcheck source=/dev/null
+source "$root/scripts/e2e-common.sh"
+project="${E2E_PROJECT:-igloo-e2e-$(e2e_id)}"
 image="${E2E_IMAGE:-$project:dev}"
 build=--build
 [ -z "${E2E_IMAGE:-}" ] || build=--no-build
-pool_port="${E2E_POOL_PORT:-15434}"
+pool_port="${E2E_POOL_PORT:-0}"
 work="$(mktemp -d)"
 env_file="$work/e2e.env"
 
-compose() {
-  docker compose -p "$project" --project-directory "$root/deploy/single-vm" --env-file "$env_file" "$@"
-}
+compose() { e2e_compose base "$@"; }
 
 # compose_pools adds the example compute pool (deploy/single-vm/compute-pool.yml).
-compose_pools() {
-  compose -f "$root/deploy/single-vm/docker-compose.yml" -f "$root/deploy/single-vm/compute-pool.yml" "$@"
-}
+compose_pools() { e2e_compose pools "$@"; }
 
 cleanup() {
   status=$?
+  if ! e2e_owns_claim || ! e2e_check_project; then
+    echo "Refusing cleanup of $project: cannot verify ownership" >&2
+    exit 1
+  fi
   if [ "$status" -ne 0 ]; then
     echo "--- igloo logs" >&3
     compose logs --no-color --tail 80 igloo >&3 2>&4 || true
@@ -55,9 +51,12 @@ cleanup() {
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..." >&3
   fi
+  e2e_release
   exit "$status"
 }
+e2e_start_project
 trap cleanup EXIT
+e2e_ports
 # A command outside the checks that fails ends the run; say which. A
 # failure inside a command substitution is its caller's to handle, as in
 # got="$(psql_as ...)" || true, so only the run's own shell says so.
@@ -70,10 +69,7 @@ pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
 "$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s/^IGLOO_PORT=.*/IGLOO_PORT=$sql_port/" -e "s/^IGLOO_HTTP_PORT=.*/IGLOO_HTTP_PORT=$http_port/" \
-  -e "s/^IGLOO_CONSOLE_PORT=.*/IGLOO_CONSOLE_PORT=$console_port/" -e "s/^IGLOO_FLIGHT_PORT=.*/IGLOO_FLIGHT_PORT=$flight_port/" \
-  -e "s/^IGLOO_ICEBERG_PORT=.*/IGLOO_ICEBERG_PORT=$iceberg_port/" -e "s/^IGLOO_SHARING_PORT=.*/IGLOO_SHARING_PORT=$sharing_port/" \
-  -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
+sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
 # Maintain tables every few seconds, so the maintenance checks need not wait
 # an hour.
 echo "IGLOO_MAINTENANCE_INTERVAL=5s" >>"$env_file"
@@ -102,9 +98,15 @@ echo "starting the stack"
 compose up -d "$build" --wait --wait-timeout 300 >/dev/null
 
 network="${project}_default"
+published_port() { compose port igloo "$1" | sed 's/.*://'; }
+console_port=$(published_port 8443)
+flight_port=$(published_port 31337)
+iceberg_port=$(published_port 8181)
+sharing_port=$(published_port 8444)
+http_port=$(published_port 8080)
 
 # An OpenLineage endpoint that prints the events it receives.
-docker run -d --name "$project-lineage" --network "$network" --network-alias lineage python:3.12-slim python -u -c '
+docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-lineage" --network "$network" --network-alias lineage python:3.12-slim python -u -c '
 import http.server, sys
 class Receiver(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
@@ -1587,7 +1589,7 @@ class Hook(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("", 8080), Hook).serve_forever()
 EOF
 )
-docker run -d --name "$project-hooks" --network "$network" --network-alias hooks python:3.12-slim \
+docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-hooks" --network "$network" --network-alias hooks python:3.12-slim \
   python -u -c "$hooks_py" >/dev/null
 for _ in $(seq 1 30); do
   docker exec "$project-hooks" python -c "import socket; socket.create_connection(('localhost', 8080))" >/dev/null 2>&1 && break
@@ -1899,9 +1901,9 @@ echo "connections to other databases"
 # before the restart below and checked after it.
 crm_password=crm-password-1
 ops_password=ops-password-1
-docker run -d --name "$project-crm" --network "$network" -e POSTGRES_USER=crm -e POSTGRES_PASSWORD="$crm_password" \
+docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-crm" --network "$network" -e POSTGRES_USER=crm -e POSTGRES_PASSWORD="$crm_password" \
   -e POSTGRES_DB=crm postgres:17 >/dev/null
-docker run -d --name "$project-ops" --network "$network" -e MYSQL_ROOT_PASSWORD=root-password-1 -e MYSQL_DATABASE=ops \
+docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-ops" --network "$network" -e MYSQL_ROOT_PASSWORD=root-password-1 -e MYSQL_DATABASE=ops \
   -e MYSQL_USER=ops -e MYSQL_PASSWORD="$ops_password" mysql:8.4 >/dev/null
 until docker exec "$project-crm" pg_isready -U crm -d crm >/dev/null 2>&1; do sleep 1; done
 until docker exec "$project-ops" mysql -h127.0.0.1 -uops -p"$ops_password" -e 'SELECT 1' ops >/dev/null 2>&1; do sleep 2; done
@@ -2026,6 +2028,7 @@ psql_admin -c "CREATE TABLE cached AS SELECT range AS n, md5(range::VARCHAR) AS 
 cached="$(psql_admin -c "SELECT sum(n), max(s) FROM cached")"
 compose restart igloo >/dev/null
 compose up -d --wait --wait-timeout 120 igloo >/dev/null
+http_port=$(published_port 8080)
 expect "data survives a restart" "3" walt walt-password-1 "SELECT count(*) FROM e2e"
 if curl -s "http://127.0.0.1:$http_port/metrics" | grep '^igloo_cache_limit_bytes 0$' >/dev/null; then
   printf '  skip  %s\n' "read cache: paused, the disk is almost full"

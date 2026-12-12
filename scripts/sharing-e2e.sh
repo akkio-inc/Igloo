@@ -17,21 +17,21 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-project="${E2E_PROJECT:-igloo-sharing-e2e}"
-sql_port="${E2E_SQL_PORT:-25433}"
-http_port="${E2E_HTTP_PORT:-28432}"
-console_port="${E2E_CONSOLE_PORT:-28443}"
-sharing_port="${E2E_SHARING_PORT:-28444}"
+# shellcheck source=/dev/null
+source "$root/scripts/e2e-common.sh"
+project="${E2E_PROJECT:-igloo-sharing-e2e-$(e2e_id)}"
 reference_image="deltaio/delta-sharing-server:${DELTA_SHARING_SERVER_VERSION:-0.7.8}"
 work="$(mktemp -d)"
 env_file="$work/e2e.env"
 
-compose() {
-  docker compose -p "$project" --project-directory "$root/deploy/single-vm" --env-file "$env_file" "$@"
-}
+compose() { e2e_compose base "$@"; }
 
 cleanup() {
   status=$?
+  if ! e2e_owns_claim || ! e2e_check_project; then
+    echo "Refusing cleanup of $project: cannot verify ownership" >&2
+    exit 1
+  fi
   if [ "$status" -ne 0 ]; then
     echo "--- igloo logs"
     compose logs --no-color --tail 80 igloo || true
@@ -46,18 +46,19 @@ cleanup() {
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
   fi
+  e2e_release
   exit "$status"
 }
+e2e_start_project
 trap cleanup EXIT
+e2e_ports
 
 failures=0
 pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
 "$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s/^IGLOO_PORT=.*/IGLOO_PORT=$sql_port/" -e "s/^IGLOO_HTTP_PORT=.*/IGLOO_HTTP_PORT=$http_port/" \
-  -e "s/^IGLOO_CONSOLE_PORT=.*/IGLOO_CONSOLE_PORT=$console_port/" -e "s/^IGLOO_SHARING_PORT=.*/IGLOO_SHARING_PORT=$sharing_port/" \
-  -e "s/^IGLOO_IMAGE=.*/IGLOO_IMAGE=$project:dev/" "$env_file"
+sed -i.bak -e "s/^IGLOO_IMAGE=.*/IGLOO_IMAGE=$project:dev/" "$env_file"
 admin_password="$(grep '^IGLOO_ADMIN_PASSWORD=' "$env_file" | cut -d= -f2)"
 s3_key="$(grep '^S3_ACCESS_KEY_ID=' "$env_file" | cut -d= -f2)"
 s3_secret="$(grep '^S3_SECRET_ACCESS_KEY=' "$env_file" | cut -d= -f2)"
@@ -78,7 +79,7 @@ expect() {
 }
 
 echo "the Python client reads Igloo's share"
-sharing="http://127.0.0.1:$sharing_port/delta-sharing"
+sharing="http://$(compose port igloo 8444)/delta-sharing"
 psql_admin -c "CREATE TABLE campaigns (id INTEGER, client VARCHAR, spend DECIMAL(12,2), ts TIMESTAMP, day DATE,
   tags VARCHAR[], info STRUCT(a INTEGER, b VARCHAR))" >/dev/null
 psql_admin -c "INSERT INTO campaigns VALUES
@@ -152,7 +153,7 @@ cat >"$work/reference/core-site.xml" <<EOF
   <property><name>fs.s3a.connection.ssl.enabled</name><value>false</value></property>
 </configuration>
 EOF
-docker run -d --name "$project-reference" --network "$network" --network-alias reference \
+docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-reference" --network "$network" --network-alias reference \
   -v "$work/reference/server.yaml:/config/server.yaml:ro" -v "$work/reference/core-site.xml:/opt/docker/conf/core-site.xml:ro" \
   -e AWS_ACCESS_KEY_ID="$s3_key" -e AWS_SECRET_ACCESS_KEY="$s3_secret" \
   "$reference_image" -- --config /config/server.yaml >/dev/null

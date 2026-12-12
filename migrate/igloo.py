@@ -125,6 +125,8 @@ class Igloo:
         conn = psycopg.connect(self.dsn, autocommit=True, connect_timeout=30, application_name=APPLICATION,
                                **({"password": self.password} if self.password else {}))
         try:
+            from psycopg.types.json import set_json_loads
+            set_json_loads(compare.load_json, conn)
             conn.execute(f"SET statement_timeout = '{int(self.timeout)}s'")
             conn.execute(f"SET query_tag = '{APPLICATION}'")
             if dialect:
@@ -200,9 +202,9 @@ class Igloo:
         return sorted(out.values(), key=lambda t: t.key), lake
 
     def run(self, sql: str, how: str, *, search_path: str | None, dialect: str | None = None, max_rows: int,
-            count_only: bool = False, warnings: list[str] | None = None) -> Attempt:
-        """Runs one statement and digests its result. With count_only, the
-        server counts the rows instead of sending them."""
+            count_only: bool = False, write: bool = False, warnings: list[str] | None = None) -> Attempt:
+        """Bound query responses on the server and count oversized results.
+        Writes must run exactly once without a SELECT wrapper."""
         attempt = Attempt(how=how, sql=sql, warnings=warnings or None)
         try:
             conn = self.conn(dialect)
@@ -210,8 +212,13 @@ class Igloo:
             attempt.error_class, attempt.error = "connection lost", sqltext.first_line(str(e))
             return attempt
         text = _strip_trailing_semicolon(sql, dialect)
+        # A regular psycopg cursor buffers execute() in full. Limit the
+        # server response even when the historical row count is wrong.
+        source = f"(\n{text}\n) AS igloo_migrate_q"
         if count_only:
-            text = f"SELECT count(*) FROM (\n{text}\n) AS igloo_migrate_q"
+            text = f"SELECT count(*) FROM {source}"
+        elif not write:
+            text = f"SELECT * FROM {source} LIMIT {int(max_rows) + 1}"
         # statement_timeout bounds the server; this bounds the client, should
         # the server not answer at all.
         timer = threading.Timer(self.timeout + 30, lambda: _cancel(conn))
@@ -239,7 +246,10 @@ class Igloo:
                         d = None
                         attempt.columns = [c.lower() for c in cols]
                         attempt.checksum = None
-                        attempt.rows = None
+                        if not write:
+                            cur.execute(f"SELECT count(*) FROM {source}")
+                            attempt.rows = cur.fetchone()[0]
+                            attempt.counted = True
                 attempt.seconds = time.perf_counter() - start
             if d is not None:
                 attempt.rows, attempt.checksum, attempt.loose, attempt.columns = d.rows, d.checksum, d.loose, d.columns

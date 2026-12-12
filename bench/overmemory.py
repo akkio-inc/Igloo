@@ -81,24 +81,39 @@ ANSWER_ROWS = 1000   # answers up to this many rows are kept whole, to show a mi
 
 
 def norm(v):
-    """A value as both sides of a comparison see it: numbers to 6 significant
-    digits (a distributed sum of doubles adds in another order), times as
-    ISO text."""
+    """Keep exact digits. Distributed floating-point sums can differ
+    in their last digits because workers add in a different order."""
     if v is None or isinstance(v, bool):
         return v
-    if isinstance(v, (int, float, decimal.Decimal)):
-        x = float(v)
-        if x != x:
-            return "nan"
-        r = float(f"{x:.6g}")
-        return 0.0 if r == 0.0 else r
+    if isinstance(v, float):
+        v = decimal.Decimal(f"{v:.6g}")
+    if isinstance(v, (int, decimal.Decimal)):
+        if not v:
+            return 0.0
+        if isinstance(v, decimal.Decimal) and not v.is_finite():
+            return str(v).lower()
+        return v
     if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
         return v.isoformat()
     return str(v)
 
 
+def _encode(v):
+    # Keep the reference file's JSON number format without routing exact
+    # integers or decimals through a float, even beyond 28 digits.
+    v = norm(v)
+    if isinstance(v, decimal.Decimal):
+        text = format(v, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text if "." in text else text + ".0"
+    if isinstance(v, int) and not isinstance(v, bool):
+        return str(v) + ".0"
+    return json.dumps(v)
+
+
 def normalized(rows):
-    return sorted(json.dumps([norm(v) for v in r]) for r in rows)
+    return sorted("[" + ", ".join(_encode(v) for v in r) + "]" for r in rows)
 
 
 def fingerprint(rows) -> str:

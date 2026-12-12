@@ -187,6 +187,15 @@ def _report(args, out, now, pricing, f, src, dialect, ex, shapes, igloo, version
     uses = inventory.table_uses(shapes, mapper, info)
     uses_by_key = {u.key: u for u in uses}
 
+    # The period the history covers, which a source may have shortened.
+    start, end = f.start, f.end
+    try:
+        start = parse_time(ex.meta["start"], now)
+        end = parse_time(ex.meta["end"], now)
+    except (KeyError, TypeError, ValueError):
+        pass
+    spend = src.spend(start, end) if src is not None else None
+
     scratch = (lake, args.scratch_schema) if args.replay_writes else None
     settings = replay.Settings(dialect, native, args.max_compare_rows, args.replay_writes, scratch,
                                args.keep_scratch)
@@ -212,14 +221,6 @@ def _report(args, out, now, pricing, f, src, dialect, ex, shapes, igloo, version
             r.comparison = {"history": replay.history_check(s, r.best, uses_by_key)}
     _compare_on_source(args, src, chosen, results, uses_by_key)
 
-    # The period the history covers, which a source may have shortened.
-    start, end = f.start, f.end
-    try:
-        start = parse_time(ex.meta["start"], now)
-        end = parse_time(ex.meta["end"], now)
-    except (KeyError, TypeError, ValueError):
-        pass
-    spend = src.spend(start, end) if src is not None else None
     machine = args.igloo_machine
     price = args.igloo_price_per_hour
     if price is None and machine:
@@ -269,7 +270,7 @@ def _compare_on_source(args, src, chosen, results, uses_by_key):
             continue
         # The re-run may take as long as the budget allows, and that is its
         # timeout, so the budget holds even if it runs longer than before.
-        allowed = src.meter.seconds_within(budget, args.timeout)
+        allowed = src.meter.seconds_within(budget, args.timeout) if budget > 0 else 0
         timeout = int(allowed) if allowed is not None else 0
         expect = (s.elapsed_ms_median or 1000) / 1000
         if timeout < max(1, expect):

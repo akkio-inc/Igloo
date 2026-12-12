@@ -101,8 +101,12 @@ def load_queries(suite: str, platform: str) -> list[tuple[str, str]]:
     return queries
 
 
-def run_query(conn, sql: str) -> tuple[float, int, str | None]:
-    """Runs sql; returns client seconds, rows and the server's query id."""
+def run_query(conn, sql: str) -> tuple[float, int, str | None, str]:
+    """Record the row count and order-independent fingerprint outside timing."""
+    if __package__:
+        from .overmemory import fingerprint
+    else:
+        from overmemory import fingerprint
     cur = conn.cursor()
     try:
         start = time.perf_counter()
@@ -110,7 +114,7 @@ def run_query(conn, sql: str) -> tuple[float, int, str | None]:
         rows = cur.fetchall()
         elapsed = time.perf_counter() - start
         query_id = getattr(cur, "sfqid", None) or getattr(cur, "query_id", None)
-        return elapsed, len(rows), query_id
+        return elapsed, len(rows), query_id, fingerprint(rows)
     finally:
         cur.close()
 
@@ -150,13 +154,17 @@ def snowflake_generation(conn) -> int | None:
     sets its credits per hour. Warehouses made before Gen2 existed report
     neither field and are Gen1."""
     cur = conn.cursor()
-    cur.execute("SHOW WAREHOUSES LIKE %s", (os.environ["SNOWFLAKE_WAREHOUSE"],))
-    cols = [c[0] for c in cur.description]
-    row = cur.fetchone()
-    cur.close()
-    if row is None:
+    name = os.environ["SNOWFLAKE_WAREHOUSE"]
+    try:
+        cur.execute("SHOW WAREHOUSES LIKE %s", (name,))
+        cols = [c[0].lower() for c in cur.description]
+        target = name.strip('"').upper()
+        rows = (dict(zip(cols, values)) for values in cur.fetchall())
+        info = next((row for row in rows if str(row.get("name") or "").upper() == target), None)
+    finally:
+        cur.close()
+    if info is None:
         return None
-    info = dict(zip(cols, row))
     if str(info.get("generation") or "").isdigit():
         return int(info["generation"])
     return 2 if str(info.get("resource_constraint") or "").endswith("GEN_2") else 1
@@ -226,13 +234,16 @@ def main() -> None:
 
     results = []
     for name, sql in queries:
-        entry = {"query": name, "cold": None, "warm": [], "rows": None, "error": None, "ids": []}
+        entry = {"query": name, "cold": None, "warm": [], "rows": None, "warm_rows": [],
+                 "fingerprint": None, "warm_fingerprints": [], "error": None, "ids": []}
         try:
-            entry["cold"], entry["rows"], qid = run_query(conn, sql)
+            entry["cold"], entry["rows"], qid, entry["fingerprint"] = run_query(conn, sql)
             entry["ids"].append(qid)
             for _ in range(args.runs):
-                elapsed, _, qid = run_query(conn, sql)
+                elapsed, rows, qid, fp = run_query(conn, sql)
                 entry["warm"].append(elapsed)
+                entry["warm_rows"].append(rows)
+                entry["warm_fingerprints"].append(fp)
                 entry["ids"].append(qid)
         except Exception as exc:  # noqa: BLE001 - record and go on to the next query
             entry["error"] = f"{type(exc).__name__}: {exc}"

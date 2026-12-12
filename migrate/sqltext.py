@@ -1,10 +1,7 @@
-"""Operations on SQL text that work from the tokens, without parsing it:
-the shape of a statement, redacting its literals, renaming tables in place.
+"""SQL normalization, literal redaction and in-place table renaming.
 
-Working from tokens rather than a parse tree keeps the statement exactly as
-it was written apart from what is changed, and works for statements that
-sqlglot cannot parse. Comments are not tokens, so they drop out of shapes
-and redacted text.
+Token offsets preserve the original text. For a WITH clause or a new
+table destination, the parse tree identifies which name each token binds.
 """
 
 from __future__ import annotations
@@ -13,6 +10,8 @@ import hashlib
 import re
 
 import sqlglot
+from sqlglot import exp
+from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.tokens import Token, TokenType
 
 # Tokens whose text is a value written in the statement.
@@ -119,25 +118,19 @@ def redact(sql: str, dialect: str) -> str:
     try:
         tokens = tokenize(sql, dialect)
     except Exception:  # noqa: BLE001
-        return _redact_text(sql)
+        return "[SQL omitted: could not safely redact]"
     out, pos = [], 0
     for t in tokens:
-        out.append(_strip_comments(sql[pos:t.start]))
+        # Only whitespace can be copied from gaps. Comments may nest.
+        gap = sql[pos:t.start]
+        out.append(gap if not gap or gap.isspace() else ("\n" if "\n" in gap else " "))
         out.append("?" if t.token_type in LITERALS else sql[t.start:t.end + 1])
         pos = t.end + 1
-    out.append(_strip_comments(sql[pos:]))
     return re.sub(r"[ \t]+\n", "\n", "".join(out)).strip()
 
 
-def _strip_comments(gap: str) -> str:
-    # Between tokens there is only whitespace and comments (-- , // and /* */).
-    return re.sub(r"--[^\n]*|//[^\n]*|/\*.*?\*/", "", gap, flags=re.S)
-
-
-def _redact_text(sql: str) -> str:
-    text = _strip_comments(sql)
-    text = re.sub(r"'(?:[^']|'')*'|\$\$.*?\$\$", "?", text, flags=re.S)
-    return re.sub(r"(?<![\w.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?\b", "?", text).strip()
+def _strip_comments(sql: str) -> str:
+    return re.sub(r"--[^\n]*|//[^\n]*|/\*.*?\*/", "", sql, flags=re.S)
 
 
 def redact_message(message: str | None) -> str | None:
@@ -147,7 +140,7 @@ def redact_message(message: str | None) -> str | None:
     if message is None:
         return None
     message = re.split(r"\n\s*LINE \d+:", message)[0]
-    message = re.sub(r"'(?:[^']|'')*'", "'?'", message)
+    message = re.sub(r"'(?:[^']|'')*(?:'|$)|\$\$.*?(?:\$\$|$)", "'?'", message, flags=re.S)
     return message.strip()
 
 
@@ -187,20 +180,52 @@ def _skip_dotted(tokens: list[Token], i: int) -> int:
     return j
 
 
-def _skip_parens(tokens: list[Token], i: int) -> int:
-    depth = 0
-    for j in range(i, len(tokens)):
-        if tokens[j].token_type == TokenType.L_PAREN:
-            depth += 1
-        elif tokens[j].token_type == TokenType.R_PAREN:
-            depth -= 1
-            if depth == 0:
-                return j
-    return len(tokens) - 1
+def cte_bound(node: exp.Expression, name: str) -> bool:
+    """A WITH binds in its query and later definitions, including nested
+    queries. A non-recursive definition can still read its own physical name."""
+    name = name.lower()
+    while (parent := node.parent) is not None:
+        if isinstance(parent, exp.With):
+            visible = parent.expressions[:node.index + int(bool(parent.args.get("recursive")))]
+            # Skip this WITH's owner: it would expose all definitions.
+            node = parent.parent
+        else:
+            clause = parent.args.get("with_")
+            visible = clause.expressions if clause else ()
+            node = parent
+        if any(c.alias_or_name.lower() == name for c in visible):
+            return True
+    return False
+
+
+def _scoped_positions(tree: exp.Expression) -> tuple[set[int], set[int]]:
+    """Source offsets of bindings that must survive a physical table rename."""
+    protected = set()
+    for table in tree.find_all(exp.Table):
+        if isinstance(table.this, exp.Identifier) and not table.db and cte_bound(table, table.name):
+            protected.add(table.this.meta.get("start"))
+    # An inner alias can have the same spelling as an unaliased outer
+    # table. Resolve the nearest FROM binding, including correlated columns.
+    physical = set()
+    for scope in traverse_scope(tree):
+        sources = {name.lower(): source for name, source in scope.references}
+        for col in scope.columns:
+            if not col.table or col.db:
+                continue
+            pos = col.args["table"].meta.get("start")
+            source = sources.get(col.table.lower())
+            if source is None or pos in protected or pos in physical:
+                continue
+            if (isinstance(source, exp.Table) and not source.alias
+                    and source.this.meta.get("start") not in protected):
+                physical.add(pos)
+            else:
+                protected.add(pos)
+    return protected, physical
 
 
 def _analyze_tokens(tokens: list[Token]):
-    """Find table-name positions, alias definitions, table aliases, and CTEs
+    """Find table-name positions, alias definitions and table aliases
     from the token stream alone."""
     n = len(tokens)
     table_pos: set[int] = set()
@@ -209,40 +234,7 @@ def _analyze_tokens(tokens: list[Token]):
     table_aliases: set[str] = set()
     aliased_tables: set[str] = set()
     unaliased_tables: set[str] = set()
-    ctes: set[str] = set()
 
-    # Pass 1: CTE definitions (WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] (...), ...)
-    for i, tok in enumerate(tokens):
-        if tok.token_type in LITERALS or tok.token_type == TokenType.IDENTIFIER or tok.text.upper() != "WITH":
-            continue
-        if i > 0 and tokens[i - 1].text.upper() in ("START", "TIME", "TIMESTAMP"):
-            continue
-        j = i + 1
-        if j < n and tokens[j].text.upper() == "RECURSIVE":
-            j += 1
-        while j < n and _is_name_token(tokens[j]):
-            cte_idx = j
-            k = j + 1
-            if k < n and tokens[k].token_type == TokenType.L_PAREN:
-                k = _skip_parens(tokens, k) + 1
-            if k >= n or tokens[k].text.upper() != "AS":
-                break
-            k += 1
-            if k < n and tokens[k].text.upper() == "NOT":
-                k += 1
-            if k < n and tokens[k].text.upper() == "MATERIALIZED":
-                k += 1
-            if k >= n or tokens[k].token_type != TokenType.L_PAREN:
-                break
-            ctes.add(tokens[cte_idx].text.lower())
-            alias_defs.add(cte_idx)
-            k = _skip_parens(tokens, k) + 1
-            if k < n and tokens[k].token_type == TokenType.COMMA:
-                j = k + 1
-            else:
-                break
-
-    # Pass 2: table positions and aliases
     depth = 0
     from_depths: set[int] = set()
     paren_func: list[str] = []
@@ -361,7 +353,7 @@ def _analyze_tokens(tokens: list[Token]):
             if i + 1 < n and tokens[i + 1].text.upper() not in ("FROM", ";", "WHERE"):
                 record_table(i + 1, col_list=False)
 
-    return table_pos, col_list_pos, alias_defs, table_aliases, aliased_tables, unaliased_tables, ctes
+    return table_pos, col_list_pos, alias_defs, table_aliases, aliased_tables, unaliased_tables
 
 
 def name_runs(tokens: list[Token], table_positions: set[int] | None = None) -> list[tuple[int, int, list[str]]]:
@@ -387,7 +379,8 @@ def name_runs(tokens: list[Token], table_positions: set[int] | None = None) -> l
     return runs
 
 
-def rename_tables(sql: str, dialect: str, renames: dict[tuple[str, ...], str]) -> str:
+def rename_tables(sql: str, dialect: str, renames: dict[tuple[str, ...], str],
+                  destination: str | None = None) -> str:
     """Rewrites table names in the text and leaves everything else as
     written. renames maps a name as written, in lower-case parts (('db',
     'schema', 'table') or ('table',)), to its replacement text. A name is
@@ -396,13 +389,25 @@ def rename_tables(sql: str, dialect: str, renames: dict[tuple[str, ...], str]) -
     and alias.col qualifiers stay untouched. A one-part name followed by a
     parenthesis is a function call, and is not replaced, unless it comes
     where a table with a column list does (INSERT INTO t (a, b))."""
-    if not renames:
+    if not renames and destination is None:
         return sql
     tokens = tokenize(sql, dialect)
-    table_pos, col_list_pos, alias_defs, table_aliases, aliased_tables, unaliased_tables, ctes = _analyze_tokens(tokens)
-    edits = []
+    table_pos, col_list_pos, alias_defs, table_aliases, aliased_tables, unaliased_tables = _analyze_tokens(tokens)
+    protected, physical, edits = set(), set(), []
+    if destination is not None or any(t.token_type == TokenType.WITH for t in tokens):
+        tree = sqlglot.parse_one(sql, read=dialect)
+        protected, physical = _scoped_positions(tree)
+        if destination is not None:
+            # Only the destination node changes for a rebuild. A source
+            # with the same spelling still belongs to the mirror.
+            target = tree.this if isinstance(tree, exp.Create) else tree.args["into"].this
+            if isinstance(target, exp.Schema):
+                target = target.this
+            start = target.parts[0].meta["start"]
+            edits.append((start, target.parts[-1].meta["end"] + 1, destination))
+            protected.add(start)
     for first, _last, parts in name_runs(tokens, table_pos):
-        if first in alias_defs:
+        if first in alias_defs or tokens[first].start in protected:
             continue
         in_table = first in table_pos
         for n in (3, 2, 1):
@@ -412,22 +417,21 @@ def rename_tables(sql: str, dialect: str, renames: dict[tuple[str, ...], str]) -
             end = first + 2 * (n - 1)
             has_more = len(parts) > n or (end + 1 < len(tokens) and tokens[end + 1].token_type == TokenType.DOT)
             if n == 1:
-                if key[0] in ctes:
-                    break
                 called = end + 1 < len(tokens) and tokens[end + 1].token_type == TokenType.L_PAREN
                 if called and first not in col_list_pos:
                     break
                 if not in_table:
                     if not has_more:
                         break
-                    if key[0] in table_aliases or (key[0] in aliased_tables and key[0] not in unaliased_tables):
+                    if tokens[first].start not in physical and (
+                            key[0] in table_aliases or (key[0] in aliased_tables and key[0] not in unaliased_tables)):
                         break
             elif n == 2 and not in_table and len(parts) == 2 and parts[0] in table_aliases:
                 continue
             edits.append((tokens[first].start, tokens[end].end + 1, renames[key]))
             break
     out, pos = [], 0
-    for start, end, text in edits:
+    for start, end, text in sorted(edits):
         out.append(sql[pos:start])
         out.append(text)
         pos = end

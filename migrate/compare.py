@@ -19,10 +19,21 @@ import decimal
 import hashlib
 import json
 import math
+from collections import defaultdict, deque
 from dataclasses import dataclass
+from enum import Enum
 
 DIGITS = 10  # significant digits numbers are compared to
 MASK = (1 << 64) - 1
+
+
+class _JSON(Enum):
+    NULL = "null"
+
+
+def load_json(text):
+    value = json.loads(text, parse_float=decimal.Decimal)
+    return _JSON.NULL if value is None else value
 
 
 def canon(v, digits: int = DIGITS, as_json: bool = False, exact: bool = True) -> str:
@@ -40,11 +51,13 @@ def _field(v, digits: int = DIGITS, as_json: bool = False, exact: bool = True) -
 
 def _canon(v, digits: int, as_json: bool, exact: bool) -> tuple[str, str]:
     """A value's kind and canonical text."""
+    if v is _JSON.NULL:
+        return "j", "null"
     if v is None:
         return "N", "\\N"
     if as_json and isinstance(v, str):
         try:
-            v = json.loads(v)
+            v = load_json(v)
         except ValueError:
             return "s", v
         return _canon(v, digits, False, exact)
@@ -135,11 +148,13 @@ def digest(rows, columns: list[str], json_columns: set[int] = frozenset(), digit
     total, loose, n, kept = 0, 0, 0, []
     kinds = ["-"] * len(columns)
     for row in rows:
+        if json_columns:
+            row = tuple(_parse_json(v) if i in json_columns else v for i, v in enumerate(row))
         exact, rounded = [], []
         for i, v in enumerate(row):
-            exact.append(_field(v, digits, i in json_columns))
+            exact.append(_field(v, digits))
             # Only numbers round, alone or in JSON or an interval.
-            rounded.append(_field(v, digits, i in json_columns, exact=False) if exact[-1][0] in "nji" else exact[-1])
+            rounded.append(_field(v, digits, exact=False) if exact[-1][0] in "nji" else exact[-1])
             if isinstance(v, float):
                 kinds[i] = "f"
             elif rounded[-1] != exact[-1] and kinds[i] == "-":
@@ -148,7 +163,7 @@ def digest(rows, columns: list[str], json_columns: set[int] = frozenset(), digit
         loose = (loose + _hash("".join(rounded))) & MASK
         n += 1
         if kept is not None:
-            kept.append(tuple(_parse_json(v) if i in json_columns else v for i, v in enumerate(row)))
+            kept.append(tuple(row))
             if len(kept) > keep:
                 kept = None
     return Digest(rows=n, checksum=f"{total:016x}", columns=[c.lower() for c in columns], values=kept,
@@ -162,17 +177,19 @@ def _hash(text: str) -> int:
 def _parse_json(v):
     if isinstance(v, str):
         try:
-            return json.loads(v)
+            return load_json(v)
         except ValueError:
             return v
     return v
 
 
 def verdict(igloo: Digest | None, source_rows: int | None, source_checksum: str | None,
-            source_loose: str | None = None) -> str:
-    """match, values differ, rows differ, or not compared."""
+            source_loose: str | None = None, source_columns: list[str] | None = None) -> str:
+    """Check width and row count before accepting a matching checksum."""
     if igloo is None or source_rows is None:
         return "not compared"
+    if source_columns is not None and len(igloo.columns) != len(source_columns):
+        return "columns differ"
     if igloo.rows != source_rows:
         return "rows differ"
     if source_checksum is None:
@@ -241,20 +258,6 @@ def close(a, b) -> bool:
     return _field(a) == _field(b)
 
 
-def _coarse(row) -> tuple:
-    out = []
-    for v in row:
-        if isinstance(v, (int, float, decimal.Decimal)) and not isinstance(v, bool):
-            f = float(v)
-            if math.isfinite(f):
-                out.append(("n", 0, float(f"{f:.3g}")))
-            else:
-                out.append(("n", 1, str(f)))
-        else:
-            out.append(("s", 0, canon(v)))
-    return tuple(out)
-
-
 @dataclass
 class Tolerant:
     equal: bool
@@ -262,16 +265,59 @@ class Tolerant:
     differing_columns: list[int]
 
 
+def _unmatched(left, right):
+    """Maximum matching under close(), which isn't transitive. A later
+    row may need to displace an earlier match to its second choice."""
+    def key(row):
+        return tuple((_field(v), str(v)) for v in row)
+
+    left, right = sorted(left, key=key), sorted(right, key=key)
+    taken = {}
+    for first in range(len(left)):
+        queue = deque([first])
+        parent = {first: None}
+        while queue:
+            i = queue.popleft()
+            # Try the sorted counterpart first for the common one-to-one case.
+            for offset in range(len(right)):
+                j = (i + offset) % len(right)
+                if j in taken and taken[j] in parent:
+                    continue
+                if not all(close(x, y) for x, y in zip(left[i], right[j])):
+                    continue
+                if j in taken:
+                    parent[taken[j]] = (i, j)
+                    queue.append(taken[j])
+                    continue
+                while True:
+                    taken[j] = i
+                    if parent[i] is None:
+                        break
+                    i, j = parent[i]
+                queue.clear()
+                break
+    used = set(taken.values())
+    return ([row for i, row in enumerate(left) if i not in used],
+            [row for j, row in enumerate(right) if j not in taken])
+
+
 def tolerant(a: list[tuple], b: list[tuple]) -> Tolerant:
-    """Compares two results row by row after sorting, with numbers compared
-    by close(); says how many rows and which columns differ."""
+    """Group by exact columns, then match approximate values as a multiset."""
     if len(a) != len(b):
         return Tolerant(False, abs(len(a) - len(b)), [])
-    sa, sb = sorted(a, key=_coarse), sorted(b, key=_coarse)
-    rows, cols = 0, set()
-    for x, y in zip(sa, sb):
-        bad = [i for i, (u, v) in enumerate(zip(x, y)) if not close(u, v)]
-        if bad or len(x) != len(y):
-            rows += 1
-            cols.update(bad)
-    return Tolerant(rows == 0, rows, sorted(cols))
+    exact = []
+    for i, column in enumerate(zip(*a, *b)):
+        scales = {_scale(v) for v in column if _scale(v) is not None}
+        if len(scales) <= 1 and not any(isinstance(v, float) for v in column):
+            exact.append(i)
+    groups = defaultdict(lambda: ([], []))
+    for side, rows in enumerate((a, b)):
+        for row in rows:
+            groups[len(row), tuple(_field(row[i]) for i in exact)][side].append(row)
+    left, right = [], []
+    for group in sorted(groups):
+        x, y = _unmatched(*groups[group])
+        left.extend(x)
+        right.extend(y)
+    cols = {i for x, y in zip(left, right) for i, (u, v) in enumerate(zip(x, y)) if not close(u, v)}
+    return Tolerant(not left, len(left), sorted(cols))

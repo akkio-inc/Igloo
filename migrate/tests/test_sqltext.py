@@ -46,6 +46,10 @@ class RedactTest(unittest.TestCase):
         self.assertIn("SELECT email, ?", out)
         self.assertIn("FROM users WHERE email = ?", out)
 
+    def test_nested_comment_cannot_leak_the_rest_of_the_comment(self):
+        sql = "SELECT 'x' /* outer /* inner */ canary */ FROM t"
+        self.assertEqual(sqltext.redact(sql, "databricks"), "SELECT ? FROM t")
+
     def test_dollar_strings_and_national_strings(self):
         out = sqltext.redact("SELECT $$secret$$, N'other' FROM t", "snowflake")
         self.assertNotIn("secret", out)

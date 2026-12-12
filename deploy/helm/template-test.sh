@@ -83,6 +83,43 @@ for invalid in "pools[0].name=default" "pools[0].name=Acme" "pools[0].name=a,poo
   fi
 done
 
+for suffix in workers worker workers-large worker-large gateway metrics headless server gateway-metrics workers-metrics; do
+  if out=$(render "${bundled[@]}" --set "pools[0].name=a,pools[0].scaleToZero.enabled=true,pools[0].workers.large.enabled=true,pools[1].name=a-$suffix" 2>&1) ||
+     ! grep -q 'duplicate name' <<<"$out"; then
+    fail "pool a-$suffix must not collide with pool a"
+  else
+    pass "rejects pool a-$suffix"
+  fi
+done
+# A 63-character fullname ending in the pool suffix truncates back to itself.
+long="$(printf '%056d' 0)-pool-a"
+if render "${bundled[@]}" --set "fullnameOverride=$long,pools[0].name=a" >"$work/long" 2>&1 ||
+   ! grep -q 'duplicate name' "$work/long"; then
+  fail "truncated pool name collides with release"
+else
+  pass "rejects truncated pool name collision"
+fi
+
+accounts=(--set 'pools[0].name=bi,pools[1].name=etl')
+for i in 0 1; do
+  accounts+=(--set "pools[$i].workers.serviceAccount.create=true,pools[$i].workers.serviceAccount.name=bi-files")
+done
+render "${bundled[@]}" "${accounts[@]}" >"$work/accounts"
+check "one shared worker account" 1 "$(grep -c '^  name: bi-files$' "$work/accounts")"
+check "both pool workers use it" 2 "$(grep -c 'serviceAccountName: bi-files$' "$work/accounts")"
+if render "${bundled[@]}" "${accounts[@]}" --set 'pools[0].workers.serviceAccount.annotations.role=other' >"$work/conflict" 2>&1 ||
+   ! grep -q 'conflicting pool ServiceAccount' "$work/conflict"; then
+  fail "conflicting worker account annotations"
+else
+  pass "rejects conflicting worker account annotations"
+fi
+
+# Exercise the flags users copy from the release notes, against the local chart.
+snippet=$(sed -n 's/^ *helm install igloo .* --version [^ ]* //p' ../../.github/workflows/release.yml)
+read -ra flags <<<"$snippet"
+render "${flags[@]}" >"$work/release"
+check "release notes enable PostgreSQL and storage" 2 "$(grep -E '^  name: igloo-(postgresql|object-storage)$' "$work/release" | sort -u | grep -c .)"
+
 echo "exchanges between workers"
 # docf FILE KIND NAME prints the rendered object of that kind and name in FILE.
 docf() {

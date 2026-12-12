@@ -15,7 +15,9 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-project="${BI_E2E_PROJECT:-igloo-bi-e2e}"
+# shellcheck source=/dev/null
+source "$root/scripts/e2e-common.sh"
+project="${BI_E2E_PROJECT:-igloo-bi-e2e-$(e2e_id)}"
 image="${E2E_IMAGE:-$project:dev}"
 build=--build
 [ -z "${E2E_IMAGE:-}" ] || build=--no-build
@@ -30,12 +32,14 @@ work="$(mktemp -d)"
 env_file="$work/bi.env"
 network="${project}_default"
 
-compose() {
-  docker compose -p "$project" --project-directory "$root/deploy/single-vm" --env-file "$env_file" "$@"
-}
+compose() { e2e_compose base "$@"; }
 
 cleanup() {
   status=$?
+  if ! e2e_owns_claim || ! e2e_check_project; then
+    echo "Refusing cleanup of $project: cannot verify ownership" >&2
+    exit 1
+  fi
   if [ "$status" -ne 0 ]; then
     echo "--- igloo logs"
     compose logs --no-color --tail 60 igloo || true
@@ -50,27 +54,29 @@ cleanup() {
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
   fi
+  e2e_release
   exit "$status"
 }
+e2e_start_project
 trap cleanup EXIT
+e2e_ports
 
 wants() { [[ " ${tools[*]} " == *" $1 "* ]]; }
 
 "$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
 # The ports the stack publishes (not, say, IGLOO_SMTP_PORT, which Igloo reads).
-sed -i.bak -E -e "s/^(IGLOO_((HTTP|CONSOLE|FLIGHT|ICEBERG|SHARING)_)?PORT)=.*/\1=0/" \
-  -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
+sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" "$env_file"
 
 echo "starting the stack"
 compose up -d "$build" --wait --wait-timeout 300 >/dev/null
 # Start the BI tools while the data loads: they take a minute or two.
 if wants metabase; then
-  docker run -d --name "$project-metabase" --network "$network" --network-alias metabase -e MB_CHECK_FOR_UPDATES=false \
+  docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-metabase" --network "$network" --network-alias metabase -e MB_CHECK_FOR_UPDATES=false \
     -e MB_ANON_TRACKING_ENABLED=false "$metabase_image" >/dev/null
 fi
 if wants superset; then
   # The image has no database drivers; Superset's docs add psycopg2 so.
-  docker run -d --name "$project-superset" --network "$network" --network-alias superset -e SUPERSET_SECRET_KEY="$(openssl rand -hex 32)" \
+  docker run -d --label "igloo.test=${e2e_owner:?}" --name "$project-superset" --network "$network" --network-alias superset -e SUPERSET_SECRET_KEY="$(openssl rand -hex 32)" \
     -e SUPERSET_LOAD_EXAMPLES=no --user root --entrypoint sh "$superset_image" -c '
       set -e
       uv pip install --quiet --python /app/.venv/bin/python psycopg2-binary==2.9.13

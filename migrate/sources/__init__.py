@@ -81,7 +81,12 @@ class Meter:
     bound."""
 
     def __init__(self, rate_per_hour: float | None, was_running: bool | None, minimum_seconds: float,
-                 idle_seconds: float, unit: str):
+                 idle_seconds: float, unit: str, *, clock=time.monotonic):
+        self.clock = clock
+        self._last_end = None
+        self._connected = clock()
+        self._closed = self._active = self._extraction = 0.0
+        self._minimum = 0 if was_running else minimum_seconds
         self.rate = rate_per_hour
         self.was_running = was_running
         self.minimum = minimum_seconds
@@ -90,32 +95,48 @@ class Meter:
         self.busy = {"extraction": 0.0, "comparison": 0.0}
         self.statements = {"extraction": 0, "comparison": 0}
 
+    def _period(self, start: float, seconds: float):
+        """Project one statement without charging it. Igloo replay can
+        leave the warehouse idle long enough to incur a fresh minimum."""
+        if self._last_end is None:
+            # A saved extract may mean no warehouse activity until after replay.
+            suspended = self.idle and start - self._connected >= self.idle
+            return 0.0, seconds, self.minimum if suspended else self._minimum
+        gap = max(0, start - self._last_end)
+        if self.idle and gap >= self.idle:
+            return self._billable(), seconds, self.minimum
+        return self._closed, self._active + gap + seconds, self._minimum
+
+    def _billable(self, extra=0.0):
+        if extra:
+            closed, active, minimum = self._period(self.clock(), extra)
+        elif self._last_end is None:
+            return 0.0
+        else:
+            closed, active, minimum = self._closed, self._active, self._minimum
+        return closed + max(active, minimum) + self.idle
+
     def add(self, phase: str, seconds: float):
+        end = self.clock()
+        self._closed, self._active, self._minimum = self._period(end - seconds, seconds)
+        self._last_end = end
         self.busy[phase] += seconds
         self.statements[phase] += 1
-
-    def _cost(self, busy: float) -> float | None:
-        if self.rate is None:
-            return None
-        if busy == 0:
-            return 0.0
-        if not self.was_running:
-            busy = max(busy, self.minimum)
-        return self.rate * (busy + self.idle) / 3600
+        if phase == "extraction":
+            self._extraction = self._billable()
 
     def estimate(self, extra: float = 0.0) -> float | None:
-        return self._cost(sum(self.busy.values()) + extra)
+        return None if self.rate is None else self.rate * self._billable(extra) / 3600
 
     def comparison_cost(self, extra: float = 0.0) -> float | None:
-        """What the comparison re-runs add to the cost of extraction alone."""
-        total = self.estimate(extra)
-        if total is None:
-            return None
-        return total - self._cost(self.busy["extraction"])
+        """Incremental cost since extraction, including any resumes."""
+        return None if self.rate is None else self.rate * (self._billable(extra) - self._extraction) / 3600
 
     def seconds_within(self, budget: float, cap: float) -> float | None:
         """How many more seconds the comparisons may run, up to cap, and
         stay within budget; None if the rate is unknown."""
+        if budget <= 0:
+            return 0.0
         if self.rate is None:
             return None
         if self.comparison_cost(extra=cap) <= budget:
@@ -132,10 +153,8 @@ class Meter:
         return {"unit": self.unit, "rate_per_hour": self.rate, "warehouse_was_running": self.was_running,
                 "busy_seconds": self.busy, "statements": self.statements, "estimated_total": self.estimate(),
                 "estimated_comparison": self.comparison_cost(),
-                "how": "estimated as an upper bound: the seconds the tool's statements ran"
-                       + ("" if self.was_running or not self.minimum else f" (at least {self.minimum:g} s, as it"
-                                                                           " resumed the warehouse)")
-                       + f" and {self.idle:g} s idle before the warehouse stops, at its rate"}
+                "how": f"estimated upper bound including gaps between statements, a {self.minimum:g} s minimum "
+                       f"on each resume and {self.idle:g} s idle before each suspension"}
 
 
 def iso(v) -> str | None:

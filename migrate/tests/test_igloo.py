@@ -121,7 +121,10 @@ class IglooTest(unittest.TestCase):
 
     def test_fetchmany_is_capped_at_max_rows_plus_one(self):
         rows = [(i,) for i in range(500)]
-        conn = _FakeConn(rows_by_query={"SELECT x FROM big": (["x"], rows)})
+        source = "(\nSELECT x FROM big\n) AS igloo_migrate_q"
+        conn = _FakeConn(rows_by_query={f"SELECT * FROM {source} LIMIT 6": (["x"], rows[:6]),
+                                        f"SELECT * FROM {source} LIMIT 501": (["x"], rows),
+                                        f"SELECT count(*) FROM {source}": (["count"], [(len(rows),)])})
         ig = Igloo("host=localhost", timeout=30)
         ig.conns[None] = conn
 
@@ -129,10 +132,11 @@ class IglooTest(unittest.TestCase):
         att = ig.run("SELECT x FROM big", "as written", search_path="lake.s", max_rows=5)
         self.assertTrue(att.ok)
         self.assertIsNone(att.checksum)
-        self.assertIsNone(att.rows)
+        self.assertEqual(att.rows, len(rows))
+        self.assertTrue(att.counted)
         self.assertEqual(att.columns, ["x"])
         self.assertFalse(conn.cursors[-1].fetchall_called)
-        self.assertLessEqual(conn.cursors[-1].fetched, 6)
+        self.assertEqual(conn.cursors[-1].fetched, 7)  # six rows and one count
 
         # Within max_rows=500: computes full checksum and row count.
         att2 = ig.run("SELECT x FROM big", "as written", search_path="lake.s", max_rows=500)
@@ -175,7 +179,7 @@ class IglooTest(unittest.TestCase):
 
         fake_psycopg = types.SimpleNamespace(connect=fake_connect)
         ig = Igloo("host=localhost", timeout=30)
-        with mock.patch.dict(sys.modules, {"psycopg": fake_psycopg}):
+        with mock.patch.dict(sys.modules, {"psycopg": fake_psycopg, "psycopg.types.json": mock.Mock()}):
             dialect, err = ig.native_dialect("snowflake")
         self.assertIsNone(dialect)
         self.assertIn("SET sql_dialect", err)

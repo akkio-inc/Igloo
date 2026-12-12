@@ -35,7 +35,9 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 CHART="$REPO_ROOT/deploy/helm/igloo"
 VALUES="$REPO_ROOT/deploy/helm/test-values/e2e.yaml"
 
-CLUSTER=${CLUSTER:-igloo-e2e}
+# shellcheck source=/dev/null
+source "$REPO_ROOT/scripts/e2e-common.sh"
+CLUSTER=${CLUSTER:-igloo-e2e-$(e2e_id)}
 NAMESPACE=${NAMESPACE:-igloo-e2e}
 RELEASE=${RELEASE:-igloo}
 IMAGE=${IMAGE:-igloo:dev}
@@ -87,11 +89,6 @@ if [[ "${IGLOO_E2E_IN_TOOLBOX:-0}" != 1 ]]; then
       -e CLUSTER="$CLUSTER" -e NAMESPACE="$NAMESPACE" -e RELEASE="$RELEASE" \
       -e IMAGE="$IMAGE" -e KEEP_CLUSTER="$KEEP_CLUSTER" -e TIMEOUT="$TIMEOUT" \
       "$TOOLBOX_IMAGE" bash "$REPO_ROOT/deploy/helm/e2e.sh" || status=$?
-    # The inner run deletes the cluster itself; this covers it being killed.
-    if [[ "$KEEP_CLUSTER" != 1 ]]; then
-      docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TOOLBOX_IMAGE" \
-        kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-    fi
     exit "$status"
   fi
 fi
@@ -122,10 +119,14 @@ diagnostics() {
   done
 }
 
+# A name is reusable. Only the exact nodes of a successful create belong
+# to this run. kind handles cleanup of its own unsuccessful creates.
+cluster_nodes() { docker ps -aq --no-trunc --filter "label=io.x-k8s.kind.cluster=$CLUSTER" | sort; }
+owned_nodes=
 cleanup() {
   local status=$?
   set +e
-  if [[ $status -ne 0 ]]; then
+  if [[ $status -ne 0 && -n "$owned_nodes" && "$(cluster_nodes)" == "$owned_nodes" ]]; then
     diagnostics
   fi
   if [[ $status -eq 0 ]]; then
@@ -133,13 +134,20 @@ cleanup() {
   else
     printf '\nE2E FAILED (exit %s)\n' "$status" >&2
   fi
-  if [[ "$KEEP_CLUSTER" == 1 ]]; then
+  if [[ -z "$owned_nodes" ]]; then
+    log "No cluster owned by this run"
+  elif [[ "$KEEP_CLUSTER" == 1 ]]; then
     log "Keeping cluster $CLUSTER (delete it with: kind delete cluster --name $CLUSTER)"
   else
     log "Deleting cluster $CLUSTER"
     # Docker sometimes times out stopping a busy node; it usually works on a retry.
     local attempt
     for attempt in 1 2 3; do
+      if ! e2e_owns_claim || [[ "$(cluster_nodes)" != "$owned_nodes" ]]; then
+        echo "Refusing to delete cluster $CLUSTER: ownership changed" >&2
+        status=1
+        break
+      fi
       kind delete cluster --name "$CLUSTER" && break
       echo "kind delete cluster failed (attempt $attempt of 3)"
       sleep 10
@@ -149,9 +157,11 @@ cleanup() {
       [[ $status -ne 0 ]] || status=1
     fi
   fi
+  e2e_release
   rm -rf "$WORKDIR"
   exit "$status"
 }
+e2e_claim "kind-$CLUSTER"
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
@@ -280,16 +290,18 @@ metric_value() {
 # --- Cluster ----------------------------------------------------------------
 
 log "Creating kind cluster $CLUSTER"
-kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
 # On a busy Docker host the control plane sometimes misses kubeadm's
 # deadlines; a second attempt usually works.
 for attempt in 1 2 3; do
+  nodes=$(cluster_nodes)
+  [[ -z "$nodes" ]] || fail "refusing to reuse existing cluster $CLUSTER"
   kind create cluster --name "$CLUSTER" --image "$KIND_NODE_IMAGE" --kubeconfig "$KUBECONFIG" --wait 120s && break
   [[ $attempt -lt 3 ]] || fail "could not create kind cluster $CLUSTER"
   echo "kind create cluster failed (attempt $attempt of 3)"
-  kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
   sleep 10
 done
+owned_nodes=$(cluster_nodes)
+[[ -n "$owned_nodes" ]] || fail "could not identify the nodes of $CLUSTER"
 if [[ "${IGLOO_E2E_IN_TOOLBOX:-0}" == 1 ]]; then
   # Reach the API server over the kind network rather than a host port.
   docker network connect kind "$(hostname)" 2>/dev/null || true
@@ -325,7 +337,9 @@ pass "defaults refused: $(grep -m1 -o 'missing required values' <<<"$out")"
 # --- Install ---------------------------------------------------------------
 
 log "Installing $RELEASE in bundled mode (replicaCount=2)"
-helm_install install
+snippet=$(sed -n 's/^ *helm install igloo .* --version [^ ]* //p' "$REPO_ROOT/.github/workflows/release.yml")
+read -ra release_flags <<<"$snippet"
+helm_install install "${release_flags[@]}"
 wait_ready 2
 report_restarts
 helm status "$RELEASE" --namespace "$NAMESPACE"

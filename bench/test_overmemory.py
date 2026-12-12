@@ -22,6 +22,14 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(overmemory.fingerprint([(0.1 + 0.2,)]), overmemory.fingerprint([(0.3,)]))
         self.assertNotEqual(overmemory.fingerprint([(1.0001,)]), overmemory.fingerprint([(1.0002,)]))
 
+    def test_large_counts_and_exact_cents(self):
+        for x, y in [(1000000, 1000001), (2**63, 2**63 + 1),
+                     (decimal.Decimal("12345678901234567890123456789.12"),
+                      decimal.Decimal("12345678901234567890123456789.13"))]:
+            self.assertNotEqual(overmemory.fingerprint([(x,)]), overmemory.fingerprint([(y,)]))
+        self.assertEqual(overmemory.fingerprint([(1000001,)]),
+                         overmemory.fingerprint([(decimal.Decimal("1000001.00"),)]))
+
     def test_rows_differ(self):
         self.assertNotEqual(overmemory.fingerprint([(1,), (1,)]), overmemory.fingerprint([(1,)]))
 

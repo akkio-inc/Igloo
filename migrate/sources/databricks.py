@@ -57,6 +57,13 @@ def system_history_sql(f: Filters) -> tuple[str, dict]:
         where.append("statement_type IN " + _in_list("t", [t for c in f.classes for t in TYPES_BY_CLASS[c]], params))
     ok = "execution_status = 'FINISHED'"
     sql = f"""/* {MARKER} */
+WITH history AS (
+  SELECT *, sum(execution_duration_ms) OVER (
+    PARTITION BY sha2(statement_text, 256), statement_type, compute.warehouse_id
+  ) AS warehouse_ms
+  FROM system.query.history
+  WHERE {" AND ".join(where)}
+)
 SELECT
   sha2(statement_text, 256) AS key, statement_type AS source_type,
   count(*) AS executions, count_if({ok}) AS succeeded, count_if(NOT ({ok})) AS failed,
@@ -69,24 +76,34 @@ SELECT
   max_by(produced_rows, IF({ok}, start_time, NULL)) AS rows_last,
   max(IF({ok}, start_time, NULL)) AS rep_start,
   max_by(error_message, start_time) AS error,
+  to_json(collect_set(named_struct('id', compute.warehouse_id, 'execution_ms', warehouse_ms))) AS warehouse_usage,
   collect_set(executed_by) AS users, collect_set(compute.warehouse_id) AS warehouses,
   min(start_time) AS first_seen, max(start_time) AS last_seen,
   count(*) OVER () AS all_groups, sum(count(*)) OVER () AS all_executions,
   sum(sum(total_duration_ms)) OVER () AS all_elapsed_ms
-FROM system.query.history
-WHERE {" AND ".join(where)}
+FROM history
 GROUP BY sha2(statement_text, 256), statement_type
 ORDER BY elapsed_ms_total DESC
 LIMIT {int(f.max_groups)}"""
     return sql, params
 
 
+def _warehouse(warehouses, wid):
+    info = (warehouses or {}).get(wid, {})
+    return {"size": info} if isinstance(info, str) else info
+
+
 def groups_from_system_history(rows: list[dict], namespace: tuple[str | None, str | None],
-                               sizes: dict[str, str] | None = None) -> tuple[list, dict]:
+                               sizes: dict[str, dict | str] | None = None) -> tuple[list, dict]:
     groups, totals = [], {}
     for r in rows:
         warehouses = json_list(r.get("warehouses"))
-        warehouse_sizes = sorted({sizes[w] for w in warehouses if sizes and sizes.get(w)})
+        warehouse_sizes = sorted({size for w in warehouses if (size := _warehouse(sizes, w).get("size"))})
+        usage = json_list(r.get("warehouse_usage"))
+        if not usage and len(warehouses) == 1:
+            usage = [{"id": warehouses[0], "execution_ms": r["execution_ms_total"]}]
+        usage = [{**_warehouse(sizes, u.get("id")), "id": u.get("id"),
+                  "execution_ms": num(u.get("execution_ms")) or 0} for u in usage]
         groups.append(workload.Group(
             key=str(r["key"]), text=r["text"] or "", query_id=r.get("query_id"), source_type=r.get("source_type"),
             database=namespace[0], schema=namespace[1], executions=int(r["executions"]), succeeded=int(r["succeeded"]),
@@ -95,7 +112,8 @@ def groups_from_system_history(rows: list[dict], namespace: tuple[str | None, st
             rows_median=num(r.get("rows_median")),
             rows_last=None if r.get("rows_last") is None else int(r["rows_last"]),
             bytes_scanned_total=num(r.get("bytes_scanned_total")), users=json_list(r.get("users")),
-            warehouses=warehouses, warehouse_sizes=warehouse_sizes, first_seen=iso(r.get("first_seen")),
+            warehouses=warehouses, warehouse_sizes=warehouse_sizes, warehouse_usage=usage,
+            first_seen=iso(r.get("first_seen")),
             last_seen=iso(r.get("last_seen")), rep_start=iso(r.get("rep_start")),
             error=r.get("error") if not int(r["succeeded"]) else None,
         ))
@@ -104,7 +122,7 @@ def groups_from_system_history(rows: list[dict], namespace: tuple[str | None, st
     return groups, totals
 
 
-def executions_from_api(queries, f: Filters, namespace, sizes: dict[str, str]) -> list[dict]:
+def executions_from_api(queries, f: Filters, namespace, sizes: dict[str, dict | str]) -> list[dict]:
     """The rows aggregate_rows takes, from the Query History API's QueryInfo
     objects (or dicts of the same fields)."""
     out = []
@@ -131,13 +149,14 @@ def executions_from_api(queries, f: Filters, namespace, sizes: dict[str, str]) -
             continue
         metrics = get(q, "metrics") or {}
         start_ms = get(q, "query_start_time_ms")
+        wh = _warehouse(sizes, get(q, "warehouse_id"))
         out.append({
             "key": workload_key(text), "text": text, "query_id": get(q, "query_id"), "source_type": stype,
             "database": namespace[0], "schema": namespace[1], "status": "success" if status == "FINISHED" else "failed",
             "elapsed_ms": num(get(q, "duration")), "execution_ms": num(get(metrics, "execution_time_ms")),
             "rows": get(q, "rows_produced") if get(q, "rows_produced") is not None else get(metrics, "rows_produced_count"),
             "bytes_scanned": num(get(metrics, "read_bytes")), "user": user, "role": None,
-            "warehouse": get(q, "warehouse_id"), "warehouse_size": sizes.get(get(q, "warehouse_id")),
+            "warehouse": get(q, "warehouse_id"), "warehouse_size": wh.get("size"), "warehouse_info": wh,
             "start": iso(dt.datetime.fromtimestamp(start_ms / 1000, dt.timezone.utc)) if start_ms else None,
             "error": get(q, "error_message"),
         })
@@ -181,7 +200,7 @@ def _server_hostname(host: str | None) -> str:
     return h
 
 
-def _dbu_rate(pricing: dict, warehouse: dict) -> tuple[float | None, bool]:
+def dbu_rate(pricing: dict, warehouse: dict) -> tuple[float | None, bool]:
     """DBUs/hour for warehouse, respecting enable_serverless_compute when Pro or
     Classic rate tables exist in pricing; second element is True if a
     non-serverless warehouse fell back to the default Serverless table."""
@@ -190,10 +209,9 @@ def _dbu_rate(pricing: dict, warehouse: dict) -> tuple[float | None, bool]:
     serverless = warehouse.get("serverless")
     if serverless is False:
         wh_type = str(warehouse.get("warehouse_type") or "").upper()
-        if wh_type == "CLASSIC" and isinstance(p.get("classic_dbu_per_hour"), dict):
-            return p["classic_dbu_per_hour"].get(size), False
-        if isinstance(p.get("pro_dbu_per_hour"), dict):
-            return p["pro_dbu_per_hour"].get(size), False
+        table = "classic_dbu_per_hour" if wh_type == "CLASSIC" else "pro_dbu_per_hour"
+        if isinstance(p.get(table), dict):
+            return p[table].get(size), False
         return p.get("dbu_per_hour", {}).get(size), True
     return p.get("dbu_per_hour", {}).get(size), False
 
@@ -216,7 +234,7 @@ class Databricks:
         try:
             self.warehouse = warehouse or self._warehouse_info()
             p = pricing.get("databricks", {})
-            rate, self._used_serverless_fallback = _dbu_rate(pricing, self.warehouse)
+            rate, self._used_serverless_fallback = dbu_rate(pricing, self.warehouse)
             self.meter = Meter(rate, self.warehouse.get("state") == "RUNNING", float(p.get("minimum_seconds", 0)),
                                60.0 * float(self.warehouse.get("auto_stop_mins") or 0), UNIT)
             self._run(f"/* {MARKER} */ SET STATEMENT_TIMEOUT = {int(timeout)}", meter=False)
@@ -278,19 +296,24 @@ class Databricks:
     def _warehouse_info(self) -> dict:
         return self._warehouse_info_of(self.w, self.warehouse_id)
 
-    def _warehouse_sizes(self) -> dict[str, str]:
-        sizes: dict[str, str] = {}
-        if self.warehouse.get("size"):
-            sizes[self.warehouse_id] = self.warehouse["size"]
+    def _warehouses(self) -> dict[str, dict]:
+        fields = ("size", "serverless", "warehouse_type")
+        info = {self.warehouse_id: {k: self.warehouse.get(k) for k in fields}}
         try:
             for wh in self.w.warehouses.list() or []:
                 wid = getattr(wh, "id", None)
-                sz = size_name(getattr(wh, "cluster_size", None))
-                if wid and sz:
-                    sizes[wid] = sz
+                if wid:
+                    info[wid] = {**info.get(wid, {}), **{k: v for k, v in self._compute(wh).items() if v is not None}}
         except Exception:  # noqa: BLE001
             pass
-        return sizes
+        return info
+
+    @staticmethod
+    def _compute(wh):
+        kind = getattr(wh, "warehouse_type", None)
+        return {"size": size_name(getattr(wh, "cluster_size", None)),
+                "serverless": getattr(wh, "enable_serverless_compute", None),
+                "warehouse_type": getattr(kind, "value", kind)}
 
     @staticmethod
     def _warehouse_info_of(w, warehouse_id: str) -> dict:
@@ -299,11 +322,8 @@ class Databricks:
         except Exception as e:  # noqa: BLE001
             return {"name": warehouse_id, "error": str(e)[:200]}
         state = getattr(wh.state, "value", wh.state)
-        wh_type = getattr(wh, "warehouse_type", None)
-        wh_type = getattr(wh_type, "value", wh_type)
-        return {"name": wh.name, "id": warehouse_id, "size": size_name(wh.cluster_size), "state": state,
-                "auto_stop_mins": wh.auto_stop_mins, "serverless": wh.enable_serverless_compute,
-                "warehouse_type": wh_type}
+        return {"name": wh.name, "id": warehouse_id, "state": state, "auto_stop_mins": wh.auto_stop_mins,
+                **Databricks._compute(wh)}
 
     def extract(self, f: Filters) -> Extract:
         meta = {"source": "databricks", "warehouse": self.warehouse, "notes": [],
@@ -316,7 +336,7 @@ class Databricks:
             meta["notes"].append(f"Warehouse {self.warehouse.get('name') or self.warehouse_id} is not serverless "
                                  "(enable_serverless_compute is false); pricing.toml's default Databricks rates are "
                                  "for SQL Serverless.")
-        sizes = self._warehouse_sizes()
+        sizes = self._warehouses()
         try:
             rows = self._run(*system_history_sql(f))
             groups, totals = groups_from_system_history(rows, self.namespace, sizes)
@@ -388,18 +408,18 @@ class Databricks:
                 init_cat, init_sch = self._initial_namespace or (None, None)
                 cat = shape.database or init_cat
                 if cat:
-                    cur.execute(f"USE CATALOG {_tick(cat)}")
+                    cur.execute(f"/* {MARKER} */ USE CATALOG {_tick(cat)}")
                 if shape.schema:
-                    cur.execute(f"USE SCHEMA {_tick(shape.schema)}")
+                    cur.execute(f"/* {MARKER} */ USE SCHEMA {_tick(shape.schema)}")
                 elif not shape.database and init_sch:
-                    cur.execute(f"USE SCHEMA {_tick(init_sch)}")
+                    cur.execute(f"/* {MARKER} */ USE SCHEMA {_tick(init_sch)}")
                 else:
-                    cur.execute("USE SCHEMA `default`")
+                    cur.execute(f"/* {MARKER} */ USE SCHEMA `default`")
                 self._namespace_in_use = ns
             cur.execute(f"/* {MARKER} */ SET STATEMENT_TIMEOUT = {int(timeout)}")
 
             def go():
-                cur.execute(shape.text)
+                cur.execute(f"/* {MARKER} */ {shape.text}")
                 cols = [c[0] for c in cur.description]
                 return compare.digest(_fetch_capped(cur, max_rows), cols)
             d, seconds = timed(go)

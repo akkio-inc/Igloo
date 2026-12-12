@@ -156,6 +156,19 @@ def merge(results: list[dict], pricing: dict | None = None) -> list[dict]:
     """Combines results for the same platform, size, scale and mode: the
     median cold time per query, every warm time, the median resume, and
     in how many of the results each query failed."""
+    # Use every available cold and warm observation. A disagreement
+    # disqualifies the query for all platforms at this suite and scale,
+    # including older files which did not record row counts.
+    counts = {}
+    for r in results:
+        for q in r["queries"]:
+            key = r["suite"], r["scale"], q["query"]
+            by_platform = counts.setdefault(key, {})
+            for count in [q.get("rows"), *(q.get("warm_rows") or [])]:
+                if count is not None:
+                    by_platform.setdefault(r["platform"], set()).add(count)
+    disagreements = {k: {p: sorted(ns) for p, ns in v.items()} for k, v in counts.items()
+                     if len(set().union(*v.values())) > 1}
     groups: dict[tuple, list[dict]] = {}
     for r in results:
         disk = disk_name(pricing, r) if (pricing is not None and r["platform"] == "igloo") else r.get("disk")
@@ -173,6 +186,7 @@ def merge(results: list[dict], pricing: dict | None = None) -> list[dict]:
             ok = [q for q in qs if not q["error"]]
             queries.append({
                 "query": name,
+                "row_disagreement": disagreements.get((rs[0]["suite"], rs[0]["scale"], name)),
                 "error": None if ok else qs[0]["error"],
                 "cold": statistics.median(q["cold"] for q in ok) if ok else None,
                 "warm": [w for q in ok for w in q["warm"]],
@@ -189,11 +203,12 @@ def merge(results: list[dict], pricing: dict | None = None) -> list[dict]:
 
 
 def summarize(result: dict) -> dict:
-    ok = [q for q in result["queries"] if not q["error"]]
+    ok = [q for q in result["queries"] if not q["error"] and not q.get("row_disagreement")]
     warm_times = [statistics.median(q["warm"]) for q in ok if q["warm"]]
     return {
         "cold": sum(q["cold"] for q in ok),
         "warm": sum(warm_times) if warm_times else None,
+        "excluded": {q["query"]: q["row_disagreement"] for q in result["queries"] if q.get("row_disagreement")},
         "failed": [q["query"] for q in result["queries"] if q["error"]],
         # Queries that failed in some of the merged results: (failed, of).
         "incomplete": {q["query"]: (q["failed_attempts"], q["attempts"]) for q in ok if q["failed_attempts"]},
@@ -259,6 +274,14 @@ def main() -> None:
     out.write(f"# Cost comparison: {', '.join(sorted({r['suite'] for r in rows}))} at scale {', '.join(f'{s:g}' for s in scales)}\n\n")
     out.write(f"Monthly figures assume the suite runs {args.runs_per_day:g} times a day, each run a separate burst"
               " that starts from a stopped warehouse or machine. Always-on Igloo serves them all from one machine.\n\n")
+    excluded = {(r["suite"], r["scale"], q): counts for r in rows for q, counts in r["excluded"].items()}
+    if excluded:
+        out.write("**Row counts disagree.** The following queries are excluded from timing and cost totals "
+                  "on every platform at the affected scale. Missing counts are unknown.\n\n")
+        for (suite, scale, query), counts in sorted(excluded.items()):
+            detail = ", ".join(f"{p} {' or '.join(map(str, ns))} rows" for p, ns in sorted(counts.items()))
+            out.write(f"- {suite} {query} at scale {scale:g} returned {detail}.\n")
+        out.write("\n")
     out.write("| Platform | Size | Scale | $/hour | Resume | Cold run | Warm run | $ per warm run | $ per burst | $ per month | Failed |\n")
     out.write("|---|---|---|---|---|---|---|---|---|---|---|\n")
     for r in sorted(rows, key=lambda r: (r["scale"], r["monthly"])):
@@ -292,7 +315,7 @@ def main() -> None:
     gens = [r for r in rows if r["generation"]]
     if len({r["generation"] for r in gens}) > 1:
         out.write("\n## Snowflake Gen1 and Gen2\n\n"
-                  "Warm run and cost of the 22-query suite on the same warehouse at each generation; credits per warm"
+                  "Warm run and cost of the included queries on the same warehouse at each generation; credits per warm"
                   " run include the Gen2 factor, and $ per query is the warm run's cost over its queries.\n\n")
         out.write("| Scale | Size | Gen1 warm run | Gen2 warm run | Gen2 speed-up | Gen1 credits | Gen2 credits"
                   " | Gen1 $ per query | Gen2 $ per query | Gen1 $ per burst | Gen2 $ per burst |\n")

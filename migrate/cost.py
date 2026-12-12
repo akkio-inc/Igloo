@@ -7,6 +7,8 @@ and the replay's times).
 
 from __future__ import annotations
 
+from .sources.databricks import dbu_rate
+
 HOURS_PER_MONTH = 730
 
 
@@ -22,18 +24,31 @@ def size_rate(pricing: dict, source: str, size: str | None) -> float | None:
         return None
     if source == "snowflake":
         return pricing.get("snowflake", {}).get("credits_per_hour", {}).get(size)
-    return pricing.get("databricks", {}).get("dbu_per_hour", {}).get(size)
+    return dbu_rate(pricing, {"size": size})[0]
+
+
+def _estimate(shape, pricing, source):
+    """Only the busy time without credits. Do not average distinct rates."""
+    total = 0.0
+    for wh in shape.warehouse_usage:
+        rate = (dbu_rate(pricing, wh)[0] if source == "databricks"
+                else size_rate(pricing, source, wh.get("size")))
+        if rate is None:
+            return None
+        total += wh["execution_ms"] / 3_600_000 * rate
+    return total
 
 
 def shape_source_cost(shape, pricing: dict, source: str) -> tuple[float | None, str]:
-    """A shape's compute in the source's unit: what the source attributed to
-    its executions, else their execution time at its warehouse size's rate."""
-    if shape.credits is not None:
-        return shape.credits, "measured"
-    rates = [r for r in (size_rate(pricing, source, s) for s in shape.warehouse_sizes) if r is not None]
-    if not rates:
-        return None, "unknown"
-    return shape.execution_ms_total / 3_600_000 * (sum(rates) / len(rates)), "estimated"
+    measured = shape.credits
+    estimate = _estimate(shape, pricing, source)
+    if shape.attributed_executions is None or estimate is None:
+        return measured, "partial" if measured is not None else "unknown"
+    if measured is None:
+        return estimate, "estimated"
+    if shape.attributed_executions == shape.executions:
+        return measured, "measured"
+    return measured + estimate, "measured + estimated"
 
 
 def section(shapes, results: dict, spend, pricing: dict, source: str, unit: str, period_hours: float,
@@ -41,14 +56,26 @@ def section(shapes, results: dict, spend, pricing: dict, source: str, unit: str,
     price = unit_price(pricing, source)
     ran = [s for s in shapes if results[s.id].best is not None and results[s.id].best.seconds is not None]
     src_units, labels, src_hours = 0.0, set(), 0.0
+    measured, estimated = 0.0, 0.0
     for s in ran:
         units, label = shape_source_cost(s, pricing, source)
+        labels.add(label)
         if units is not None:
             src_units += units
-            labels.add(label)
+            measured += s.credits or 0
+            estimated += units - (s.credits or 0)
         src_hours += s.execution_ms_total / 3_600_000
     igloo_hours = sum(results[s.id].best.seconds * s.executions for s in ran) / 3600
     attributed = [s.credits for s in shapes if s.credits is not None]
+    executions = sum(s.executions for s in shapes)
+    covered = (sum(s.attributed_executions for s in shapes)
+               if all(s.attributed_executions is not None for s in shapes) else None)
+    if not labels or labels == {"unknown"}:
+        label, src_units = "unknown", None
+    elif labels & {"unknown", "partial"}:
+        label = "partial"
+    else:
+        label = next(iter(labels)) if len(labels) == 1 else "measured + estimated"
     out = {
         # What the source attributed to the extracted workload's executions
         # (Snowflake's QUERY_ATTRIBUTION_HISTORY): their compute, without
@@ -57,7 +84,13 @@ def section(shapes, results: dict, spend, pricing: dict, source: str, unit: str,
             "total": sum(attributed) if attributed else None,
             "dollars": sum(attributed) * price if attributed and price else None,
             "shapes": len(attributed),
-            "label": "measured" if attributed else "unavailable",
+            "label": ("measured" if covered == executions else "partial") if attributed else "unavailable",
+            "executions": executions,
+            "attributed_executions": covered,
+            "unattributed_executions": executions - covered if covered is not None else None,
+            "attributed_ms": sum(s.attributed_ms for s in shapes) if covered is not None else None,
+            "unattributed_ms": (sum(s.execution_ms_total - s.attributed_ms for s in shapes)
+                                if covered is not None else None),
         },
         "unit": unit,
         "price_per_unit": price,
@@ -74,9 +107,11 @@ def section(shapes, results: dict, spend, pricing: dict, source: str, unit: str,
             "executions": sum(s.executions for s in ran),
             "source_hours": src_hours,
             "source_hours_label": "measured",
-            "source_units": src_units if labels else None,
-            "source_units_label": "measured" if labels == {"measured"} else ("estimated" if labels else "unknown"),
-            "source_dollars": src_units * price if labels and price else None,
+            "source_units": src_units,
+            "source_units_measured": measured,
+            "source_units_estimated": estimated,
+            "source_units_label": label,
+            "source_dollars": src_units * price if src_units is not None and price else None,
             "igloo_hours": igloo_hours,
             "igloo_hours_label": "estimated",
             "igloo_dollars": igloo_hours * igloo_price if igloo_price is not None else None,

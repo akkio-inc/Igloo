@@ -110,3 +110,38 @@ names and differ from "default", the release's own pool.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Register final names, after suffixes and truncation, in the same
+context the templates render. Deployments also name their policies and
+scaling roles. Component labels are a separate namespace for selectors. */}}
+{{- define "igloo.registerPool" -}}
+{{- $seen := index . 0 -}}
+{{- $ctx := index . 1 -}}
+{{- $names := list (include "igloo.serverName" $ctx) (include "igloo.metricsServiceName" $ctx) -}}
+{{- $components := list (include "igloo.serverComponent" $ctx) -}}
+{{- if $ctx.Values.scaleToZero.enabled -}}
+{{- range $helper := list "gatewayName" "gatewayMetricsServiceName" "serverServiceName" "headlessServiceName" -}}
+{{- $names = append $names (include (printf "igloo.%s" $helper) $ctx) -}}
+{{- end -}}
+{{- $components = append $components (include "igloo.gatewayComponent" $ctx) -}}
+{{- end -}}
+{{- if $ctx.Values.workers.enabled -}}
+{{- $names = append $names (include "igloo.workersName" $ctx) -}}
+{{- $names = append $names (include "igloo.poolComponentName" (list $ctx "workers-metrics")) -}}
+{{- $components = append $components (include "igloo.workerComponent" $ctx) -}}
+{{- if include "igloo.runsLargeWorker" $ctx -}}
+{{- $names = append $names (include "igloo.largeWorkerName" $ctx) -}}
+{{- $names = append $names (include "igloo.poolComponentName" (list $ctx "workers-large-metrics")) -}}
+{{- $components = append $components (printf "%s-large" (include "igloo.workerBaseComponent" $ctx)) -}}
+{{- end -}}
+{{- end -}}
+{{- range $component := $components -}}
+{{- $names = append $names (printf "selector:%s" $component) -}}
+{{- end -}}
+{{- range $name := $names -}}
+{{- if hasKey $seen $name -}}
+{{- fail (printf "igloo: compute pool generates duplicate name %q" $name) -}}
+{{- end -}}
+{{- $_ := set $seen $name true -}}
+{{- end -}}
+{{- end -}}

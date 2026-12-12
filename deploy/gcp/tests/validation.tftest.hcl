@@ -54,7 +54,7 @@ run "rejects_expose_sql_without_cidrs" {
   variables {
     expose_sql = true
   }
-  expect_failures = [var.sql_allowed_cidrs]
+  expect_failures = [var.sql_allowed_cidrs, var.tls_private_key]
 }
 
 run "rejects_malformed_sql_cidr" {
@@ -63,7 +63,7 @@ run "rejects_malformed_sql_cidr" {
     expose_sql        = true
     sql_allowed_cidrs = ["203.0.113.300/24"]
   }
-  expect_failures = [var.sql_allowed_cidrs]
+  expect_failures = [var.sql_allowed_cidrs, var.tls_private_key]
 }
 
 run "rejects_zero_replicas" {
@@ -231,8 +231,61 @@ run "rejects_worker_spill_outside_gi" {
 run "rejects_ephemeral_storage_above_autopilot_boot_cap" {
   command = plan
   variables {
-    spill_size       = "80Gi"
-    igloo_cache_size = "50Gi"
+    spill_size       = "5121Mi"
+    igloo_cache_size = "4Gi"
   }
   expect_failures = [var.igloo_cache_size]
+}
+
+run "rejects_workers_oversized_boot_disk" {
+  command = plan
+  variables {
+    workers_spill_size = "6Gi"
+  }
+  expect_failures = [var.workers_cache_size]
+}
+
+run "rejects_large_worker_oversized_boot_disk" {
+  command = plan
+  variables {
+    large_worker_spill_size = "6Gi"
+  }
+  expect_failures = [var.large_worker_cache_size]
+}
+
+run "rejects_public_sql_missing_key" {
+  command = plan
+  variables {
+    expose_sql        = true
+    sql_allowed_cidrs = ["203.0.113.0/24"]
+    tls_certificate   = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+  }
+  expect_failures = [var.tls_private_key]
+}
+
+run "rejects_public_sql_missing_certificate" {
+  command = plan
+  variables {
+    expose_sql        = true
+    sql_allowed_cidrs = ["203.0.113.0/24"]
+    tls_private_key   = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
+  }
+  expect_failures = [var.tls_private_key]
+}
+
+run "rejects_private_sql_missing_certificate" {
+  command = plan
+  variables {
+    tls_private_key = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
+  }
+  expect_failures = [var.tls_private_key]
+}
+
+run "rejects_public_sql_missing_both" {
+  command = plan
+  variables {
+    expose_sql        = true
+    sql_allowed_cidrs = ["203.0.113.0/24"]
+  }
+  expect_failures = [var.tls_private_key]
 }

@@ -224,10 +224,17 @@ def _ref(table: exp.Table, dialect: str, db: str | None, schema: str | None, kin
                     ".".join(names), kind=kind)
 
 
+def _function_name(node) -> str:
+    # Only identifiers belong in inventory. Rendering a function expression
+    # here would publish its arguments in reads, coverage and skip reasons.
+    if isinstance(node, exp.Anonymous):
+        return node.name.upper()
+    return node.sql_name() if isinstance(node, exp.Func) else "?"
+
+
 def tables(tree: exp.Expression, dialect: str, db: str | None = None, schema: str | None = None) -> Tables:
     """The tables a statement reads and writes, resolved against the session's
     database and schema."""
-    ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
     out = Tables()
     target = None
     if isinstance(tree, (exp.Insert, exp.Merge, exp.Update, exp.Delete, exp.Create)):
@@ -250,9 +257,9 @@ def tables(tree: exp.Expression, dialect: str, db: str | None = None, schema: st
                 ref = TableRef(written=(t.this.name.lower(),), key=("", "", t.this.name.lower()), name=t.this.name,
                                kind="stage")
             else:
-                fn = t.this.sql(dialect=dialect) if t.this is not None else "?"
+                fn = _function_name(t.this)
                 ref = TableRef(written=(), key=("", "", fn.lower()), name=fn, kind="function")
-        elif not t.args.get("db") and t.name.lower() in ctes:
+        elif not t.args.get("db") and sqltext.cte_bound(t, t.name):
             continue
         else:
             ref = _ref(t, dialect, db, schema)
@@ -264,10 +271,11 @@ def tables(tree: exp.Expression, dialect: str, db: str | None = None, schema: st
     # TABLE(INFORMATION_SCHEMA.QUERY_HISTORY()), are not Table nodes.
     for f in tree.find_all(exp.Dot):
         if any(isinstance(p, exp.Identifier) and p.name.lower() in SYSTEM_SCHEMAS for p in f.find_all(exp.Identifier)):
-            key = ("", "information_schema", f.sql(dialect=dialect).lower()[:80])
+            name = ".".join(p.name if isinstance(p, exp.Identifier) else _function_name(p) for p in f.parts)
+            key = ("", "information_schema", name.lower())
             if (key, ()) not in seen:
                 seen.add((key, ()))
-                out.reads.append(TableRef(written=(), key=key, name=f.sql(dialect=dialect)[:80], kind="system"))
+                out.reads.append(TableRef(written=(), key=key, name=name, kind="system"))
             break
     return out
 

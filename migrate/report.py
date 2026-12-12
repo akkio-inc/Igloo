@@ -45,6 +45,14 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
             return None
         return sqltext.first_line(m, 500) if show_literals else sqltext.first_line(sqltext.redact_message(m), 500)
 
+    def comparison(checks):
+        if not checks or show_literals:
+            return checks
+        # Drivers can use a literal expression as the generated column
+        # heading. A column diagnostic may therefore contain SQL too.
+        return {part: {**check, "notes": [red_msg(note) for note in check.get("notes", [])]} if check else check
+                for part, check in checks.items()}
+
     outcomes = []
     for o in replay.OUTCOMES:
         ss = [s for s in shapes if results[s.id].outcome == o]
@@ -78,7 +86,7 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
         f = failures[cls]
         f["shapes"] += 1
         f["executions"] += s.executions
-        f["patterns"][error_pattern(cls, a.error if a else None)].append(s.id)
+        f["patterns"][error_pattern(cls, red_msg(a.error) if a else None)].append(s.id)
     failure_list = []
     for cls, f in sorted(failures.items(), key=lambda kv: -kv[1]["executions"]):
         pats = sorted(f["patterns"].items(), key=lambda kv: -len(kv[1]))
@@ -113,7 +121,7 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
                 comparisons[part][v] += 1
 
     def rate(counter):
-        decided = sum(n for v, n in counter.items() if v != "not compared" and not v.endswith("(explained)"))
+        decided = sum(n for v, n in counter.items() if v != "not compared")
         return (sum(counter[g] for g in MATCHES) / decided) if decided else None
 
     timing_rows = []
@@ -154,11 +162,11 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
             "coverage": r.coverage,
             "error_class": fail.error_class if fail else None, "error": red_msg(fail.error) if fail else None,
             "attempts": [{"how": a.how, "ok": a.ok, "seconds": a.seconds, "rows": a.rows, "counted": a.counted,
-                          "error_class": a.error_class, "error": red_msg(a.error), "warnings": a.warnings}
+                          "error_class": a.error_class, "error": red_msg(a.error), "warnings": [red_msg(w) for w in a.warnings] if a.warnings else None}
                          for a in r.attempts],
             "sql": red(s.text),
             "translated_sql": red(sqlglot.sql, "duckdb") if sqlglot and sqlglot.sql else None,
-            "comparison": r.comparison,
+            "comparison": comparison(r.comparison),
         })
 
     return {
@@ -192,6 +200,20 @@ def build(*, shapes, results, uses, meta, igloo_info, settings, cost, dialect, s
 
 
 # Formatting ------------------------------------------------------------------
+
+
+def _cost_label(rp, unit):
+    if rp["source_units_label"] == "measured + estimated":
+        return (f"{units(rp['source_units_measured'], unit)} measured + "
+                f"{units(rp['source_units_estimated'], unit)} estimated")
+    return rp["source_units_label"]
+
+
+def _attribution(wa):
+    count = wa["attributed_executions"]
+    if count is None:
+        return "partial, execution coverage unknown"
+    return f"{wa['label']}, {n(count)} of {n(wa['executions'])} executions"
 
 
 def n(x) -> str:
@@ -334,7 +356,7 @@ def markdown(rep: dict) -> str:
     for u in rep["tables"][:25]:
         srcinfo = u.get("source") or {}
         ig = u.get("igloo")
-        out.append(f"| {u['name']} | {u['read_by'] + u['written_by']} | {n(u['executions'])} | {n(srcinfo.get('rows'))} "
+        out.append(f"| {u['name']} | {u['shapes']} | {n(u['executions'])} | {n(srcinfo.get('rows'))} "
                    f"| {size(srcinfo.get('bytes'))} | {u['status']}{': ' + ig['full'] if ig else ''} | "
                    f"{_md('; '.join(u['notes']))} |")
     out += ["", "## Cost", ""] + _cost_md(rep["cost"]) + [""]
@@ -373,11 +395,11 @@ def _cost_md(c: dict) -> list[str]:
     wa = c.get("workload_attributed") or {}
     if wa.get("total") is not None:
         lines.append(f"| Compute attributed to the extracted workload's queries | {units(wa['total'], u)}, "
-                     f"{money(wa['dollars'])} (measured) | |")
+                     f"{money(wa['dollars'])} ({_attribution(wa)}) | |")
     lines.append(f"| Busy time of the {rp['shapes']} shapes that ran on Igloo | {rp['source_hours']:.3g} h (measured) | "
                  f"{rp['igloo_hours']:.3g} h (estimated) |")
     lines.append(f"| Cost of that busy time | {units(rp['source_units'], u)}, {money(rp['source_dollars'])} "
-                 f"({rp['source_units_label']}) | {money(rp['igloo_dollars'])} (estimated) |")
+                 f"({_cost_label(rp, u)}) | {money(rp['igloo_dollars'])} (estimated) |")
     if sp.get("note"):
         lines += ["", f"Source spend: {sp['note']}"]
     t = c.get("tool")
@@ -526,8 +548,8 @@ def render_html(rep: dict) -> str:
                  "are then compared row by row, "
                  "numbers to the precision of the less precise side (\"match within precision\"). \"(explained)\" "
                  "marks differences that need not be Igloo's: the statement depends on the time, on chance or on the "
-                 "session, a LIMIT picks among ties, or Igloo's copy of a table differs from the source's table now. "
-                 "Explained differences are left out of the match rate.</p>")
+                 "session, or Igloo's copy of a table differs from the source's table now. "
+                 "The match rate includes every comparison with a verdict.</p>")
     rows = []
     for x in rep["shapes"]:
         cmp_ = (x.get("comparison") or {})
@@ -569,7 +591,7 @@ def render_html(rep: dict) -> str:
     rows = []
     for u in rep["tables"][:100]:
         si, ig = u.get("source") or {}, u.get("igloo") or {}
-        rows.append([_e(u["name"]), n(u["read_by"] + u["written_by"]), n(u["executions"]), n(si.get("rows")),
+        rows.append([_e(u["name"]), n(u["shapes"]), n(u["executions"]), n(si.get("rows")),
                      size(si.get("bytes")), _e(u["status"]), _e(ig.get("full")), n(ig.get("rows")),
                      _e((ig.get("snapshot") or "")[:19]), _e("; ".join(u["notes"]))])
     parts.append(_table(["Table", "Shapes", "Executions", "Source rows", "Source size", "In Igloo", "Igloo table",
@@ -638,12 +660,12 @@ def _cost_html(c: dict) -> str:
     wa = c.get("workload_attributed") or {}
     if wa.get("total") is not None:
         rows.append(["Compute attributed to the extracted workload's queries",
-                     f"{units(wa['total'], u)} · {money(wa['dollars'])} <small>measured, idle time excluded</small>", ""])
+                     f"{units(wa['total'], u)} · {money(wa['dollars'])} <small>{_attribution(wa)}, idle time excluded</small>", ""])
     rows += [
         [f"Busy time of the {rp['shapes']} shapes that ran on Igloo",
          f"{rp['source_hours']:.3g} h <small>measured</small>", f"{rp['igloo_hours']:.3g} h <small>estimated</small>"],
         ["Cost of that busy time", f"{units(rp['source_units'], u)} · {money(rp['source_dollars'])} "
-                                   f"<small>{_e(rp['source_units_label'])}</small>",
+                                   f"<small>{_e(_cost_label(rp, u))}</small>",
          f"{money(rp['igloo_dollars'])} <small>estimated</small>"],
     ]
     out = _table(["", "Source", "Igloo"], rows)
@@ -656,7 +678,8 @@ def _cost_html(c: dict) -> str:
              "your own rates (--set).",
              "Igloo's busy time is each shape's replay time times its executions; the source's is the execution time "
              "the history records. The source cost is what it attributed to those executions where it records that "
-             "(measured), else their execution time at the warehouse size's rate (estimated)."]
+             "(measured), plus uncovered execution time at the warehouse rate (estimated). "
+             "Partial costs exclude executions whose rates or attribution coverage are unknown."]
     if sp.get("note"):
         notes.append(f"Source spend: {sp['note']}")
     t = c.get("tool")

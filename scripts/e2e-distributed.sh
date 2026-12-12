@@ -31,25 +31,23 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-project="${E2E_PROJECT:-igloo-e2e-dist}"
-sql_port="${E2E_SQL_PORT:-25433}"
-http_port="${E2E_HTTP_PORT:-28432}"
-console_port="${E2E_CONSOLE_PORT:-28443}"
-flight_port="${E2E_FLIGHT_PORT:-23137}"
-iceberg_port="${E2E_ICEBERG_PORT:-28181}"
-sharing_port="${E2E_SHARING_PORT:-28444}"
+# shellcheck source=/dev/null
+source "$root/scripts/e2e-common.sh"
+project="${E2E_PROJECT:-igloo-e2e-dist-$(e2e_id)}"
 workers="${E2E_WORKERS:-3}"
 sf="${E2E_TPCH_SF:-0.1}"
 image="${E2E_IMAGE:-$project:dev}"
 work="$(mktemp -d)"
 env_file="$work/e2e.env"
 
-compose() {
-  docker compose -p "$project" --project-directory "$root/deploy/single-vm" --env-file "$env_file" "$@"
-}
+compose() { e2e_compose base "$@"; }
 
 cleanup() {
   status=$?
+  if ! e2e_owns_claim || ! e2e_check_project; then
+    echo "Refusing cleanup of $project: cannot verify ownership" >&2
+    exit 1
+  fi
   if [ "$status" -ne 0 ]; then
     echo "--- igloo logs"
     compose logs --no-color --tail 60 igloo || true
@@ -62,19 +60,19 @@ cleanup() {
   else
     echo "kept the stack: docker compose -p $project --env-file $env_file ..."
   fi
+  e2e_release
   exit "$status"
 }
+e2e_start_project
 trap cleanup EXIT
+e2e_ports
 
 failures=0
 pass() { printf '  ok    %s\n' "$1"; }
 fail() { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
 
 "$root/deploy/single-vm/init-env.sh" "$env_file" >/dev/null
-sed -i.bak -e "s/^IGLOO_PORT=.*/IGLOO_PORT=$sql_port/" -e "s/^IGLOO_HTTP_PORT=.*/IGLOO_HTTP_PORT=$http_port/" \
-  -e "s/^IGLOO_CONSOLE_PORT=.*/IGLOO_CONSOLE_PORT=$console_port/" -e "s/^IGLOO_FLIGHT_PORT=.*/IGLOO_FLIGHT_PORT=$flight_port/" \
-  -e "s/^IGLOO_ICEBERG_PORT=.*/IGLOO_ICEBERG_PORT=$iceberg_port/" -e "s/^IGLOO_SHARING_PORT=.*/IGLOO_SHARING_PORT=$sharing_port/" \
-  -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" \
+sed -i.bak -e "s|^IGLOO_IMAGE=.*|IGLOO_IMAGE=$image|" \
   -e "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=local-storage,workers/" -e "s/^IGLOO_WORKERS=.*/IGLOO_WORKERS=worker/" \
   -e "s/^IGLOO_WORKER_REPLICAS=.*/IGLOO_WORKER_REPLICAS=$workers/" -e "s/^IGLOO_WORKER_THREADS=.*/IGLOO_WORKER_THREADS=2/" \
   -e "s/^IGLOO_WORKER_MEMORY_LIMIT=.*/IGLOO_WORKER_MEMORY_LIMIT=1GB/" -e "s/^IGLOO_CACHE_SIZE=.*/IGLOO_CACHE_SIZE=0/" \
@@ -89,6 +87,7 @@ echo "starting the stack with $workers workers"
 build=--build
 [ -n "${E2E_IMAGE:-}" ] && build=--no-build
 compose up -d "$build" --wait --wait-timeout 300 >/dev/null
+http_port=$(compose port igloo 8080 | sed 's/.*://')
 
 network="${project}_default"
 
@@ -258,7 +257,7 @@ if grep -q "57014" <<<"$got"; then pass "statement_timeout cancels a distributed
 
 echo "a client that goes away"
 gone="${project}-gone-client"
-docker run -d --rm --name "$gone" --network "$network" -e PGPASSWORD="$admin_password" postgres:17 \
+docker run -d --rm --label "igloo.test=${e2e_owner:?}" --name "$gone" --network "$network" -e PGPASSWORD="$admin_password" postgres:17 \
   psql -h igloo -U igloo -d igloo -X -c "SET distributed_execution = 'on'" \
   -c "SELECT l_returnflag, sum(length(repeat(l_comment, 3000))) FROM lineitem GROUP BY 1" >/dev/null
 sleep 3
@@ -523,6 +522,7 @@ set_exchanges() {
     echo "IGLOO_EXCHANGES=$1" >>"$env_file"
   fi
   compose up -d --no-build --wait igloo >/dev/null
+  http_port=$(compose port igloo 8080 | sed 's/.*://')
 }
 set_exchanges auto
 check_distributed "a join of two common table expressions, exchanged on workers' disks" relations_local "WITH s AS (SELECT l_orderkey AS k,
@@ -629,6 +629,7 @@ fi
 # from its first run, however small the table it reads.
 echo "IGLOO_MEMORY_LIMIT=2GB" >>"$env_file"
 compose up -d --no-build --wait igloo >/dev/null
+http_port=$(compose port igloo 8080 | sed 's/.*://')
 psql_admin -c "CREATE TABLE written_wide_auto AS $slow_copy" >"$work/written_wide_auto" 2>&1 || true
 ran_on="$(workers_of "query_text LIKE 'CREATE TABLE written_wide_auto%'")"
 if [ "${ran_on:-0}" -gt 0 ] 2>/dev/null; then
@@ -639,6 +640,7 @@ fi
 # Read back on a replica of the memory it had, which reads them on its every thread.
 sed -i.bak '/^IGLOO_MEMORY_LIMIT=2GB$/d' "$env_file"
 compose up -d --no-build --wait igloo >/dev/null
+http_port=$(compose port igloo 8080 | sed 's/.*://')
 wide_rows "wide rows, wherever auto mode runs them" written_wide_auto
 psql_admin -c "SET distributed_execution = 'off'" -c "CREATE TABLE written_wide_parts AS $slow_copy LIMIT 0" \
   -c "ALTER TABLE written_wide_parts SET PARTITIONED BY (truncate(10000, l_orderkey))" >/dev/null
@@ -698,6 +700,7 @@ echo "after table maintenance"
 # not); the tables must still run distributed.
 echo "IGLOO_MAINTENANCE_INTERVAL=5s" >>"$env_file"
 compose up -d --no-build --wait igloo >/dev/null
+http_port=$(compose port igloo 8080 | sed 's/.*://')
 deadline=$((SECONDS + 180))
 until metric_matches '^igloo_maintenance_compacted_files_total [1-9]'; do
   if [ "$SECONDS" -ge "$deadline" ]; then

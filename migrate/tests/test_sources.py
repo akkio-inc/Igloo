@@ -3,7 +3,8 @@ import types
 import unittest
 from unittest import mock
 
-from migrate import statements
+from migrate import cost, replay, report, statements, workload
+from migrate.igloo import Attempt
 from migrate.sources import Filters, Meter, databricks, snowflake
 from migrate.tests import fixture
 
@@ -15,6 +16,38 @@ def period(**kw):
 
 
 class SnowflakeTest(unittest.TestCase):
+    def test_partial_attribution_survives_group_and_shape_merges(self):
+        r = fixture("snowflake_account_usage.json")[0]
+        pricing = {"snowflake": {"credits_per_hour": {"XS": 1}, "price_per_credit": 3}}
+        r.update(executions=2, succeeded=2, failed=None, warehouse_sizes=["X-Small"], execution_ms_total=7200000,
+                 credits=1, attributed_executions=1, attributed_ms=3600000)
+        second = dict(r, key="b", credits=None, attributed_executions=0, attributed_ms=0,
+                      executions=1, succeeded=1, execution_ms_total=3600000)
+        groups, _ = snowflake.groups_from_account_usage([r, second])
+        [s] = workload.build_shapes(groups, "snowflake")
+        self.assertEqual((s.attributed_executions, s.attributed_ms), (1, 3600000))
+        self.assertEqual(cost.shape_source_cost(s, pricing, "snowflake"), (3, "measured + estimated"))
+        result = replay.Result(s.id, "unchanged", attempts=[Attempt("as written", s.text, ok=True, seconds=1)])
+        c = cost.section([s], {s.id: result}, None, pricing, "snowflake", "credits", 1, None, None, None)
+        self.assertEqual(c["workload_attributed"]["label"], "partial")
+        self.assertEqual(c["workload_attributed"]["unattributed_ms"], 7200000)
+        self.assertEqual(c["replayed"]["source_units_estimated"], 2)
+        self.assertEqual(c["replayed"]["source_units_measured"], 1)
+        self.assertIn("partial, 1 of 3 executions", " ".join(report._cost_md(c)))
+        groups[0].attributed_executions = None  # historical extract
+        old = workload.build_shapes(groups, "snowflake")[0]
+        self.assertEqual(cost.shape_source_cost(old, pricing, "snowflake")[1], "partial")
+
+    def test_nullable_status_counts(self):
+        sql, _ = snowflake.account_usage_sql(period(), True, False)
+        self.assertEqual(sql.count("COALESCE(COUNT_IF("), 2)
+        self.assertIn("COUNT(a.credits_attributed_compute) AS attributed_executions", sql)
+        r = fixture("snowflake_account_usage.json")[0]
+        for ok, failed in ((None, 120), (120, None)):
+            [g], _ = snowflake.groups_from_account_usage([dict(r, succeeded=ok, failed=failed)])
+            self.assertEqual(g.succeeded + g.failed, g.executions)
+            self.assertEqual(g.failed, failed or 0)
+
     def test_account_usage_groups(self):
         groups, totals = snowflake.groups_from_account_usage(fixture("snowflake_account_usage.json"))
         self.assertEqual(totals, {"groups": 3, "executions": 135, "elapsed_ms": 260000.0})
@@ -206,6 +239,24 @@ class SnowflakeTest(unittest.TestCase):
         self.assertLessEqual(ex.meta["start"], ex.meta["end"])
         self.assertTrue(any("ended before the last 7 days" in n for n in ex.meta["notes"]))
 
+    def test_dense_subminute_window_and_terminal_warning(self):
+        sf = snowflake.Snowflake.__new__(snowflake.Snowflake)
+        start = dt.datetime(2026, 10, 1, tzinfo=UTC)
+        full = [{"query_id": f"q{i}"} for i in range(snowflake.INFO_SCHEMA_LIMIT)]
+        sf._run = mock.Mock(side_effect=[full, [{"query_id": "a"}], [{"query_id": "b"}]])
+        rows, notes = [], []
+        sf._info_schema(start, start + dt.timedelta(seconds=10), rows, notes)
+        self.assertEqual([r["query_id"] for r in rows], ["a", "b"])
+        self.assertEqual(notes, [])
+        sf._run = mock.Mock(side_effect=[full, full, []])
+        rows = []
+        sf._info_schema(start, start + dt.timedelta(microseconds=2), rows, notes)
+        self.assertEqual(len(rows), snowflake.INFO_SCHEMA_LIMIT)
+        self.assertIn("Incomplete extract", notes[0])
+        self.assertIn("10,000", notes[0])
+        self.assertIn("00:00:00.000001", notes[0])
+        self.assertEqual(sf._run.call_args_list[1].args[1]["end"], sf._run.call_args_list[2].args[1]["start"])
+
     def test_window_deduplicates_query_ids_across_splits(self):
         sf = snowflake.Snowflake.__new__(snowflake.Snowflake)
         calls = 0
@@ -303,6 +354,25 @@ class SnowflakeTest(unittest.TestCase):
 
 
 class DatabricksTest(unittest.TestCase):
+    def test_historical_cost_uses_busy_time_by_compute_type_on_both_paths(self):
+        wh = {"a": {"size": "S", "serverless": False, "warehouse_type": "PRO"},
+              "b": {"size": "S", "serverless": True, "warehouse_type": "PRO"},
+              "c": {"size": "M", "serverless": False, "warehouse_type": "CLASSIC"}}
+        pricing = {"databricks": {"dbu_per_hour": {"S": 12}, "pro_dbu_per_hour": {"S": 8},
+                                  "classic_dbu_per_hour": {"M": 10}}}
+        times = [3600000, 1800000, 900000]
+        r = fixture("databricks_system_history.json")[0]
+        r.update(warehouses=list(wh), execution_ms_total=sum(times),
+                 warehouse_usage=[{"id": wid, "execution_ms": ms} for wid, ms in zip(wh, times)])
+        system, _ = databricks.groups_from_system_history([r], ("main", "media"), wh)
+        api = [{"status": "FINISHED", "warehouse_id": wid, "query_text": "SELECT 1", "statement_type": "SELECT",
+                "metrics": {"execution_time_ms": ms}} for wid, ms in zip(wh, times)]
+        rows = databricks.executions_from_api(api, period(), ("main", "media"), wh)
+        for groups in (system, workload.aggregate_rows(rows)):
+            [s] = workload.build_shapes([workload.Group.from_dict(vars(g)) for g in groups], "databricks")
+            self.assertEqual(cost.shape_source_cost(s, pricing, "databricks"), (16.5, "estimated"))
+            self.assertEqual({u["id"] for u in s.warehouse_usage}, set(wh))
+
     def test_system_history_groups(self):
         groups, totals = databricks.groups_from_system_history(fixture("databricks_system_history.json"),
                                                                ("main", "media"))
@@ -416,6 +486,10 @@ class DatabricksTest(unittest.TestCase):
         db_pro = databricks.Databricks(FakeConn(), w, "abc123", 60, pricing_pro, ("main", "media"))
         self.assertEqual(db_pro.meter.rate, 8)
         ex_pro = db_pro.extract(period())
+        [g] = ex_pro.groups[:1]
+        [shape] = workload.build_shapes([g], "databricks")
+        self.assertEqual(cost.shape_source_cost(shape, pricing_pro, "databricks")[0],
+                         g.execution_ms_total / 3600000 * db_pro.meter.rate)
         self.assertFalse(any("not serverless" in n for n in ex_pro.meta["notes"]))
 
         # API fallback also gets sizes for ALL workspace warehouses (including "other" -> "M").
@@ -459,7 +533,7 @@ class DatabricksTest(unittest.TestCase):
                 executed.append(sql)
                 self._sql = sql
                 self._sent = 0
-                if self.mode == "overflow" and sql == "SELECT 1":
+                if self.mode == "overflow" and sql.endswith("SELECT 1"):
                     raise OverflowError("numeric overflow in driver")
                 self.description = [("x",)] if "SELECT" in sql else None
 
@@ -503,7 +577,11 @@ class DatabricksTest(unittest.TestCase):
         self.assertTrue(db.rerun(s1, 30, 10).ok)
         self.assertTrue(db.rerun(s2, 30, 10).ok)
         self.assertTrue(db.rerun(s3, 30, 10).ok)
-        uses = [q for q in executed if q.startswith("USE ")]
+        marker = "/* igloo-migrate */ "
+        self.assertTrue(all(q.startswith(marker) for q in executed))
+        history = [{"status": "FINISHED", "query_text": q} for q in executed]
+        self.assertEqual(databricks.executions_from_api(history, period(), ("main", "media"), {}), [])
+        uses = [q.removeprefix(marker) for q in executed if q.startswith(marker + "USE ")]
         self.assertEqual(uses, [
             "USE CATALOG `cat1`", "USE SCHEMA `sch1`",
             "USE CATALOG `cat1`", "USE SCHEMA `default`",
@@ -524,6 +602,37 @@ class DatabricksTest(unittest.TestCase):
 
 
 class MeterTest(unittest.TestCase):
+    def test_replay_gap_reserves_a_new_minimum(self):
+        now = 1
+        m = Meter(3600, False, 60, 60, "credits", clock=lambda: now)
+        m.add("extraction", 1)
+        self.assertEqual(m.seconds_within(0, 90), 0)
+        now += 61
+        self.assertEqual(m.seconds_within(119, 90), 0)
+        self.assertAlmostEqual(m.seconds_within(120, 90), 60)
+        now += 30
+        m.add("comparison", 30)
+        self.assertEqual(m.comparison_cost(), 120)
+        self.assertEqual(m.estimate(), 240)
+        now += 61
+        self.assertEqual(m.seconds_within(239, 60), 0)
+        self.assertEqual(m.comparison_cost(), 120)
+
+    def test_running_warehouse_can_suspend_during_replay(self):
+        now = 1
+        m = Meter(3600, True, 60, 30, "credits", clock=lambda: now)
+        m.add("extraction", 1)
+        now += 30
+        self.assertEqual(m.seconds_within(89, 10), 0)
+        self.assertEqual(m.comparison_cost(10), 90)
+
+    def test_saved_extract_can_leave_a_running_warehouse_suspended(self):
+        now = 0
+        m = Meter(3600, True, 60, 30, "credits", clock=lambda: now)
+        now = 31
+        self.assertEqual(m.seconds_within(89, 10), 0)
+        self.assertEqual(m.estimate(), 0)
+
     def test_resumed_warehouse(self):
         m = Meter(rate_per_hour=1.0, was_running=False, minimum_seconds=60, idle_seconds=60, unit="credits")
         self.assertEqual(m.estimate(), 0.0)

@@ -9,6 +9,19 @@ runs, and is billed, only for its own clients' statements.
 */ -}}
 {{- if .Values.pools }}
 {{- include "igloo.validatePools" . }}
+{{- $seen := dict }}
+{{- include "igloo.registerPool" (list $seen .) }}
+{{- $accounts := dict }}
+{{- if .Values.serviceAccount.create }}
+{{- $_ := set $accounts (include "igloo.serviceAccountName" .) true }}
+{{- end }}
+{{- if .Values.catalog.serviceAccount.create }}
+{{- $_ := set $accounts (include "igloo.catalogServiceAccountName" .) true }}
+{{- end }}
+{{- if .Values.scaleToZero.enabled }}
+{{- $_ := set $accounts (include "igloo.gatewayName" .) true }}
+{{- end }}
+{{- include "igloo.workerAccount" (list . $accounts) }}
 {{- /* Generated secrets are computed once per render; do it before the
 pools copy the values, so their pods see the same checksum. */ -}}
 {{- $_ := include "igloo.secretData" . }}
@@ -34,6 +47,10 @@ pool's. */ -}}
 {{- range $key := list "pricePerHour" "spot" }}
 {{- if and $pool.workers (hasKey $pool.workers $key) }}{{ $_ := set $values.workers $key (get $pool.workers $key) }}{{ end }}
 {{- end }}
+{{- $account := dig "workers" "serviceAccount" (dict) $pool }}
+{{- if hasKey $account "create" }}
+{{- $_ := set $values.workers.serviceAccount "create" $account.create }}
+{{- end }}
 {{- $poolLarge := dig "workers" "large" (dict) $pool }}
 {{- range $key := list "enabled" "pricePerHour" "spot" }}
 {{- if hasKey $poolLarge $key }}{{ $_ := set $values.workers.large $key (get $poolLarge $key) }}{{ end }}
@@ -48,6 +65,14 @@ pool's. */ -}}
 {{- $_ := set $claims $values.cacheVolume.existingClaim (printf "pool %q's igloo pods" $pool.name) }}
 {{- end }}
 {{- $ctx := dict "Values" $values "Release" $.Release "Chart" $.Chart "Capabilities" $.Capabilities "Template" $.Template "Files" $.Files "Pool" $pool }}
+{{- include "igloo.registerPool" (list $seen $ctx) }}
+{{- if $values.scaleToZero.enabled }}
+{{- $gateway := include "igloo.gatewayName" $ctx }}
+{{- if hasKey $accounts $gateway }}
+{{- fail (printf "igloo: conflicting pool ServiceAccount %q" $gateway) }}
+{{- end }}
+{{- $_ := set $accounts $gateway true }}
+{{- end }}
 {{- if and $values.scaleToZero.enabled (lt (int (include "igloo.scaleToZeroReplicas" $ctx)) 1) }}
 {{- fail (printf "igloo: pool %q scales to zero but would start no pods: set its replicaCount or scaleToZero.replicas to at least 1" $pool.name) }}
 {{- end }}
@@ -74,6 +99,7 @@ automountServiceAccountToken: true
 {{ include "igloo.serverNetworkPolicies" $ctx }}
 {{- end }}
 {{- if $values.workers.enabled }}
+{{- include "igloo.workerAccount" (list $ctx $accounts) }}
 ---
 {{ include "igloo.workers" $ctx }}
 {{- end }}

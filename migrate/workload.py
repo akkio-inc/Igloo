@@ -40,6 +40,9 @@ class Group:
     rows_last: int | None = None  # rows the representative execution produced
     bytes_scanned_total: float | None = None
     credits: float | None = None  # compute credits attributed to these executions, where the source records them
+    attributed_executions: int | None = None
+    attributed_ms: float | None = None
+    warehouse_usage: list[dict] = field(default_factory=list)  # unpriced busy time per warehouse
     users: list[str] = field(default_factory=list)
     roles: list[str] = field(default_factory=list)
     warehouses: list[str] = field(default_factory=list)
@@ -76,6 +79,9 @@ class Shape:
     rows_last: int | None
     bytes_scanned_total: float | None
     credits: float | None
+    attributed_executions: int | None
+    attributed_ms: float | None
+    warehouse_usage: list[dict]
     users: list[str]
     roles: list[str]
     warehouses: list[str]
@@ -227,6 +233,19 @@ def build_shapes(groups: list[Group], dialect: str) -> list[Shape]:
             vals = [getattr(x, attr) for x in gs if getattr(x, attr) is not None]
             return sum(vals) if vals else None
 
+        # Older extracts summed credits without recording how many rows
+        # were attributed. Never infer complete coverage from a partial sum.
+        coverage_known = all(x.credits is None or (x.attributed_executions is not None and x.attributed_ms is not None)
+                             for x in gs)
+        usage = []
+        for x in gs:
+            if x.warehouse_usage:
+                usage.extend(x.warehouse_usage)
+            elif x.credits is None or x.attributed_ms is not None:
+                missing = x.execution_ms_total - (x.attributed_ms or 0)
+                if missing or x.credits is None:
+                    usage.append({"size": x.warehouse_sizes[0] if len(x.warehouse_sizes) == 1 else None,
+                                  "execution_ms": missing})
         shapes.append(Shape(
             id=shape_id, cls=rep.cls, normalized=rep.normalized, text=g.text, query_id=g.query_id,
             database=g.database, schema=g.schema, source_types=sorted({x.source_type or "" for x in gs} - {""}),
@@ -236,6 +255,9 @@ def build_shapes(groups: list[Group], dialect: str) -> list[Shape]:
             elapsed_ms_median=_weighted_median([(x.elapsed_ms_median, x.succeeded) for x in gs]),
             rows_median=_weighted_median([(x.rows_median, x.succeeded) for x in gs]), rows_last=g.rows_last,
             bytes_scanned_total=total("bytes_scanned_total"), credits=total("credits"),
+            attributed_executions=sum(x.attributed_executions or 0 for x in gs) if coverage_known else None,
+            attributed_ms=sum(x.attributed_ms or 0 for x in gs) if coverage_known else None,
+            warehouse_usage=usage,
             users=union("users"), roles=union("roles"), warehouses=union("warehouses"),
             warehouse_sizes=union("warehouse_sizes"),
             first_seen=min((x.first_seen for x in gs if x.first_seen), default=None),
@@ -265,6 +287,14 @@ def aggregate_rows(rows: list[dict]) -> list[Group]:
         rows_ok = sorted(r["rows"] for r in ok if r.get("rows") is not None)
         credits = [r["credits"] for r in rs if r.get("credits") is not None]
         scanned = [r["bytes_scanned"] for r in rs if r.get("bytes_scanned") is not None]
+        usage = {}
+        for row in rs:
+            if row.get("credits") is not None:
+                continue
+            wh = row.get("warehouse_info") or {"size": row.get("warehouse_size")}
+            wid = row.get("warehouse")
+            entry = usage.setdefault((wid, wh.get("size")), {**wh, "id": wid, "execution_ms": 0})
+            entry["execution_ms"] += row.get("execution_ms") or 0
         groups.append(Group(
             key=key, text=rep["text"], query_id=rep.get("query_id"), source_type=source_type, database=database,
             schema=schema, executions=len(rs), succeeded=len(ok), failed=len(rs) - len(ok),
@@ -272,6 +302,9 @@ def aggregate_rows(rows: list[dict]) -> list[Group]:
             execution_ms_total=sum(r.get("execution_ms") or 0 for r in rs),
             elapsed_ms_median=_median(elapsed_ok), rows_median=_median(rows_ok), rows_last=rep.get("rows"),
             bytes_scanned_total=sum(scanned) if scanned else None, credits=sum(credits) if credits else None,
+            attributed_executions=len(credits),
+            attributed_ms=sum(r.get("execution_ms") or 0 for r in rs if r.get("credits") is not None),
+            warehouse_usage=list(usage.values()),
             users=sorted({r["user"] for r in rs if r.get("user")}), roles=sorted({r["role"] for r in rs if r.get("role")}),
             warehouses=sorted({r["warehouse"] for r in rs if r.get("warehouse")}),
             warehouse_sizes=sorted({r["warehouse_size"] for r in rs if r.get("warehouse_size")}),

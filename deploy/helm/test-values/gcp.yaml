@@ -15,7 +15,9 @@ storage:
 duckdb:
   memoryLimit: ""
   spillVolume:
-    sizeLimit: 50Gi
+    sizeLimit: 5Gi
+cacheVolume:
+  sizeLimit: 4Gi
 tls:
   existingSecret: ""
 serviceAccount:
@@ -31,8 +33,8 @@ tolerations:
     value: "true"
     effect: NoSchedule
 resources:
-  requests: { cpu: "2", memory: 8Gi, ephemeral-storage: 50Gi }
-  limits: { memory: 8Gi, ephemeral-storage: 50Gi }
+  requests: { cpu: "2", memory: 8Gi, ephemeral-storage: 10Gi }
+  limits: { memory: 8Gi, ephemeral-storage: 10Gi }
 service:
   type: ClusterIP
   loadBalancerSourceRanges: []

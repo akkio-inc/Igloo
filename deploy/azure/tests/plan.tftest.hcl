@@ -658,7 +658,22 @@ run "sql_exposed_with_tls" {
   }
 }
 
-run "sql_exposed_without_tls_warns" {
+run "private_sql_with_tls" {
+  command = plan
+  variables {
+    tls_certificate_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    tls_private_key_pem = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
+  }
+  assert {
+    condition = (
+      yamldecode(helm_release.igloo[0].values[0]).service.type == "ClusterIP" &&
+      yamldecode(helm_release.igloo[0].values[0]).tls.existingSecret == "igloo-tls"
+    )
+    error_message = "Private SQL may also use a TLS certificate."
+  }
+}
+
+run "rejects_sql_exposed_without_tls" {
   command = plan
 
   variables {
@@ -666,7 +681,7 @@ run "sql_exposed_without_tls_warns" {
     sql_allowed_cidrs = ["203.0.113.0/24"]
   }
 
-  expect_failures = [check.sql_endpoint_tls]
+  expect_failures = [var.tls_private_key_pem]
 }
 
 run "spot_node_pool" {
@@ -821,7 +836,7 @@ run "rejects_exposed_sql_without_cidrs" {
   }
 
   # No TLS either, so the TLS check also fires.
-  expect_failures = [var.sql_allowed_cidrs, check.sql_endpoint_tls]
+  expect_failures = [var.sql_allowed_cidrs, var.tls_private_key_pem]
 }
 
 run "rejects_invalid_sql_cidr" {
@@ -981,4 +996,54 @@ run "rejects_bad_image_tag" {
   }
 
   expect_failures = [var.image_tag]
+}
+
+run "port_forward_analytics" {
+  command = plan
+  variables {
+    release_name = "analytics"
+  }
+  assert {
+    condition     = strcontains(output.next_steps, "port-forward service/analytics-igloo 5433:5432")
+    error_message = "The port-forward command must use the SQL Service name from igloo.fullname."
+  }
+}
+
+run "port_forward_my_igloo" {
+  command = plan
+  variables {
+    release_name = "my-igloo"
+  }
+  assert {
+    condition     = strcontains(output.next_steps, "port-forward service/my-igloo 5433:5432")
+    error_message = "The port-forward command must use the SQL Service name from igloo.fullname."
+  }
+}
+
+run "rejects_public_sql_missing_key" {
+  command = plan
+  variables {
+    expose_sql          = true
+    sql_allowed_cidrs   = ["203.0.113.0/24"]
+    tls_certificate_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+  }
+  expect_failures = [var.tls_private_key_pem]
+}
+
+run "rejects_public_sql_missing_certificate" {
+  command = plan
+  variables {
+    expose_sql          = true
+    sql_allowed_cidrs   = ["203.0.113.0/24"]
+    tls_private_key_pem = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
+  }
+  expect_failures = [var.tls_private_key_pem]
+}
+
+run "rejects_private_sql_missing_certificate" {
+  command = plan
+  variables {
+    tls_private_key_pem = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
+  }
+  expect_failures = [var.tls_private_key_pem]
 }

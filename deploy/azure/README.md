@@ -172,9 +172,7 @@ group admits only `sql_allowed_cidrs`:
 psql "host=$(tofu output -raw sql_endpoint_ip) port=5432 user=igloo dbname=igloo sslmode=require"
 ```
 
-Without `tls_certificate_pem` and `tls_private_key_pem`, passwords are still
-protected by SCRAM, but queries and results cross the internet unencrypted;
-`tofu plan` warns about this. With `sql_dns_label`, the endpoint is also
+OpenTofu requires both `tls_certificate_pem` and `tls_private_key_pem` for public SQL access. With `sql_dns_label`, the endpoint is also
 `<label>.<location>.cloudapp.azure.com`, a name you can get a certificate for.
 
 ## Sizing
