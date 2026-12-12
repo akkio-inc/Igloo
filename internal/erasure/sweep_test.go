@@ -2,6 +2,7 @@ package erasure
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -339,7 +340,7 @@ func TestRecheckIn(t *testing.T) {
 // rather than after the three days it would have waited; and that while the file is
 // there, however often it looks, it does not complete.
 func TestWaitEndsWhenFileGoes(t *testing.T) {
-	for _, suffix := range []string{".parquet", ".PARQUET", ".PaRqUeT", ".tmp", "", ".partial"} {
+	for _, suffix := range []string{".parquet", ".PARQUET", ".PaRqUeT", ".tmp", "", ".partial", ".metadata.json"} {
 		t.Run("suffix="+suffix, func(t *testing.T) { waitForOrphan(t, suffix) })
 	}
 }
@@ -348,7 +349,12 @@ func waitForOrphan(t *testing.T, suffix string) {
 	f := newFixture(t)
 	f.people("crm.people", [][]any{ann, subject})
 	f.tag(policy.ColumnTag{Schema: "crm", Table: "people", Column: "email", Value: "email"})
-	young := filepath.Join(f.load("crm.people").Location(), "data", "in-progress"+suffix)
+	dir := "data"
+	if suffix == ".metadata.json" {
+		// A misleading metadata name cannot hide a Parquet file.
+		dir = "metadata"
+	}
+	young := filepath.Join(f.load("crm.people").Location(), dir, "in-progress"+suffix)
 	if suffix == ".partial" {
 		if err := os.WriteFile(young, []byte("incomplete"), 0600); err != nil {
 			t.Fatal(err)
@@ -406,5 +412,47 @@ func TestNextRun(t *testing.T) {
 	r.recheck = at.Add(100 * time.Hour)
 	if r.nextRun() != r.WaitUntil {
 		t.Errorf("with a later one: %v", r.nextRun())
+	}
+}
+
+func TestOrphanMetadata(t *testing.T) {
+	f := newFixture(t)
+	tbl := f.people("crm.people", [][]any{ann, subject})
+	meta, err := json.Marshal(tbl.Metadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	want := map[string]int64{}
+	for _, tc := range []struct {
+		name  string
+		data  string
+		block bool
+	}{
+		{"metadata/v1.metadata.json", string(meta), false},
+		{"metadata/previous", string(meta), false},
+		{"metadata/version-hint.text", "1\n", false},
+		{"metadata/manifest.avro", "Obj\x01...", false},
+		{"metadata/incomplete.metadata.json", "{", true},
+		{"data/metadata/v1.metadata.json", string(meta), true},
+		{"data/version-hint.text", "1", true},
+		{"data/x.avro", "Obj\x01...", true},
+		{"other/x", "unknown", true},
+	} {
+		p := filepath.Join(tbl.Location(), tc.name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+		if tc.block {
+			want[p] = 1
+		}
+	}
+	got, err := f.svc.matchingOrphans(f.ctx, tbl, "", paths, nil)
+	if err != nil || !maps.Equal(got, want) {
+		t.Fatalf("matches %v, want %v: %v", got, want, err)
 	}
 }

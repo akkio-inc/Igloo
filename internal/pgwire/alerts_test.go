@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/akkio-inc/igloo/internal/audit"
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/config"
 	"github.com/akkio-inc/igloo/internal/notify"
@@ -686,5 +687,81 @@ func TestLoginLimiterReportsBursts(t *testing.T) {
 	}
 	if reached != 1 {
 		t.Errorf("the address's limit was reached %d times", reached)
+	}
+}
+
+func TestCanceledNotificationHistory(t *testing.T) {
+	t.Parallel()
+	for _, alertFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("alertInFlight=%t", alertFirst), func(t *testing.T) {
+			as := startAlertServer(t)
+			started, release := make(chan struct{}, 2), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				started <- struct{}{}
+				<-release
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer hook.Close()
+			defer unblock()
+			mustExec(t, as.admin, "CREATE NOTIFICATION INTEGRATION slow TYPE webhook URL '"+hook.URL+"/hook'")
+			mustExec(t, as.admin, "CREATE ALERT watch SCHEDULE '1 hour' IF (EXISTS (SELECT 1)) THEN NOTIFY slow")
+			call, alert := "CALL SYSTEM$SEND_NOTIFICATION('slow','hello')", "EXECUTE ALERT watch"
+			first, second := call, alert
+			firstType, secondType := notify.RecordCall, notify.RecordAlert
+			if alertFirst {
+				first, second = second, first
+				firstType, secondType = secondType, firstType
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			user, err := as.srv.users.Get(ctx, "igloo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			es, err := as.srv.OpenEmbedded(ctx, user, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer es.Close()
+			inFlight, stop := context.WithCancel(ctx)
+			defer stop()
+			result := make(chan error, 1)
+			go func() { result <- es.Run(inFlight, first, &collected{}) }()
+			select {
+			case <-started:
+			case err := <-result:
+				t.Fatalf("first send: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			stop()
+			if err := <-result; err == nil {
+				t.Fatal("caller kept waiting")
+			}
+			// The first HTTP request still owns this integration's outbox.
+			queued, stopQueued := context.WithTimeout(ctx, 400*time.Millisecond)
+			defer stopQueued()
+			if err := es.Run(queued, second, &collected{}); err == nil || queued.Err() == nil {
+				t.Fatalf("second send: %v", err)
+			}
+			history := func() []notify.Record {
+				rows, err := as.notify.Store().Records(ctx, audit.Viewer{All: true}, audit.Page{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rows
+			}
+			if rows := history(); len(rows) != 0 {
+				t.Fatalf("premature history: %+v", rows)
+			}
+			unblock()
+			eventually(t, as.admin, "SELECT count(*) FROM igloo.alert_history", 2)
+			rows := history()
+			if len(rows) != 2 || rows[0].Type != secondType || rows[0].State != notify.StateSkipped || rows[0].Attempts != 0 ||
+				rows[1].Type != firstType || rows[1].State != notify.StateTriggered || rows[1].Attempts != 1 || len(started) != 0 {
+				t.Fatalf("delivery history: %+v, extra posts: %d", rows, len(started))
+			}
+		})
 	}
 }

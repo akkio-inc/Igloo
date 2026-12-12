@@ -3,8 +3,13 @@ package pgwire
 import (
 	"context"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,4 +154,41 @@ func TestReplaceWithUnknownDropKeepsTheNewTable(t *testing.T) {
 	if n := count(t, conn, `SELECT count(*) FROM "`+got[0]+`"`); n != 5 {
 		t.Errorf("the new table, %s, has %d rows, want 5", got[0], n)
 	}
+}
+
+func TestReplaceCompetingCreateBeforeFinalRename(t *testing.T) {
+	t.Parallel()
+	env := newCatalogEnv(t)
+	other := env.admin(t, pgx.QueryExecModeSimpleProtocol)
+	upstream, err := url.Parse(env.faults.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	var attempts atomic.Int32
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tables/rename") {
+			switch attempts.Add(1) {
+			case 1, 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"message":"try again","type":"CommitFailedException","code":409}}`))
+				return
+			case 3:
+				if _, err := other.Exec(r.Context(), "CREATE TABLE "+env.table+" AS SELECT 77 AS n"); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(gate.Close)
+	env.faults.URL = gate.URL
+	env.withObjects(t)
+	conn := env.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, conn, "CREATE TABLE "+env.table+" (n INTEGER)")
+	if _, err := conn.Exec(t.Context(), "CREATE OR REPLACE TABLE "+env.table+" AS SELECT 12 AS n"); err == nil || attempts.Load() != 3 {
+		t.Fatalf("replacement after %d renames: %v", attempts.Load(), err)
+	}
+	expectRows(t, other, "SELECT n FROM "+env.table, "77")
 }

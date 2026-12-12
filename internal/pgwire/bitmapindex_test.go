@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,5 +502,74 @@ func (s *Server) waitIndexBuilds(t *testing.T) {
 			t.Fatal("bitmap index builds still running after a minute")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Pause one operation after its initial reads, immediately before the
+// serialized decision. The other session is free to publish its change.
+type pausedDomainUpdate struct {
+	*iddomain.MemoryStore
+	pause         atomic.Bool
+	ready, resume chan struct{}
+}
+
+func (p *pausedDomainUpdate) Update(ctx context.Context, change func(*iddomain.Catalog) error) error {
+	if p.pause.CompareAndSwap(true, false) {
+		close(p.ready)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.resume:
+		}
+	}
+	return p.MemoryStore.Update(ctx, change)
+}
+
+func TestBitmapIndexConcurrentUnset(t *testing.T) {
+	t.Parallel()
+	for _, addFirst := range []bool{true, false} {
+		t.Run("addFirst="+strconv.FormatBool(addFirst), func(t *testing.T) {
+			store := &pausedDomainUpdate{MemoryStore: iddomain.NewMemoryStore(), ready: make(chan struct{}), resume: make(chan struct{})}
+			config := func(o *Options) { o.IDDomains = store; o.IDDomainsOn = true; o.BitmapIndexes = true }
+			it := newIndexTest(t, config)
+			other := it.vc.replica(t, config).admin(t, pgx.QueryExecModeSimpleProtocol)
+			add := "ALTER TABLE lake.public.segments ADD BITMAP INDEX seg ON (segment_name) FOR person_id"
+			unset := "ALTER TABLE lake.public.segments ALTER COLUMN person_id UNSET ID DOMAIN"
+			first, second := add, unset
+			if !addFirst {
+				first, second = unset, add
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store.pause.Store(true)
+			done := make(chan error, 1)
+			go func() { _, err := it.admin.Exec(ctx, second); done <- err }()
+			select {
+			case <-store.ready:
+			case err := <-done:
+				t.Fatalf("command did not reach update: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			_, err := other.Exec(ctx, first)
+			close(store.resume)
+			loser := <-done
+			if err != nil || loser == nil || addFirst && pgCode(loser) != "2BP01" {
+				t.Fatalf("first %v, second %v", err, loser)
+			}
+			snap, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl, err := it.r.objects.LoadTable(ctx, "public", "segments")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, hidden := tbl.Schema().FindFieldByNameCaseInsensitive(iddomain.HiddenColumn("person_id"))
+			indexTable, err := it.r.objects.TableExists(ctx, iddomain.IndexSchema, "seg")
+			if err != nil || hidden != addFirst || indexTable != addFirst || (snap.Index("seg") != nil) != addFirst || (snap.MemberOf("public", "segments", "person_id") != nil) != addFirst {
+				t.Fatalf("hidden=%v table=%v catalog=%+v: %v", hidden, indexTable, snap, err)
+			}
+		})
 	}
 }

@@ -361,9 +361,9 @@ type externalCatalog interface {
 	TableNames(schema string) []string
 	// CatalogTables describes them for the data catalog.
 	CatalogTables() []catalog.TableMeta
-	// Prepare points a statement's references to external tables at their
-	// views, and makes sure those list the tables' current files.
-	Prepare(ctx context.Context, query string) (string, error)
+	// PrepareInSchema resolves unqualified names in the session schema,
+	// pointing external references at views of the current files.
+	PrepareInSchema(ctx context.Context, query, schema string) (string, error)
 	// Sync loads external tables created on other replicas.
 	Sync(ctx context.Context) (bool, error)
 	// ProviderOf names the provider an external table reads from.
@@ -3292,10 +3292,15 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 			s.log.Warn("could not load table schemas", "err", err)
 		}
 	}
+	var externalSchema string
 	if s.external != nil {
+		_, externalSchema, err = currentSchema(ctx, sess.conn)
+		if err != nil {
+			return fail(err)
+		}
 		// External tables the statement names must list their current
 		// files before DuckDB binds their views.
-		external, err := s.external.Prepare(ctx, query)
+		external, err := s.external.PrepareInSchema(ctx, query, externalSchema)
 		if err != nil {
 			return fail(pgerror.WithCode(err, codeExternal))
 		}
@@ -3377,7 +3382,7 @@ func (s *Server) prepareCheckedText(ctx context.Context, sess *session, user aut
 		// Or an external table another replica just created.
 		if changed, _ := s.external.Sync(ctx); changed {
 			s.catalogChanged()
-			external, perr := s.external.Prepare(ctx, query)
+			external, perr := s.external.PrepareInSchema(ctx, query, externalSchema)
 			if perr != nil {
 				return fail(pgerror.WithCode(perr, codeExternal))
 			}

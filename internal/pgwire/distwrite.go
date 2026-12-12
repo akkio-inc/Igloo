@@ -50,9 +50,6 @@ type tableWrite struct {
 	schema, name string
 	tbl          *table.Table
 	overwrite    *overwritePlan
-	// gate, if set, may stop the commit once every file's footer has been read,
-	// which can take long.
-	gate func(context.Context) error
 	// sel is the target's Select, and columns its Columns; partitions the
 	// names of Select's partition columns.
 	sel        string
@@ -614,7 +611,7 @@ func checkAdded(files []distributed.WrittenFile, added []iceberg.DataFile, spec 
 
 // commit puts files, as their footers say they are, in the table, in one
 // commit, again on a conflict with another commit, and returns their rows.
-func (w *tableWrite) commit(ctx context.Context, files []distributed.WrittenFile) (int64, error) {
+func (w *tableWrite) commit(ctx context.Context, files []distributed.WrittenFile, checkCommit func(context.Context) error) (int64, error) {
 	s := w.s
 	if s.beforeWriteCommit != nil {
 		if err := s.beforeWriteCommit(ctx, w.dir); err != nil {
@@ -622,58 +619,51 @@ func (w *tableWrite) commit(ctx context.Context, files []distributed.WrittenFile
 		}
 	}
 	var rows int64
-	var paths []string
-	kept := make([]distributed.WrittenFile, 0, len(files))
 	for _, f := range files {
-		// However the coordinator came by it, nothing outside the statement's
-		// directory is committed.
 		if !distributed.UnderDir(f.Path, w.dir) {
 			return 0, fmt.Errorf("%w: %s", distributed.ErrWriteRefused, f.Path)
 		}
-		// A task of no rows wrote a file of none.
-		if f.Rows > 0 {
-			rows += f.Rows
-			paths = append(paths, f.Path)
-			kept = append(kept, f)
-		}
+		rows += f.Rows
 	}
-	if len(paths) > 0 {
-		var err error
-		if kept, err = w.seal(ctx, kept); err != nil {
+	// The copies cannot change on a retry. Verify every file, including
+	// any the worker claims is empty, before using its row count.
+	var added []iceberg.DataFile
+	if len(files) > 0 {
+		sealed, err := w.seal(ctx, files)
+		if err != nil {
 			return 0, fmt.Errorf("copy the files workers wrote: %w", err)
 		}
-		for i, f := range kept {
+		paths := make([]string, len(sealed))
+		for i, f := range sealed {
 			paths[i] = f.Path
 		}
-	}
-	check := func(added []iceberg.DataFile, spec iceberg.PartitionSpec) error {
-		if err := checkAdded(kept, added, spec); err != nil {
-			return err
+		added, err = readWritten(ctx, w.tbl.NewTransaction(), w.tbl, paths)
+		if err != nil {
+			return 0, fmt.Errorf("read the files workers wrote: %w", err)
+		}
+		if err := checkAdded(sealed, added, w.tbl.Spec()); err != nil {
+			return 0, err
 		}
 		if err := checkRequired(w.tbl.Schema(), added); err != nil {
-			return err
+			return 0, err
 		}
-		if w.gate != nil {
-			return w.gate(ctx)
-		}
-		return nil
 	}
 	var err error
-	if w.overwrite != nil {
-		w.left, err = w.overwrite.commitAt(ctx, w.sealed, paths, nil, check)
-		w.committed = err == nil
-	} else if len(paths) > 0 {
-		err = w.add(ctx, paths, check)
-		w.committed = err == nil
-	} else {
-		w.committed = true
+	switch {
+	case w.overwrite != nil:
+		w.left, err = w.overwrite.commitAt(ctx, w.sealed, nil, added, checkCommit)
+	case len(added) > 0:
+		err = w.add(ctx, added, checkCommit)
+	default:
+		err = checkCommit(ctx)
 	}
 	if err != nil {
 		return 0, err
 	}
+	w.committed = true
 	s.ddl.TableChanged(w.schema, w.name)
 	s.indexesChanged(w.schema, w.name)
-	s.log.Debug("committed files workers wrote", "table", w.schema+"."+w.name, "files", len(paths), "rows", rows)
+	s.log.Debug("committed files workers wrote", "table", w.schema+"."+w.name, "files", len(added), "rows", rows)
 	return rows, nil
 }
 
@@ -748,26 +738,19 @@ func writeColumn(name string, id int, t iceberg.Type) distributed.WriteColumn {
 	return c
 }
 
-// add commits the files at paths to the table. A conflict with another
+// add commits the verified files to the table. A conflict with another
 // commit, which said so, tries again on the commit's table; one whose answer
 // was lost may have been made, which it reads back rather than add them
 // twice.
-func (w *tableWrite) add(ctx context.Context, paths []string, check func([]iceberg.DataFile, iceberg.PartitionSpec) error) error {
+func (w *tableWrite) add(ctx context.Context, added []iceberg.DataFile, checkCommit func(context.Context) error) error {
 	s, tbl := w.s, w.tbl
 	schemaID, spec := tbl.Schema().ID, tbl.Spec()
-	var added []iceberg.DataFile
 	for attempt := 0; ; attempt++ {
 		tx := tbl.NewTransaction()
-		if added == nil {
-			var err error
-			if added, err = readWritten(ctx, tx, tbl, paths); err != nil {
-				return fmt.Errorf("read the files workers wrote: %w", err)
-			}
-			if err := check(added, spec); err != nil {
-				return err
-			}
-		}
 		if err := tx.AddDataFiles(ctx, added, nil, table.WithoutAutoNameMapping()); err != nil {
+			return err
+		}
+		if err := checkCommit(ctx); err != nil {
 			return err
 		}
 		_, err := tx.CommitWithoutRetry(ctx)

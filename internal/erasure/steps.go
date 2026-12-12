@@ -1,6 +1,7 @@
 package erasure
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2058,9 +2059,31 @@ func oddKey(p string) bool {
 	return strings.Contains(p, "/../") || strings.Contains(p, "/./") || strings.Contains(p, "//")
 }
 
+// Only recognize metadata inside this table's metadata directory. A name
+// alone cannot exempt an incomplete file, or a Parquet file in disguise.
+func icebergMetadata(p string, header []byte, rest io.Reader) bool {
+	if string(header) == "Obj\x01" {
+		return true
+	}
+	r := io.MultiReader(bytes.NewReader(header), rest)
+	if path.Base(p) == "version-hint.text" {
+		b, err := io.ReadAll(io.LimitReader(r, 32))
+		if err != nil || len(b) == 32 {
+			return false
+		}
+		_, err = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+		return err == nil
+	}
+	if h := bytes.TrimSpace(header); len(h) > 0 && h[0] != '{' {
+		return false
+	}
+	_, err := table.ParseMetadata(r)
+	return err == nil
+}
+
 // matchingOrphans also examines files with temporary or missing suffixes.
 // Treat an unrecognized or incomplete file as a possible match until it
-// disappears or is old enough to remove. Iceberg Avro manifests are metadata.
+// disappears or is old enough to remove.
 func (s *Service) matchingOrphans(ctx context.Context, tbl *table.Table, salt string, paths []string, cols []scanColumn) (map[string]int64, error) {
 	var parquet, unknown []string
 	var fsys iceio.IO
@@ -2080,14 +2103,15 @@ func (s *Service) matchingOrphans(ctx context.Context, tbl *table.Table, salt st
 			return nil, err
 		}
 		var header [4]byte
-		_, readErr := io.ReadFull(f, header[:])
+		n, readErr := io.ReadFull(f, header[:])
+		metadata := within(p, strings.TrimSuffix(tbl.Location(), "/")+"/metadata") && icebergMetadata(p, header[:n], f)
 		if err := f.Close(); err != nil {
 			return nil, err
 		}
 		switch {
 		case readErr == nil && string(header[:]) == "PAR1":
 			parquet = append(parquet, p)
-		case readErr == nil && string(header[:]) == "Obj\x01":
+		case metadata:
 		default:
 			unknown = append(unknown, p)
 		}

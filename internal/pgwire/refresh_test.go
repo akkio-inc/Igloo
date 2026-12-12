@@ -802,3 +802,47 @@ func TestRefreshSavings(t *testing.T) {
 		t.Errorf("incremental and full refreshes differ: %d and %d rows", len(got), len(want))
 	}
 }
+
+func TestRefreshDeleteSameFilenameInPartitions(t *testing.T) {
+	t.Parallel()
+	env := startRefreshServer(t)
+	env.srv.refreshFraction = 1000
+	admin, ctx := env.admin, t.Context()
+	mustExec(t, admin, "CREATE TABLE repeated (x BIGINT)")
+	tbl, err := env.srv.ddl.LoadTable(ctx, "public", "repeated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, part := range []int{1, 2} {
+		dir := filepath.Join(tbl.Location(), "data", fmt.Sprintf("p=%d", part))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "part.parquet")
+		mustExec(t, admin, fmt.Sprintf("COPY (SELECT i + %d AS x FROM range(3) r(i)) TO %s (FORMAT parquet, FIELD_IDS {'x':1})", 10*part, quoteLiteral(file)))
+		paths = append(paths, file)
+	}
+	tx := tbl.NewTransaction()
+	if err := tx.AddFiles(ctx, paths, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	env.srv.ddl.TableChanged("public", "repeated")
+	mustExec(t, admin, "CREATE MATERIALIZED VIEW total AS SELECT count(*) AS n, sum(x) AS sx FROM repeated")
+	mustExec(t, admin, "REFRESH MATERIALIZED VIEW total")
+	expectRows(t, admin, "SELECT n, sx::BIGINT FROM total", "6|96")
+	// Position zero in p=1, position one in p=2.
+	mustExec(t, admin, "DELETE FROM repeated WHERE x IN (10,21)")
+	data, deletes := liveFiles(t, admin, "repeated")
+	if len(data) != 2 || len(deletes) == 0 {
+		t.Fatalf("expected position deletes on both original files: %v, %v", data, deletes)
+	}
+	mustExec(t, admin, "REFRESH MATERIALIZED VIEW total")
+	if action, detail, _, _ := viewRefresh(t, admin, "public.total"); action != "INCREMENTAL" {
+		t.Fatalf("%s: %s", action, detail)
+	}
+	expectRows(t, admin, "SELECT n, sx::BIGINT FROM total", "4|65")
+}

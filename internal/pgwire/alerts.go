@@ -672,20 +672,26 @@ func (s *Server) sendNotification(ctx context.Context, sess *session, user auth.
 		}
 	}
 	in, err := s.usableIntegration(ctx, user, c.name)
-	if err == nil {
-		msg := notify.Message{Type: notify.RecordCall, Name: rec.Name, User: user.Name, Title: title,
-			Body: []notify.Part{notify.Text(c.message)}}
-		rec.Attempts, err = s.notify.Send(ctx, in, msg)
-		if err != nil {
-			err = sendError(c.name, err)
-		}
-	}
-	rec.State, rec.End = notify.StateTriggered, time.Now()
 	if err != nil {
-		rec.State, rec.Error = notify.StateActionFailed, err.Error()
+		rec.State, rec.Error, rec.End = notify.StateActionFailed, err.Error(), time.Now()
+		s.notify.Record(ctx, rec)
+		return err
 	}
-	s.notify.Record(ctx, rec)
-	return err
+	msg := notify.Message{Type: notify.RecordCall, Name: rec.Name, User: user.Name, Title: title,
+		Body: []notify.Part{notify.Text(c.message)}}
+	return s.sendAndRecord(ctx, in, msg, rec)
+}
+
+// The SQL caller can stop waiting while delivery is in flight. Only the
+// outbox knows whether it skipped the message or sent it successfully.
+func (s *Server) sendAndRecord(ctx context.Context, in notify.Integration, msg notify.Message, rec notify.Record) error {
+	_, err := s.notify.SendWithCallback(ctx, in, msg, func(attempts int, err error) {
+		s.notify.RecordDelivery(rec, attempts, err)
+	})
+	if err != nil {
+		return sendError(in.Name, err)
+	}
+	return nil
 }
 
 // --- alerts -------------------------------------------------------------
@@ -1048,22 +1054,14 @@ func (s *Server) runAlert(ctx context.Context, j tasks.Job) (int64, error) {
 		return finish(notify.StateActionFailed, rows, err)
 	}
 	msg := alertMessage(j.Name, owner.Name, def, res)
+	rec.Rows = rows
 	if run.Trigger == tasks.TriggerSchedule {
 		s.notify.Deliver(in, msg, false, func(attempts int, err error) {
-			rec.Attempts = attempts
-			if err != nil {
-				_, _ = finish(notify.StateActionFailed, rows, sendError(def.Integration, err))
-				return
-			}
-			_, _ = finish(notify.StateTriggered, rows, nil)
+			s.notify.RecordDelivery(rec, attempts, err)
 		})
 		return rows, nil
 	}
-	rec.Attempts, err = s.notify.Send(ctx, in, msg)
-	if err != nil {
-		return finish(notify.StateActionFailed, rows, sendError(def.Integration, err))
-	}
-	return finish(notify.StateTriggered, rows, nil)
+	return rows, s.sendAndRecord(ctx, in, msg, rec)
 }
 
 // alertMessage is what alert name tells its integration about res.

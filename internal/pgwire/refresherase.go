@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
+	"maps"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -49,51 +50,187 @@ func (v *ViewRebuilder) server() (*Server, error) {
 // replace to end, before it tries again later.
 const leaseWait = 30 * time.Second
 
-// erasureViews returns the views made from tables, schema.table in lower
-// case, or from views that are, upstream first: those whose name is one of
-// tables, as lineage finds them, and those whose query names one of them
-// or such a view, which errs toward more.
-func (s *Server) erasureViews(ctx context.Context, tables []string) ([]tasks.Job, error) {
+var _ erasure.VersionedViews = (*ViewRebuilder)(nil)
+
+// viewInputs resolves the tables the query reads, including through
+// ordinary views. Keep the direct references so a rebuild can bind all
+// occurrences of each table to the same snapshot.
+func (r *resolver) viewInputs(query string) (map[string][]map[string]any, error) {
+	tree, err := parseStatement(r.ctx, r.sess.conn, query)
+	if err != nil {
+		return nil, err
+	}
+	r.lenient = true
+	inputs := map[string][]map[string]any{}
+	for _, ref := range liveTableRefs(tree) {
+		res, err := r.resolve(tableRef{parts: refParts(ref)}, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range res.first {
+			if o.external || o.internal {
+				continue
+			}
+			if o.view {
+				reads, err := r.reads(o, 0)
+				if err != nil {
+					return nil, err
+				}
+				for _, t := range reads.tables {
+					name := strings.ToLower(t.String())
+					if _, ok := inputs[name]; !ok {
+						inputs[name] = nil
+					}
+				}
+			} else if strings.EqualFold(o.db, r.catalog) {
+				name := strings.ToLower(o.schema + "." + o.name)
+				inputs[name] = append(inputs[name], ref)
+			}
+		}
+	}
+	return inputs, nil
+}
+
+// erasureViews finds the affected jobs and their direct inputs. A job in
+// the initial lineage still needs edges to its parents, even when it is
+// listed first or its last refresh did not keep incremental state.
+func (s *Server) erasureViews(ctx context.Context, tables []string) ([]tasks.Job, map[string][]string, error) {
 	var all []tasks.Job
 	for _, kind := range []string{tasks.KindMaterializedView, tasks.KindDynamicTable} {
 		jobs, err := s.tasks.Store().Jobs(ctx, kind)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		all = append(all, jobs...)
+	}
+	if len(all) == 0 || len(tables) == 0 {
+		return nil, nil, nil
+	}
+	conn, err := s.engine.Connect(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conn.Close() //nolint:errcheck
+	r, err := s.newResolver(ctx, &session{conn: conn, temps: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	deps := map[string][]string{}
+	for _, j := range all {
+		refs, err := r.viewInputs(j.Statement)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolve inputs of %s: %w", j.Name, err)
+		}
+		deps[strings.ToLower(j.Name)] = slices.Sorted(maps.Keys(refs))
 	}
 	from := map[string]bool{}
 	for _, t := range tables {
 		from[strings.ToLower(t)] = true
 	}
 	var out []tasks.Job
-	in := map[string]bool{}
+	inputs := map[string][]string{}
 	for changed := true; changed; {
 		changed = false
 		for _, j := range all {
 			name := strings.ToLower(j.Name)
-			if in[name] {
+			if _, ok := inputs[name]; ok {
 				continue
 			}
-			reads := from[name]
-			for t := range from {
-				if !reads && namesTable(j.Statement, t) {
-					reads = true
-				}
-			}
-			if reads {
-				in[name], from[name], changed = true, true, true
+			if from[name] || slices.ContainsFunc(deps[name], func(dep string) bool { return from[dep] }) {
+				inputs[name], from[name], changed = deps[name], true, true
 				out = append(out, j)
 			}
 		}
 	}
-	return out, nil
+	return out, inputs, nil
 }
 
-// namesTable reports whether text names table, schema.table, by its name.
-func namesTable(text, table string) bool {
-	short := table[strings.LastIndex(table, ".")+1:]
-	return regexp.MustCompile(`(?i)(^|[^\w$])` + regexp.QuoteMeta(short) + `($|[^\w$])`).MatchString(text)
+func (v *ViewRebuilder) ViewDependencies(ctx context.Context, tables []string) (map[string][]string, error) {
+	s, err := v.server()
+	if err != nil {
+		return nil, err
+	}
+	_, inputs, err := s.erasureViews(ctx, tables)
+	return inputs, err
+}
+
+// A UUID distinguishes a replacement, even when both tables are empty.
+func (s *Server) viewVersion(ctx context.Context, name string) (string, int64, error) {
+	schema, table, _ := strings.Cut(name, ".")
+	tbl, err := s.ddl.LoadTable(ctx, schema, table)
+	if err != nil {
+		return "", 0, err
+	}
+	id := int64(-1)
+	if snap := tbl.CurrentSnapshot(); snap != nil {
+		id = snap.SnapshotID
+	}
+	return fmt.Sprintf("%s/%d", tbl.Metadata().TableUUID(), id), id, nil
+}
+
+func (v *ViewRebuilder) ViewVersion(ctx context.Context, name string) (string, error) {
+	s, err := v.server()
+	if err != nil {
+		return "", err
+	}
+	version, _, err := s.viewVersion(ctx, name)
+	return version, err
+}
+
+func (v *ViewRebuilder) RebuildView(ctx context.Context, name string, _ time.Time) (erasure.ViewBuild, error) {
+	var build erasure.ViewBuild
+	s, err := v.server()
+	if err != nil {
+		return build, err
+	}
+	for _, kind := range []string{tasks.KindMaterializedView, tasks.KindDynamicTable} {
+		j, err := s.tasks.Store().Job(ctx, kind, name)
+		if errors.Is(err, tasks.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return build, err
+		}
+		err = s.rebuildView(ctx, j, &build)
+		var busy *viewBusy
+		if errors.As(err, &busy) || errors.Is(err, tasks.ErrNotFound) {
+			err = erasure.Busy(err)
+		}
+		return build, err
+	}
+	return build, erasure.Busy(fmt.Errorf("%s was dropped during erasure", name))
+}
+
+// Pin direct reads before running the query. For inputs behind ordinary
+// views and empty tables, verify the versions on both sides of the read.
+func (s *Server) pinViewInputs(ctx context.Context, sess *session, query string, build *erasure.ViewBuild) (string, error) {
+	r, err := s.newResolver(ctx, sess)
+	if err != nil {
+		return "", err
+	}
+	inputs, err := r.viewInputs(query)
+	if err != nil {
+		return "", err
+	}
+	build.Inputs = make(map[string]string, len(inputs))
+	var edits []edit
+	for name, refs := range inputs {
+		version, snapshot, err := s.viewVersion(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		build.Inputs[name] = version
+		for _, ref := range refs {
+			at, ok := afterTableRef(query, ref)
+			if !ok || ref["at_clause"] != nil {
+				return "", fmt.Errorf("cannot pin %s to its current snapshot for erasure", name)
+			}
+			if snapshot >= 0 {
+				edits = append(edits, edit{at, at, fmt.Sprintf(" AT (VERSION => %d)", snapshot)})
+			}
+		}
+	}
+	return applyEdits(query, edits)
 }
 
 // staleView reports whether j's table, or its state, has a snapshot from
@@ -134,7 +271,7 @@ func (v *ViewRebuilder) Stale(ctx context.Context, tables []string, since time.T
 	if err != nil {
 		return nil, err
 	}
-	views, err := s.erasureViews(ctx, tables)
+	views, _, err := s.erasureViews(ctx, tables)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +294,7 @@ func (v *ViewRebuilder) Rebuild(ctx context.Context, tables []string, since time
 	if err != nil {
 		return out, err
 	}
-	views, err := s.erasureViews(ctx, tables)
+	views, _, err := s.erasureViews(ctx, tables)
 	if err != nil {
 		return out, err
 	}
@@ -169,7 +306,7 @@ func (v *ViewRebuilder) Rebuild(ctx context.Context, tables []string, since time
 		if !stale {
 			continue
 		}
-		err = s.rebuildView(ctx, j)
+		err = s.rebuildView(ctx, j, &erasure.ViewBuild{})
 		var busy *viewBusy
 		switch {
 		case err == nil:
@@ -196,7 +333,7 @@ func (b *viewBusy) Error() string {
 
 // rebuildView replaces j's table, as its owner, from its query, and drops
 // its state, holding its job's lease so that no refresh runs meanwhile.
-func (s *Server) rebuildView(ctx context.Context, j tasks.Job) error {
+func (s *Server) rebuildView(ctx context.Context, j tasks.Job, build *erasure.ViewBuild) error {
 	store := s.tasks.Store()
 	key := tasks.JobKey(j.Kind, j.Name)
 	var lease tasks.Lease
@@ -220,7 +357,8 @@ func (s *Server) rebuildView(ctx context.Context, j tasks.Job) error {
 		}
 	}
 	defer lease.Release()
-	// As it is now, holding the lease.
+	// Recheck this definition under its lease. A replacement must keep its own state.
+	ctx = tasks.WithGeneration(ctx, j)
 	j, err := store.Job(ctx, j.Kind, j.Name)
 	if err != nil {
 		return err
@@ -243,7 +381,11 @@ func (s *Server) rebuildView(ctx context.Context, j tasks.Job) error {
 	sess := es.sess
 	sess.method, sess.job = methodTask, j.Kind+" "+j.Name
 	schema, table, _ := strings.Cut(j.Name, ".")
-	create := "CREATE OR REPLACE TABLE " + quoteName([]string{s.catalogName(), schema, table}) + " AS " + j.Statement
+	query, err := s.pinViewInputs(ctx, sess, j.Statement, build)
+	if err != nil {
+		return err
+	}
+	create := "CREATE OR REPLACE TABLE " + quoteName([]string{s.catalogName(), schema, table}) + " AS " + query
 	// Where the files of a stopped refresh are, once it is another table.
 	var old []string
 	if s.ddl != nil {
@@ -272,6 +414,19 @@ func (s *Server) rebuildView(ctx context.Context, j tasks.Job) error {
 	st.Query, st.Sources, st.Table, st.State, st.StateSnapshot = "", nil, 0, "", 0
 	st.Action, st.Detail, st.DataTimestamp = actionFull, "replaced by an erasure request", time.Now().UTC()
 	if err := store.SetRefresh(ctx, j.Kind, j.Name, st.encode()); err != nil {
+		return err
+	}
+	for name, used := range build.Inputs {
+		current, _, err := s.viewVersion(ctx, name)
+		if err != nil {
+			return err
+		}
+		if current != used {
+			return erasure.Busy(fmt.Errorf("%s changed while rebuilding %s", name, j.Name))
+		}
+	}
+	build.Version, _, err = s.viewVersion(ctx, j.Name)
+	if err != nil {
 		return err
 	}
 	s.log.Info("erasure replaced a refreshed table", "kind", j.Kind, "name", j.Name)

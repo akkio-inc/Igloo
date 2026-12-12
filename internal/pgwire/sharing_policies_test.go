@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -45,8 +46,10 @@ func (f fakeExternal) CatalogTables() []catalog.TableMeta {
 	return out
 }
 
-func (fakeExternal) Prepare(_ context.Context, query string) (string, error) { return query, nil }
-func (fakeExternal) Sync(context.Context) (bool, error)                      { return false, nil }
+func (fakeExternal) PrepareInSchema(_ context.Context, query, _ string) (string, error) {
+	return query, nil
+}
+func (fakeExternal) Sync(context.Context) (bool, error) { return false, nil }
 
 // ProviderOf says every fake external table is the "partner" provider's.
 func (f fakeExternal) ProviderOf(schema, name string) string {
@@ -220,5 +223,41 @@ func TestRecipientTokensAreNotCredentials(t *testing.T) {
 		if _, err := tryConnect(cs.url("rita", secret), pgx.QueryExecModeSimpleProtocol); pgCode(err) != "28P01" {
 			t.Errorf("SQL login with %s: %v", secret[:4], err)
 		}
+	}
+}
+
+type offlineExternal struct {
+	fakeExternal
+	synced atomic.Bool
+}
+
+func (f *offlineExternal) PrepareInSchema(_ context.Context, query, schema string) (string, error) {
+	if strings.Contains(query, "FROM sales") && schema != "local_schema" {
+		return "", errors.New("sharing provider offline")
+	}
+	if strings.Contains(query, "FROM after_sync") && f.synced.Load() {
+		if schema != "local_schema" {
+			return "", errors.New("wrong schema after sync")
+		}
+		return "SELECT 73", nil
+	}
+	return query, nil
+}
+func (f *offlineExternal) Sync(context.Context) (bool, error) { f.synced.Store(true); return true, nil }
+
+func TestExternalPreparationUsesSessionSchema(t *testing.T) {
+	t.Parallel()
+	srv := startServer(t, func(o *Options) { o.external = &offlineExternal{fakeExternal: fakeExternal{"main.sales": true}} })
+	conn := srv.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, conn, "CREATE SCHEMA local_schema")
+	mustExec(t, conn, "CREATE TABLE local_schema.sales AS SELECT 42 AS amount")
+	mustExec(t, conn, "SET search_path = 'local_schema'")
+	if got := texts(t, conn, "SELECT amount AS sales FROM sales"); !slices.Equal(got, []string{"42"}) {
+		t.Fatalf("local sales: %v", got)
+	}
+	expectRows(t, conn, "SELECT * FROM after_sync", "73")
+	mustExec(t, conn, "SET search_path = 'main'")
+	if _, err := conn.Exec(t.Context(), "SELECT * FROM sales"); err == nil || !strings.Contains(err.Error(), "sharing provider offline") {
+		t.Fatalf("external sales: %v", err)
 	}
 }

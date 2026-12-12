@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/akkio-inc/igloo/internal/catalog"
 	"github.com/akkio-inc/igloo/internal/clone"
 	"github.com/akkio-inc/igloo/internal/erasure"
+	"github.com/akkio-inc/igloo/internal/icebergtest"
 	"github.com/akkio-inc/igloo/internal/policy"
 	"github.com/akkio-inc/igloo/internal/tasks"
 )
@@ -69,6 +72,19 @@ func TestErasureReplacesRefreshedTables(t *testing.T) {
 		}
 		mustExec(t, admin, "INSERT INTO lake.public.visits VALUES ('u7@example.com', 7, 'south', 70)")
 	}
+	// Both views are already in the request's lineage. Alphabetical job
+	// order would rebuild the child from the parent's old snapshot.
+	mustExec(t, admin, "CREATE MATERIALIZED VIEW lake.public.z_parent AS SELECT email, spend FROM lake.public.visits")
+	mustExec(t, admin, "CREATE MATERIALIZED VIEW lake.public.a_child AS WITH p AS (SELECT * FROM lake.public.z_parent) SELECT email FROM p")
+	var prior []string
+	for _, name := range []string{"z_parent", "a_child"} {
+		mustExec(t, admin, "REFRESH MATERIALIZED VIEW lake.public."+name)
+		data, _ := liveFiles(t, admin, name)
+		if len(data) == 0 || count(t, admin, "SELECT count(*) FROM lake.public."+name+" WHERE email='u3@example.com'") == 0 {
+			t.Fatalf("%s did not retain the subject", name)
+		}
+		prior = append(prior, data...)
+	}
 	const person = "u3@example.com"
 	if n := count(t, admin, "SELECT count(*) FROM lake.public.big_visits WHERE email = '"+person+"'"); n == 0 {
 		t.Fatal("the projection does not hold the person's rows: the test shows nothing")
@@ -118,13 +134,33 @@ func TestErasureReplacesRefreshedTables(t *testing.T) {
 
 	start := time.Now()
 	got := run(submit(person), erasure.StatusCompleted)
-	if got.ViewsRebuilt != 3 || got.Verification == nil || got.Verification.Views != 0 {
+	if got.ViewsRebuilt != 5 || got.Verification == nil || got.Verification.Views != 0 {
 		t.Errorf("replaced %d views, verification %+v", got.ViewsRebuilt, got.Verification)
 	}
 	if n := count(t, admin, "SELECT count(*) FROM lake.public.big_visits WHERE email = '"+person+"'"); n != 0 {
 		t.Errorf("the projection still holds %d of the person's rows", n)
 	}
-	for _, name := range []string{"big_visits", "reach", "top_regions"} {
+	parent, child := got.ViewBuilds["public.z_parent"], got.ViewBuilds["public.a_child"]
+	if parent.Version == "" || child.Version == "" || parent.Inputs["public.visits"] == "" || child.Inputs["public.z_parent"] != parent.Version || len(child.Inputs) != 1 {
+		t.Fatalf("unverified chain: parent=%+v child=%+v", parent, child)
+	}
+	for _, file := range prior {
+		if _, err := os.Stat(strings.TrimPrefix(file, "file://")); !os.IsNotExist(err) {
+			t.Errorf("old view file remains: %s (%v)", file, err)
+		}
+	}
+	for _, name := range []string{"z_parent", "a_child"} {
+		if n := count(t, admin, "SELECT count(*) FROM lake.public."+name+" WHERE email='"+person+"'"); n != 0 {
+			t.Errorf("%s retained %d rows", name, n)
+		}
+		data, _ := liveFiles(t, admin, name)
+		for _, file := range data {
+			if n := count(t, admin, "SELECT count(*) FROM read_parquet("+quoteLiteral(file)+") WHERE email='"+person+"'"); n != 0 {
+				t.Errorf("%s retained %d rows in %s", name, n, file)
+			}
+		}
+	}
+	for _, name := range []string{"big_visits", "reach", "top_regions", "z_parent", "a_child"} {
 		tbl, err := r.objects.LoadTable(ctx, "public", name)
 		if err != nil {
 			t.Fatal(err)
@@ -229,7 +265,7 @@ func TestErasureClearsRefreshFiles(t *testing.T) {
 			if err := r.objects.NotePending(ctx, "public", catalog.NewPending(catalog.PendingFiles, left, "spenders")); err != nil {
 				t.Fatal(err)
 			}
-			catalog.Restarted()
+			restartTestCatalog(t, vc.fake)
 			holding := func() []string {
 				t.Helper()
 				dirs, _ := filepath.Glob(filepath.Join(data, overwriteDir+"*"))
@@ -395,4 +431,41 @@ func TestErasureErasesFromStagingTables(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A build cannot claim the version that happens to be current when the
+// output commits. Change the input after the query read its pinned rows.
+func TestErasureViewInputChangedDuringBuild(t *testing.T) {
+	t.Parallel()
+	vc := newViewCatalog(t)
+	r := vc.replica(t, func(o *Options) { o.Tasks = tasks.NewScheduler(tasks.NewMemoryStore(), tasks.Options{}) })
+	admin := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	other := vc.replica(t).admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "CREATE TABLE lake.public.events AS SELECT 1 AS n")
+	mustExec(t, admin, "CREATE MATERIALIZED VIEW lake.public.projected AS SELECT * FROM lake.public.events")
+	ctx := t.Context()
+	v := &ViewRebuilder{}
+	v.Bind(r.srv)
+	initial, err := v.ViewVersion(ctx, "public.events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed atomic.Bool
+	vc.fake.BeforeCommit(func(c icebergtest.Commit) {
+		if len(c.Tables) > 0 && changed.CompareAndSwap(false, true) {
+			if _, err := other.Exec(ctx, "INSERT INTO lake.public.events VALUES (2)"); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	defer vc.fake.BeforeCommit(nil)
+	b, err := v.RebuildView(ctx, "public.projected", time.Now())
+	if !changed.Load() || err == nil || !strings.Contains(err.Error(), "changed while rebuilding") || b.Inputs["public.events"] != initial {
+		t.Fatalf("stale build accepted: %+v (%v)", b, err)
+	}
+	b, err = v.RebuildView(ctx, "public.projected", time.Now())
+	if err != nil || b.Inputs["public.events"] == initial || b.Version == "" {
+		t.Fatalf("retry: %+v %v", b, err)
+	}
+	expectRows(t, admin, "SELECT n FROM lake.public.projected ORDER BY n", "1", "2")
 }

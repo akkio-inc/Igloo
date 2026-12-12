@@ -465,27 +465,22 @@ func (s *Server) leaveDomain(ctx context.Context, sess *session, c *domainCmd) e
 		}
 		return err
 	}
-	cur, err := s.idDomains.Load(ctx)
-	if err != nil {
-		return err
-	}
-	m := cur.MemberOf(schema, table, c.column)
-	if m == nil {
-		return pgerror.WithCode(fmt.Errorf("column %s of table %s.%s is not a member of an ID domain", c.column, schema, table), codes.UndefinedObject)
-	}
-	for _, x := range cur.TableIndexes(schema, table) {
-		if strings.EqualFold(x.Column, m.Column) {
-			return pgerror.WithCode(fmt.Errorf("bitmap index %s holds the ids of column %s (ALTER TABLE ... DROP BITMAP INDEX %s first)", x.Name, m.Column, x.Name),
-				codes.DependentObjectsStillExist)
-		}
-	}
-	if err := s.ddl.LeaveIDDomain(ctx, schema, table, m.Column, iddomain.HiddenColumn(m.Column)); err != nil {
-		return err
-	}
 	defer s.forgetMembers()
 	return s.idDomains.Update(ctx, func(cat *iddomain.Catalog) error {
-		cat.RemoveMember(schema, table, m.Column)
-		return nil
+		// Keep the member and its physical column together while ADD
+		// BITMAP INDEX is excluded by the store's catalog lock.
+		m := cat.MemberOf(schema, table, c.column)
+		if m == nil {
+			return fmt.Errorf("column %s of table %s.%s is not a member of an ID domain: %w", c.column, schema, table, iddomain.ErrNotFound)
+		}
+		column := m.Column
+		if err := cat.RemoveMemberChecked(schema, table, column); err != nil {
+			if errors.Is(err, iddomain.ErrInUse) {
+				return fmt.Errorf("%w (ALTER TABLE ... DROP BITMAP INDEX first)", err)
+			}
+			return err
+		}
+		return s.ddl.LeaveIDDomain(ctx, schema, table, column, iddomain.HiddenColumn(column))
 	})
 }
 

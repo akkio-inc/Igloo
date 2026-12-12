@@ -281,29 +281,42 @@ func (s *Server) addIndex(ctx context.Context, sess *session, user auth.User, c 
 		x.Groups = append(x.Groups, col.name)
 		defs = append(defs, quoteIdent(col.name)+" "+typ)
 	}
-	// Checked again in the store's update; checked here first so that no
-	// table is made for an index that cannot be.
-	check := cur.Catalog
-	if err := check.AddIndex(x); err != nil {
+	// Lock in catalog order. Recheck membership before creating even
+	// the physical table, and exclude UNSET until the index is registered.
+	release := s.holdCatalog(sess)
+	err = s.idDomains.Update(ctx, func(cat *iddomain.Catalog) error {
+		if err := cat.AddIndex(x); err != nil {
+			return err
+		}
+		return s.createIndexTable(ctx, sess, c.name, defs)
+	})
+	release()
+	if err != nil {
 		return err
 	}
+	s.ddl.TableChanged(iddomain.IndexSchema, c.name)
+	s.indexesChanged(schema, table)
+	return nil
+}
+
+func (s *Server) createIndexTable(ctx context.Context, sess *session, name string, defs []string) error {
 	// Each bitmap with the rows of its group that have ids and its
 	// members, as many as its ids: equal, each member has one row in the
 	// group, which the report API counts by (see reportindex.go).
-	ddl := "CREATE TABLE IF NOT EXISTS " + s.indexTable(c.name) + " (" +
+	ddl := "CREATE TABLE IF NOT EXISTS " + s.indexTable(name) + " (" +
 		strings.Join(slices.Concat([]string{"source_snapshot_id BIGINT"}, defs, []string{"generation INTEGER", "bm BLOB", "row_count BIGINT", "members BIGINT"}), ", ") + ")"
 	if err := s.execHeld(ctx, sess, "CREATE SCHEMA IF NOT EXISTS "+quoteName([]string{s.catalogName(), iddomain.IndexSchema}), ddl); err != nil {
 		return pgError(err)
 	}
 	// A table left by an ADD that stopped half way is taken over only
 	// while empty.
-	rows, err := queryRows(ctx, sess.conn, "SELECT count(*) FROM "+s.indexTable(c.name))
+	rows, err := queryRows(ctx, sess.conn, "SELECT count(*) FROM "+s.indexTable(name))
 	if err != nil {
 		return pgError(err)
 	}
 	if len(rows) == 1 && len(rows[0]) == 1 {
 		if n, _ := rows[0][0].(int64); n > 0 {
-			return pgerror.WithCode(fmt.Errorf("the table %s.%s already holds %d rows; drop it to add bitmap index %s", iddomain.IndexSchema, c.name, n, c.name),
+			return pgerror.WithCode(fmt.Errorf("the table %s.%s already holds %d rows; drop it to add bitmap index %s", iddomain.IndexSchema, name, n, name),
 				codes.DuplicateObject)
 		}
 	}
@@ -317,7 +330,7 @@ func (s *Server) addIndex(ctx context.Context, sess *session, user auth.User, c 
 				return err
 			}
 		}
-		err := cat.AddRowFilter(policy.RowFilter{Schema: iddomain.IndexSchema, Table: c.name, Policy: iddomain.IndexPolicy,
+		err := cat.AddRowFilter(policy.RowFilter{Schema: iddomain.IndexSchema, Table: name, Policy: iddomain.IndexPolicy,
 			Columns: []string{"source_snapshot_id"}, SetBy: "igloo"}, now)
 		if err != nil && !errors.Is(err, policy.ErrExists) {
 			return err
@@ -330,12 +343,6 @@ func (s *Server) addIndex(ctx context.Context, sess *session, user auth.User, c 
 	if err := s.gov.reload(ctx); err != nil {
 		s.log.Warn("could not reload policies", "err", err)
 	}
-	if err := s.idDomains.Update(ctx, func(cat *iddomain.Catalog) error { return cat.AddIndex(x) }); err != nil {
-		return err
-	}
-	s.ddl.TableChanged(iddomain.IndexSchema, c.name)
-	// Built in the background from now on (see bitmapbuild.go).
-	s.indexesChanged(schema, table)
 	return nil
 }
 

@@ -20,7 +20,6 @@ import (
 
 	"github.com/akkio-inc/igloo/internal/auth"
 	"github.com/akkio-inc/igloo/internal/pgwire"
-	"github.com/akkio-inc/igloo/internal/sqllex"
 )
 
 const (
@@ -124,8 +123,6 @@ type session struct {
 	// done is closed when the session ends.
 	done chan struct{}
 
-	inTx bool // caller-owned SQL transaction, protected by busy
-
 	mu         sync.Mutex
 	executions map[string]*execution
 	// stmts are the prepared statements, by handle.
@@ -157,8 +154,7 @@ type statement struct {
 	schema *arrow.Schema
 	// once marks a query from CommandStatementQuery: it runs once, when
 	// fetched, and is then released.
-	once     bool
-	txChange int
+	once bool
 	// params are the parameter values a DoPut bound, one set per row; the
 	// statement runs once for each.
 	params [][]any
@@ -394,20 +390,6 @@ func (sess *session) prepare(ctx context.Context, query string, once bool) (*sta
 		return nil, nil, statusOf(err)
 	}
 	st := &statement{ps: ps, schema: schema, once: once}
-	// EmbeddedSession does not expose transaction state. Track the same
-	// block boundaries as pgwire, excluding ROLLBACK TO SAVEPOINT.
-	if schema.NumFields() == 0 {
-		if words := sqllex.CodeWords(query); len(words) != 0 {
-			switch words[0] {
-			case "BEGIN", "START":
-				st.txChange = 1
-			case "ROLLBACK", "ABORT", "COMMIT", "END":
-				if len(words) < 2 || words[1] != "TO" {
-					st.txChange = -1
-				}
-			}
-		}
-	}
 	handle := make([]byte, 16)
 	_, _ = rand.Read(handle)
 
@@ -528,11 +510,7 @@ func (sess *session) run(ctx context.Context, st *statement, params [][]any, out
 
 func (sess *session) runRows(ctx context.Context, st *statement, params [][]any, out pgwire.ResultWriter) error {
 	for _, p := range params {
-		err := st.ps.Run(ctx, p, out)
-		if st.txChange < 0 || (st.txChange > 0 && err == nil) {
-			sess.inTx = st.txChange > 0
-		}
-		if err != nil {
+		if err := st.ps.Run(ctx, p, out); err != nil {
 			return err
 		}
 	}
@@ -542,7 +520,7 @@ func (sess *session) runRows(ctx context.Context, st *statement, params [][]any,
 // batch commits only a transaction it opened. In a caller's block pgwire
 // marks a failed statement as aborting the block until the caller ends it.
 func (sess *session) batch(ctx context.Context, multiple bool, run func() error) error {
-	if !multiple || sess.inTx {
+	if !multiple || sess.es.InTransaction() {
 		return run()
 	}
 	// These control statements are Igloo's, independent of the user's dialect.

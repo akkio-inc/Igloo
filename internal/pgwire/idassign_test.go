@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"context"
+	"database/sql/driver"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -428,5 +429,63 @@ func TestIDAssignmentDeferred(t *testing.T) {
 	// One pass for both: the dictionary's append and the table's fill.
 	if n := it.vc.fake.Commits() - commits; n != 4 {
 		t.Errorf("the small writes and their pass made %d commits, want 4", n)
+	}
+}
+
+// pausedAssignment stops after picking ids but before publication.
+type pausedAssignment struct {
+	idConn
+	pause func()
+}
+
+func (c *pausedAssignment) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	result, err := c.idConn.ExecContext(ctx, query, args)
+	if err == nil && c.pause != nil && strings.Contains(query, "row_number() OVER ()") {
+		pause := c.pause
+		c.pause = nil
+		pause()
+	}
+	return result, err
+}
+
+func TestIDAssignmentExpiredWriter(t *testing.T) {
+	// Shorten only A's first lease. B waits for it to expire.
+	it := newIDTest(t)
+	it.exec("CREATE TAG pii", "CREATE ID DOMAIN people (VARCHAR) TAG pii = 'person_id'")
+	ctx := t.Context()
+	s := it.r.srv
+	snap, err := s.idDomains.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := *snap.Domain("people")
+	a, err := it.r.eng.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := it.r.eng.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	saved := idLeaseTTL
+	defer func() { idLeaseTTL = saved }()
+	idLeaseTTL = 150 * time.Millisecond
+	writer := &pausedAssignment{idConn: a, pause: func() {
+		idLeaseTTL = saved
+		n, _, done, err := s.assignIDs(ctx, b, d, "SELECT 'shared'")
+		defer done()
+		if err != nil || n != 1 {
+			t.Fatalf("writer B assigned %d: %v", n, err)
+		}
+	}}
+	n, _, done, err := s.assignIDs(ctx, writer, d, "VALUES ('shared'),('only_a')")
+	defer done()
+	if writer.pause != nil || err != nil || n != 1 {
+		t.Fatalf("writer A assigned %d after losing lease: %v", n, err)
+	}
+	if got := it.one("SELECT count(*), count(DISTINCT value), count(DISTINCT id) FROM lake.igloo_domains.people"); got != "2|2|2" {
+		t.Fatalf("dictionary rows|values|ids: %s", got)
 	}
 }

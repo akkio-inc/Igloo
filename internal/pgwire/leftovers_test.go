@@ -62,7 +62,11 @@ func TestStoppedCreatesAreCleared(t *testing.T) {
 	}
 
 	faults.Up()
-	catalog.Restarted()
+	other := catalog.NewPending(catalog.PendingFill, "live", "other")
+	restartTestCatalog(t, fake)
+	if other.Dead(time.Now()) {
+		t.Fatal("a restart invalidated a live fill outside this catalog")
+	}
 	b := startRefreshServerOn(t, fake, dir, fake.URL, nil)
 	mustExec(t, b.admin, "CREATE TABLE copy AS SELECT n FROM src")
 	if n := count(t, b.admin, "SELECT count(*) FROM copy"); n != 1000 {
@@ -112,6 +116,19 @@ func stageCreate(t *testing.T, fake *icebergtest.Catalog, name string) {
 	post(t, fake.URL+"/v1/"+icebergtest.Prefix+"/namespaces/public/tables", body)
 	if !fake.Staged("public", name) {
 		t.Fatalf("no staged create of %s", name)
+	}
+}
+
+// A simulated restart must affect only this test's pending writes.
+// Changing the process-wide identity makes other parallel tests' live
+// fills look abandoned to erasure and to orphan cleanup.
+func restartTestCatalog(t *testing.T, fake *icebergtest.Catalog) {
+	t.Helper()
+	for _, note := range catalog.PendingNotes(fake.NamespaceProperties("public")) {
+		if note.Mine() {
+			note.Process = "stopped"
+			setNamespaceProperty(t, fake, note.Key, note.Value())
+		}
 	}
 }
 

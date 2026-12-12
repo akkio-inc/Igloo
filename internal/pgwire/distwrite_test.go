@@ -776,11 +776,150 @@ func TestWorkersWriteRefused(t *testing.T) {
 		file["rows"] = file["rows"].(float64) + 1
 		head["rows"] = head["rows"].(float64) + 1
 	})
+	zero := func(file, head map[string]any) {
+		head["rows"] = head["rows"].(float64) - file["rows"].(float64)
+		file["rows"] = float64(0)
+	}
+	refused("zero rows", zero)
+	t.Run("zero rows on full refresh", func(t *testing.T) {
+		mustExec(t, admin, "SET distributed_execution = off")
+		mustExec(t, admin, "CREATE MATERIALIZED VIEW w_r_mv AS SELECT i AS id, x FROM lake.public.src AS o(i)")
+		previous, _ := liveFiles(t, admin, "w_r_mv")
+		env.force(t)
+		var changed atomic.Bool
+		env.faults[0].set(func(f *writeFault) {
+			f.answer = func(_, head map[string]any) faultAction {
+				files, _ := head["files"].([]any)
+				if len(files) > 0 && changed.CompareAndSwap(false, true) {
+					zero(files[0].(map[string]any), head)
+				}
+				return faultNone
+			}
+		})
+		defer env.faults[0].set(func(f *writeFault) { f.answer = nil })
+		mustExec(t, admin, "REFRESH MATERIALIZED VIEW w_r_mv")
+		if !changed.Load() {
+			t.Fatal("worker did not report a file")
+		}
+		if got, want := env.local(t, "SELECT count(*),sum(x) FROM w_r_mv"), env.local(t, "SELECT count(*),sum(x) FROM src"); got != want {
+			t.Fatalf("refresh lost rows: %s, want %s", got, want)
+		}
+		for _, file := range previous {
+			if _, err := os.Stat(strings.TrimPrefix(file, "file://")); err != nil {
+				t.Errorf("previous snapshot: %v", err)
+			}
+		}
+		if left := written(t, env.location(t, "w_r_mv")); len(left) != 0 {
+			t.Errorf("invalid output retained: %v", left)
+		}
+		env.checkNoNotes(t)
+	})
 	refused("rows in sum", func(_, head map[string]any) { head["rows"] = head["rows"].(float64) + 1 })
 	refused("size", func(file, _ map[string]any) { file["size"] = file["size"].(float64) + 1 })
 	refused("no such file", func(file, _ map[string]any) {
 		file["path"] = filepath.Dir(file["path"].(string)) + "/part_99.parquet"
 	})
+}
+
+// Exercise the coordinator even when the transport would already refuse
+// the response. An empty list may replace a table, a false zero may not.
+func TestWorkersWriteRefusedZeroFooter(t *testing.T) {
+	t.Parallel()
+	env := startWriteServer(t)
+	ctx := t.Context()
+	for _, replace := range []bool{false, true} {
+		name := fmt.Sprintf("w_zero_%t", replace)
+		mustExec(t, env.admin, "CREATE TABLE "+name+" AS SELECT 42::BIGINT AS id")
+		tbl, err := env.srv.ddl.LoadTable(ctx, "public", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &tableWrite{s: env.srv, schema: "public", name: name, tbl: tbl, dir: tbl.Location() + "/data/" + distributed.WriteDirMark + "test"}
+		if replace {
+			w.overwrite = &overwritePlan{tbl: tbl, r: &refresher{s: env.srv, schema: "public", table: name}}
+		}
+		if err := os.MkdirAll(w.dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		file := w.dir + "/answer.parquet"
+		mustExec(t, env.admin, "COPY (SELECT 99::BIGINT AS id) TO "+quoteLiteral(file)+" (FORMAT parquet, FIELD_IDS {'id':1})")
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.commit(ctx, []distributed.WrittenFile{{Path: file, Size: info.Size()}}, func(context.Context) error { t.Fatal("invalid output reached publication"); return nil })
+		if !distributed.WriteRefused(err) || !strings.Contains(err.Error(), "holds 1 rows") {
+			t.Fatalf("%s: %v", name, err)
+		}
+		latest, err := env.srv.ddl.LoadTable(ctx, "public", name)
+		if err != nil || latest.CurrentSnapshot().SnapshotID != tbl.CurrentSnapshot().SnapshotID {
+			t.Fatalf("snapshot changed: %v", err)
+		}
+		if replace {
+			_, err = w.commit(ctx, nil, func(context.Context) error { return distributed.ErrErasedBeforeCommit })
+			if !errors.Is(err, distributed.ErrErasedBeforeCommit) {
+				t.Fatalf("empty replacement: %v", err)
+			}
+		}
+		if got := env.local(t, "SELECT * FROM "+name); got != "42" {
+			t.Fatalf("%s: %s", name, got)
+		}
+	}
+}
+
+func TestWorkersWriteErasedOnConflict(t *testing.T) {
+	t.Parallel()
+	env := startWriteServer(t)
+	admin := env.admin
+	other := env.testServer.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, other, "SET search_path = 'lake.public,memory.main'")
+	mustExec(t, other, "SET distributed_execution = off")
+	ledger := &lateLedger{}
+	ctx, stop := context.WithCancel(t.Context())
+	watched := make(chan struct{})
+	go func() { defer close(watched); env.co.WatchErasures(ctx, ledger) }()
+	defer func() { stop(); <-watched }()
+	for _, tc := range []struct{ name, create, write string }{
+		{"w_retry", "CREATE TABLE w_retry (id BIGINT, x BIGINT)", "INSERT INTO w_retry SELECT id, x FROM src"},
+		{"w_retry_mv", "CREATE MATERIALIZED VIEW w_retry_mv AS SELECT i AS id,x FROM lake.public.src AS o(i)", "REFRESH MATERIALIZED VIEW w_retry_mv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustExec(t, admin, "SET distributed_execution = off")
+			mustExec(t, admin, tc.create)
+			env.force(t)
+			before := env.fake.Conflicts()
+			var armed atomic.Bool
+			env.fake.BeforeCommit(func(c icebergtest.Commit) {
+				if c.Transaction || !slices.Contains(c.Tables, "public."+tc.name) || !armed.CompareAndSwap(false, true) {
+					return
+				}
+				// The worker commit passed its first check. Change the target
+				// snapshot, remove a source row, then advance the ledger.
+				if _, err := other.Exec(ctx, "INSERT INTO "+tc.name+" VALUES (-1,-1)"); err != nil {
+					t.Error(err)
+				}
+				if _, err := other.Exec(ctx, "DELETE FROM src WHERE id = (SELECT min(id) FROM src)"); err != nil {
+					t.Error(err)
+				}
+				ledger.at.Store(time.Now().UnixNano())
+			})
+			defer env.fake.BeforeCommit(nil)
+			mustExec(t, admin, tc.write)
+			if !armed.Load() || env.fake.Conflicts() <= before {
+				t.Fatal("no worker conflict")
+			}
+			if got, want := env.local(t, "SELECT count(*),sum(x) FROM "+tc.name+" WHERE id>=0"), env.local(t, "SELECT count(*),sum(x) FROM src"); got != want {
+				t.Errorf("stale results: %s want %s", got, want)
+			}
+			if data, _ := liveFiles(t, admin, tc.name); slices.ContainsFunc(data, func(p string) bool { return strings.Contains(p, distributed.SealedDirMark) }) {
+				t.Fatalf("published staged files: %v", data)
+			}
+			if left := written(t, env.location(t, tc.name)); len(left) != 0 {
+				t.Fatalf("left staged files: %v", left)
+			}
+			env.checkNoNotes(t)
+		})
+	}
 }
 
 // TestWorkersWriteConflict checks that a commit another commit got ahead of
@@ -953,7 +1092,7 @@ func TestWorkersWriteLeftovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A running statement's stays.
-	catalog.Restarted()
+	restartTestCatalog(t, env.fake)
 	running := leave("w_left", "w_left", "fedcba9876543210")
 	for _, n := range filesNotes(t, env.srv) {
 		if n.Name == running {
@@ -989,7 +1128,7 @@ func TestWorkersWriteLeftovers(t *testing.T) {
 	if err := env.srv.ddl.NotePending(ctx, "public", catalog.NewPending(catalog.PendingFill, staging, "w_staged")); err != nil {
 		t.Fatal(err)
 	}
-	catalog.Restarted()
+	restartTestCatalog(t, env.fake)
 	mustExec(t, admin, "CREATE TABLE w_staged AS SELECT id, x FROM src WHERE g = 2")
 	if left := written(t, stagedDir); len(left) != 0 {
 		t.Errorf("files a stopped CREATE TABLE ... AS left under %s: %q", stagedAt, left)

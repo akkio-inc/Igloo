@@ -394,7 +394,7 @@ func TestFullRefreshInterrupted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	catalog.Restarted()
+	restartTestCatalog(t, env.fake)
 	mustExec(t, admin, "REFRESH MATERIALIZED VIEW proj")
 	if n := filesIn(t, left); n != 0 {
 		t.Errorf("%d files a stopped refresh left are still there", n)

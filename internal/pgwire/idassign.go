@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -36,7 +35,7 @@ import (
 //
 //  1. Without any lock, it takes the distinct values of the table's rows
 //     that have no ids yet and that the dictionary lacks.
-//  2. Under the domain's lease (iddomain.Store.Lock), it checks them again
+//  2. Under the domain's lease (iddomain.AcquireLease), it checks them again
 //     against the dictionary's latest snapshot, the entries appended since
 //     step 1 (by assigned_at, which the appends' time order lets DuckDB
 //     skip the rest by), takes as many ids from the domain's counter and
@@ -59,9 +58,11 @@ import (
 // under the lease, and every write that changes a member column's value
 // sets its id to NULL (see idwrite.go).
 
-// idLeaseTTL is how long a domain's lease lasts unless its holder renews
-// it, which it does every third of that while it holds it.
-const idLeaseTTL = time.Minute
+// Leave two renewal intervals of slack. Tests can shorten the lifetime
+// to simulate a writer paused beyond its lease before the first renewal.
+const idLeaseRenewEvery = 20 * time.Second
+
+var idLeaseTTL = 3 * idLeaseRenewEvery
 
 // idLeaseWait is how long a writer waits for a domain's lease before
 // leaving its new values' ids to maintenance; tests shorten it.
@@ -456,6 +457,18 @@ func (s *Server) mapColumn(ctx context.Context, conn idConn, schema, table strin
 // idLeaseWait, iddomain.ErrExhausted when d has no ids left for them, and
 // iddomain.ErrErased when an erasure deleted from the dictionary meanwhile.
 func (s *Server) assignIDs(ctx context.Context, conn idConn, d iddomain.Domain, values string) (n int64, ids string, done func(), err error) {
+	for {
+		n, ids, done, err = s.assignCandidates(ctx, conn, d, values)
+		if !errors.Is(err, iddomain.ErrLeaseLost) || ctx.Err() != nil {
+			return n, ids, done, err
+		}
+		// Another holder could have assigned any of these values. Discard
+		// both temporary tables and read the dictionary afresh.
+		done()
+	}
+}
+
+func (s *Server) assignCandidates(ctx context.Context, conn idConn, d iddomain.Domain, values string) (n int64, ids string, done func(), err error) {
 	dict := s.dictionary(d.Name)
 	var b [8]byte
 	_, _ = rand.Read(b[:])
@@ -504,17 +517,38 @@ func (s *Server) assignIDs(ctx context.Context, conn idConn, d iddomain.Domain, 
 	// 2. Under the lease: again against the entries appended since, ids
 	// for those left, and one append.
 	holder := s.idHolder + "/" + strconv.FormatUint(s.idSeq.Add(1), 10)
-	unlock, err := s.idDomains.Lock(ctx, d.Name, holder, idLeaseTTL, idLeaseWait)
+	lease, err := iddomain.AcquireLease(ctx, s.idDomains, d.Name, holder, idLeaseTTL, idLeaseWait)
 	if err != nil {
 		if errors.Is(err, iddomain.ErrBusy) {
 			s.metrics.idAssignSkipped("busy")
 		}
 		return 0, "", done, err
 	}
-	lost := s.renewLease(ctx, d.Name, holder)
+	defer lease.Release()
+	ctx, cancel := context.WithCancelCause(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(idLeaseRenewEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := lease.Renew(ctx); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
 	defer func() {
-		lost.stop()
-		unlock()
+		if cause := context.Cause(ctx); err != nil && cause != nil {
+			err = cause
+		}
+		cancel(nil)
+		<-stopped
 	}()
 	if now, err := s.idDomains.Erased(ctx, d.Name); err != nil || now != erased {
 		if err == nil {
@@ -541,15 +575,19 @@ func (s *Server) assignIDs(ctx context.Context, conn idConn, d iddomain.Domain, 
 		}
 		return 0, "", done, err
 	}
-	if lost.lost() {
-		return 0, "", done, fmt.Errorf("ID domain %s: the lease ran out before its new ids were appended", d.Name)
-	}
 	if err := exec(ctx, "CREATE TEMP TABLE "+quoteIdent(tmp+"_a")+" AS SELECT value, CAST("+strconv.FormatInt(first-1, 10)+
 		" + row_number() OVER () AS BIGINT) AS id FROM "+news); err != nil {
 		return 0, "", done, err
 	}
 	insert := "INSERT INTO " + dict + " (value, id, assigned_at) SELECT value, id, now() FROM " + assigned
-	if err := retryCommits(ctx, func() error { return exec(ctx, insert) }); err != nil {
+	if err := retryCommits(ctx, func() error {
+		// Renew verifies this acquisition's token, even after a pause or
+		// a commit conflict. Lock could silently take a new lease here.
+		if err := lease.Renew(ctx); err != nil {
+			return err
+		}
+		return exec(ctx, insert)
+	}); err != nil {
 		return 0, "", done, err
 	}
 	s.metrics.idsAssigned(d.Name, n)
@@ -564,43 +602,6 @@ const idFillFromAssigned = 1_000_000
 // idClockSkew is how far the clocks of replicas that append to a
 // dictionary may disagree, which the check under the lease allows for.
 const idClockSkew = 5 * time.Minute
-
-// leaseRenewal renews a lease until stopped, noting when it could not.
-type leaseRenewal struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	failed atomic.Bool
-}
-
-func (r *leaseRenewal) stop() {
-	r.cancel()
-	<-r.done
-}
-
-func (r *leaseRenewal) lost() bool { return r.failed.Load() }
-
-// renewLease renews holder's lease of domain every third of idLeaseTTL.
-func (s *Server) renewLease(ctx context.Context, domain, holder string) *leaseRenewal {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	r := &leaseRenewal{cancel: cancel, done: make(chan struct{})}
-	go func() {
-		defer close(r.done)
-		t := time.NewTicker(idLeaseTTL / 3)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if _, err := s.idDomains.Lock(ctx, domain, holder, idLeaseTTL, 0); err != nil && ctx.Err() == nil {
-					r.failed.Store(true)
-					return
-				}
-			}
-		}
-	}()
-	return r
-}
 
 // retryCommits runs f again, with jittered backoff, while it loses
 // Iceberg commit races, up to maxCommitRetries times.

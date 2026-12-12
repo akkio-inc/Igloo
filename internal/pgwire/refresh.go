@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apache/iceberg-go/table"
 	"github.com/duckdb/duckdb-go/v2"
 
 	"github.com/akkio-inc/igloo/internal/audit"
@@ -790,6 +791,36 @@ func (r *refresher) cheaperInFull(ctx context.Context, changes map[string]increm
 	return "", nil
 }
 
+// deletePositions spells each delete target as its data manifest does.
+// Resolve URI aliases once per distinct path, outside the row join. Two
+// partitions can both have a part.parquet with a row at the same position.
+func (r *refresher) deletePositions(ctx context.Context, c incremental.Change) (string, error) {
+	deletes := make([]string, len(c.Deletes))
+	for i, f := range c.Deletes {
+		deletes[i] = quoteLiteral(f)
+	}
+	source := "read_parquet([" + strings.Join(deletes, ", ") + "])"
+	targets, err := queryStrings(ctx, r.sess, "SELECT DISTINCT file_path FROM "+source)
+	if err != nil {
+		return "", err
+	}
+	names := make(map[string]string, len(c.Touched))
+	for _, name := range c.Touched {
+		names[table.CanonicalFilePath(name)] = name
+	}
+	var aliases []string
+	for _, target := range targets {
+		if name, ok := names[table.CanonicalFilePath(target)]; ok && name != target {
+			aliases = append(aliases, "WHEN "+quoteLiteral(target)+" THEN "+quoteLiteral(name))
+		}
+	}
+	file := "file_path"
+	if len(aliases) > 0 {
+		file = "CASE file_path " + strings.Join(aliases, " ") + " ELSE file_path END"
+	}
+	return "SELECT " + file + " AS f, pos FROM " + source, nil
+}
+
 // incremental refreshes from what changed. It returns why it could not,
 // with nothing written, for a full refresh instead.
 func (r *refresher) incremental(ctx context.Context) (refreshResult, string, error) {
@@ -842,20 +873,13 @@ func (r *refresher) incremental(ctx context.Context) (refreshResult, string, err
 			if len(c.Touched) > 0 {
 				// The rows the new delete files delete: those of the files
 				// they name, read as From has them, at their positions.
-				// Matched by the files' names, which writers spell the same
-				// in delete files and manifests however they spell the rest
-				// of the path. Taking From's rows of the files EXCEPT ALL
-				// To's read them twice and hashed every row: after an
-				// update of 2% of a table's rows spread over all its
-				// files, slower than reading the table whole.
-				deletes := make([]string, len(c.Deletes))
-				for i, f := range c.Deletes {
-					deletes[i] = quoteLiteral(f)
+				positions, err := r.deletePositions(ctx, c)
+				if err != nil {
+					return refreshResult{}, "", err
 				}
-				parts = append(parts, "(SELECT r.* EXCLUDE (__igloo_file, __igloo_pos) FROM (SELECT *, regexp_extract(filename, '[^/]+$') AS __igloo_file, "+
+				parts = append(parts, "(SELECT r.* EXCLUDE (__igloo_file, __igloo_pos) FROM (SELECT *, filename AS __igloo_file, "+
 					"file_row_number AS __igloo_pos FROM "+at(c.From)+" WHERE "+in(c.Touched)+") AS r SEMI JOIN "+
-					"(SELECT regexp_extract(file_path, '[^/]+$') AS f, pos FROM read_parquet(["+strings.Join(deletes, ", ")+"])) AS d "+
-					"ON r.__igloo_file = d.f AND r.__igloo_pos = d.pos)")
+					"("+positions+") AS d ON r.__igloo_file = d.f AND r.__igloo_pos = d.pos)")
 			}
 			if err := r.temp(ctx, "VIEW", v[1], strings.Join(parts, " UNION ALL ")); err != nil {
 				return refreshResult{}, "", err
