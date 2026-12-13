@@ -51,8 +51,8 @@ import (
 // transaction blocks. A session that may have temporary objects of its own
 // shares no results with others: the same name may stand for something
 // else in another session. Kept results take at most
-// IGLOO_RESULT_CACHE_SIZE of memory, the least recently used going first,
-// and none more than a sixteenth of it.
+// IGLOO_RESULT_CACHE_SIZE of memory. A run is worth keeping for the work
+// another like it would save, how soon it comes again and the room it takes.
 type resultCache struct {
 	max, entryMax int64
 	metrics       *Metrics
@@ -62,12 +62,15 @@ type resultCache struct {
 	lru     *list.List // of *cachedResult, the most recently used first
 	entries map[resultKey]*list.Element
 	flights map[resultKey]*resultFlight
+	tables  map[string]*resultTable
+	checks  list.List // of *resultTable, least recently checked first
+	policy  resultPolicy
 	// verdicts say whether statements' results may be kept (see
 	// keepable).
-	verdicts map[resultKey]bool
+	verdicts resultLRU[resultKey, bool]
 	// memos are the statements answered before they are prepared, by
 	// statementKey (see memoStatement).
-	memos map[resultKey]memo
+	memos resultLRU[resultKey, memo]
 	// gen goes up when the cache is emptied (see purge): no run begun
 	// before keeps its result.
 	gen uint64
@@ -83,7 +86,7 @@ type memo struct {
 	loads   []catalogproxy.Load
 }
 
-// maxVerdicts bounds the verdicts kept; they are forgotten all at once.
+// maxVerdicts bounds the verdicts kept.
 const maxVerdicts = 10000
 
 // resultKey identifies a statement as the cache tells statements apart.
@@ -97,6 +100,8 @@ type cachedResult struct {
 	rows    [][]any
 	tag     string
 	size    int64
+	tables  []tableStamp
+	history *resultHistory
 }
 
 // resultFlight is a run of a statement whose result others wait for; res
@@ -107,6 +112,7 @@ type resultFlight struct {
 	version, gen uint64
 	done         chan struct{}
 	res          *cachedResult
+	history      *resultHistory
 }
 
 // resultFill takes the rows of a statement's run, for the cache to keep if
@@ -125,6 +131,11 @@ type resultFill struct {
 	tag  string
 	// finished says finish has ended the run.
 	finished bool
+	start    time.Time
+	sess     *session
+	stmt     *statement
+	cost     time.Duration
+	tables   []tableStamp
 }
 
 func newResultCache(size int64, metrics *Metrics) *resultCache {
@@ -133,8 +144,8 @@ func newResultCache(size int64, metrics *Metrics) *resultCache {
 	}
 	return &resultCache{
 		max: size, entryMax: size / 16, metrics: metrics, lru: list.New(),
-		entries: map[resultKey]*list.Element{}, flights: map[resultKey]*resultFlight{}, verdicts: map[resultKey]bool{},
-		memos: map[resultKey]memo{},
+		entries: map[resultKey]*list.Element{}, flights: map[resultKey]*resultFlight{},
+		tables: map[string]*resultTable{},
 	}
 }
 
@@ -178,27 +189,68 @@ func valueSize(v any) int64 {
 	return 64
 }
 
-// lookup returns key's kept result at version, if there is one; else the
-// run of key under way at version, whose result to wait for; else a fill
-// for the caller's own run, which others will wait for.
-func (c *resultCache) lookup(key resultKey, version uint64, loads []catalogproxy.Load, max int64) (*cachedResult, *resultFlight, *resultFill) {
+// A resultQuery describes one lookup. Only the ordinary execution path
+// supplies a shape to predict capture cost. A memo can only replay a
+// result and gives a zero limit.
+type resultQuery struct {
+	version  uint64
+	loads    []catalogproxy.Load
+	tables   []tableStamp
+	catalog  resultCatalog
+	limit    int64
+	shape    string
+	estimate time.Duration
+}
+
+// lookup looks for a result with an explicit fill limit.
+func (c *resultCache) lookup(key resultKey, version uint64, loads []catalogproxy.Load, limit int64) (*cachedResult, *resultFlight, *resultFill) {
+	return c.lookupQuery(key, resultQuery{version: version, loads: loads, limit: limit})
+}
+
+func (c *resultCache) lookupQuery(key resultKey, q resultQuery) (*cachedResult, *resultFlight, *resultFill) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e, ok := c.entries[key]; ok {
+	c.checkTables(q)
+	version := q.version
+	if e := c.entries[key]; e != nil {
 		res := e.Value.(*cachedResult)
 		if res.version == version {
+			c.request(key, version, q.shape, res.history)
 			c.lru.MoveToFront(e)
 			return res, nil, nil
 		}
 		c.drop(e)
 	}
-	if f, ok := c.flights[key]; ok && f.version == version {
-		return nil, f, nil
+	if f := c.flights[key]; f != nil {
+		if f.version == version {
+			c.request(key, version, q.shape, f.history)
+			return nil, f, nil
+		}
+		// Even if the new miss declines capture, the old run must
+		// never publish over a newer version.
+		delete(c.flights, key)
 	}
-	f := &resultFlight{version: version, gen: c.gen, done: make(chan struct{})}
+	limit := q.limit
+	if limit <= 0 && q.shape == "" {
+		return nil, nil, nil
+	}
+	h := c.request(key, version, q.shape, nil)
+	if q.shape != "" {
+		limit = c.captureLimit(h, q.estimate)
+	}
+	// In particular, don't even start a flight on a declined miss.
+	// A nil fill lets chunkSender send whole chunks without boxing rows.
+	if limit <= 0 || len(c.flights) >= c.historyLimit() {
+		return nil, nil, nil
+	}
+	f := &resultFlight{version: version, gen: c.gen, done: make(chan struct{}), history: h}
 	c.flights[key] = f
-	return nil, nil, &resultFill{flight: f, key: key, loads: loads, max: max}
+	return nil, nil, &resultFill{flight: f, key: key, loads: q.loads, tables: q.tables, max: min(limit, c.max), start: time.Now()}
 }
+
+// Charge even an empty result for the map key, list node, result header
+// and history. Table names and index links are charged separately.
+const resultOverhead = 32 + 48 + 128 + 96
 
 // finish ends fill's run: it keeps the result if the run succeeded, sent
 // it whole, no table it reads changed meanwhile (version is their version
@@ -209,35 +261,41 @@ func (c *resultCache) finish(fill *resultFill, err error, version uint64) {
 	}
 	fill.finished = true
 	f := fill.flight
-	// Every entry owns a digest in the map, a list node, the result
-	// header (including its copy of the digest), and its completion tag.
-	const entryOverhead = 32 + 40 + 96
-	fill.size += entryOverhead + int64(len(fill.tag))
-	keep := err == nil && !fill.over && fill.size <= fill.max && fill.tag != "" && version == f.version
+	fill.size += resultOverhead + int64(len(fill.tag))
+	for _, t := range fill.tables {
+		fill.size += 48 + int64(len(t.name))
+	}
+	if fill.cost == 0 {
+		fill.cost = time.Since(fill.start)
+	}
 	c.mu.Lock()
-	keep = keep && c.gen == f.gen
-	if c.flights[fill.key] == f {
+	current := c.flights[fill.key] == f && c.gen == f.gen
+	if current {
 		delete(c.flights, fill.key)
+		c.invalidate(fill.tables)
 	}
-	if keep {
-		res := &cachedResult{key: fill.key, version: f.version, rows: fill.rows, tag: fill.tag, size: fill.size}
-		if e, ok := c.entries[fill.key]; ok {
-			c.drop(e)
+	if current && err == nil && fill.tag != "" && version == f.version {
+		c.policy.learn(fill)
+		if !fill.over && fill.size <= fill.max && fill.size <= c.max {
+			res := &cachedResult{key: fill.key, version: f.version, rows: fill.rows, tag: fill.tag,
+				size: fill.size, tables: fill.tables, history: f.history}
+			if c.makeRoom(res) {
+				e := c.lru.PushFront(res)
+				c.entries[fill.key] = e
+				c.index(e)
+				c.used += res.size
+				c.policy.clock += 0.60 * float64(res.size) / float64(c.max)
+				res.history.last = c.policy.clock
+				f.res = res
+			}
 		}
-		c.entries[fill.key] = c.lru.PushFront(res)
-		c.used += res.size
-		for c.used > c.max && c.lru.Len() > 0 {
-			c.drop(c.lru.Back())
-		}
-		f.res = res
 	}
-	used := c.used
-	c.mu.Unlock()
 	close(f.done)
-	if keep {
+	c.metrics.resultCacheBytes(c.used)
+	c.mu.Unlock()
+	if f.res != nil {
 		c.metrics.resultCached("kept")
 	}
-	c.metrics.resultCacheBytes(used)
 }
 
 // purge empties the cache: every result it keeps, every statement it
@@ -252,17 +310,30 @@ func (c *resultCache) purge() {
 	c.gen++
 	c.lru.Init()
 	clear(c.entries)
-	clear(c.memos)
-	clear(c.verdicts)
+	clear(c.flights)
+	clear(c.tables)
+	c.checks.Init()
+	c.policy = resultPolicy{}
+	c.memos = resultLRU[resultKey, memo]{}
+	c.verdicts = resultLRU[resultKey, bool]{}
 	c.used = 0
-	c.mu.Unlock()
 	c.metrics.resultCacheBytes(0)
+	c.mu.Unlock()
 }
 
 // drop forgets a kept result. The caller holds c.mu.
 func (c *resultCache) drop(e *list.Element) {
 	res := c.lru.Remove(e).(*cachedResult)
 	delete(c.entries, res.key)
+	for _, t := range res.tables {
+		if b := c.tables[t.name]; b != nil {
+			delete(b.entries, e)
+			if len(b.entries) == 0 {
+				delete(c.tables, t.name)
+				c.checks.Remove(b.link)
+			}
+		}
+	}
 	c.used -= res.size
 }
 
@@ -309,59 +380,94 @@ func (s *Server) fromCache(ctx context.Context, sess *session, st *statement, ar
 	if err != nil {
 		return false, nil, nil, nil
 	}
-	served, fill, err := c.answer(ctx, key, s.dataStamp(st.loads), st.loads, w)
+	text := st.shapeText()
+	shape := s.workloadShape(ctx, sess, text)
+	estimate, _ := s.workload.Cost(s.workloadExact(sess, text), shape)
+	q := s.dataStamp(st.loads)
+	q.shape, q.estimate = shape, estimate
+	res, flight, fill := c.lookupQuery(key, q)
+	served, err := s.answer(ctx, res, flight, st.loads, w)
+	if fill != nil {
+		fill.sess, fill.stmt = sess, st
+	}
 	// A limited portal can be left suspended indefinitely. Never leave
 	// its own session (or any other waiter) behind a partial fill.
 	if fill != nil && limitedPortal(w) != nil {
 		s.finishResult(fill, errUnfinished)
 		fill = nil
 	}
+	if !served && fill == nil {
+		// No result to look up before preparing the next statement.
+		return false, nil, nil, err
+	}
 	return served, fill, &key, err
 }
+
+const catalogStampMask = 0x9e3779b97f4a7c15
 
 // dataStamp is the version of the tables loads loaded, which changes when
 // any of them may have changed: of the whole catalog when they are none
 // known.
-func (s *Server) dataStamp(loads []catalogproxy.Load) uint64 {
+func (s *Server) dataStamp(loads []catalogproxy.Load) resultQuery {
+	catalog, _ := s.engine.(resultCatalog)
 	if len(loads) == 0 {
-		return s.engine.DataVersion() ^ 0x9e3779b97f4a7c15
+		version := s.engine.DataVersion() ^ catalogStampMask
+		return resultQuery{catalog: catalog, version: version, tables: []tableStamp{{version: version}}}
 	}
-	return s.engine.TablesVersion(loads)
+	q := resultQuery{catalog: catalog, loads: loads, version: s.engine.TablesVersion(loads), tables: make([]tableStamp, len(loads))}
+	for i, l := range loads {
+		name := l.Table()
+		v, ok := tableVersion(catalog, name)
+		if !ok {
+			v = q.version
+			if len(loads) > 1 {
+				v = s.engine.TablesVersion(loads[i : i+1])
+			}
+		}
+		q.tables[i] = tableStamp{name, v}
+	}
+	return q
 }
 
-// answer sends key's result, kept at version or from the run of it under
-// way, and reports whether it did. Otherwise it returns the fill for the
-// caller's own run, which reads the tables loads loaded, nil if its result
-// is not to be kept.
-func (c *resultCache) answer(ctx context.Context, key resultKey, version uint64, loads []catalogproxy.Load, w *tagWriter) (bool, *resultFill, error) {
-	res, flight, fill := c.lookup(key, version, loads, c.entryMax)
+// answer sends a kept result or waits for the run that may supply it.
+func (s *Server) answer(ctx context.Context, res *cachedResult, flight *resultFlight, loads []catalogproxy.Load, w *tagWriter) (bool, error) {
+	c := s.results
 	if flight != nil {
 		select {
 		case <-flight.done:
 		case <-ctx.Done():
-			return false, nil, ctx.Err()
+			return false, ctx.Err()
 		}
-		if res = flight.res; res == nil {
-			// Its run kept nothing; this one runs, and keeps nothing either.
+		// A commit or an erasure can land between completion and wakeup.
+		if res = flight.res; res == nil || !c.current(flight, s.dataStamp(loads)) {
 			c.metrics.resultCached("missed")
-			return false, nil, nil
+			return false, nil
 		}
 		c.metrics.resultCached("joined")
-		return true, nil, res.replay(w)
+		return true, res.replay(w)
 	}
 	if res != nil {
 		c.metrics.resultCached("hit")
-		return true, nil, res.replay(w)
+		return true, res.replay(w)
 	}
 	c.metrics.resultCached("missed")
-	return false, fill, nil
+	return false, nil
+}
+
+func (c *resultCache) current(f *resultFlight, q resultQuery) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checkTables(q)
+	return f.gen == c.gen && f.version == q.version
 }
 
 // has reports whether key's result is kept at version, or a run of it is
 // under way at version.
-func (c *resultCache) has(key resultKey, version uint64) bool {
+func (c *resultCache) has(key resultKey, q resultQuery) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.checkTables(q)
+	version := q.version
 	if e, ok := c.entries[key]; ok && e.Value.(*cachedResult).version == version {
 		return true
 	}
@@ -382,7 +488,7 @@ func (c *resultCache) has(key resultKey, version uint64) bool {
 // and policies as they were, is answered from the kept result, or the run
 // of it under way, without being prepared.
 
-// maxMemos bounds the memos kept; they are forgotten all at once.
+// maxMemos bounds the memos kept.
 const maxMemos = 10000
 
 // statementKey tells text apart as memoStatement does: by the text, as
@@ -444,10 +550,7 @@ func (s *Server) noteStatement(ctx context.Context, sess *session, user auth.Use
 	}
 	c := s.results
 	c.mu.Lock()
-	if len(c.memos) >= maxMemos {
-		clear(c.memos)
-	}
-	c.memos[mk] = memo{key: key, columns: columns, loads: st.loads}
+	c.memos.put(mk, memo{key: key, columns: columns, loads: st.loads}, maxMemos)
 	c.mu.Unlock()
 }
 
@@ -466,7 +569,7 @@ func (s *Server) memoStatement(ctx context.Context, sess *session, user auth.Use
 	}
 	c := s.results
 	c.mu.Lock()
-	m, ok := c.memos[mk]
+	m, ok := c.memos.get(mk)
 	c.mu.Unlock()
 	if !ok {
 		return nil, false
@@ -497,11 +600,9 @@ func (s *Server) memoStatement(ctx context.Context, sess *session, user auth.Use
 		key, eligible := s.statementKey(ctx, sess, current, q.Query)
 		if eligible && key == mk && arrowWriterOf(w) == nil && s.engine.ReloadTables(ctx, m.loads) == nil {
 			cctx, cached := sess.cancelable(ctx, q.Query)
-			var fill *resultFill
-			served, fill, err = c.answer(cctx, m.key, s.dataStamp(m.loads), m.loads, tw)
+			res, flight, _ := c.lookupQuery(m.key, s.dataStamp(m.loads))
+			served, err = s.answer(cctx, res, flight, m.loads, tw)
 			err = cached(err)
-			// Not answered: the caller's own run below keeps its result.
-			s.finishResult(fill, errUnfinished)
 		}
 		if served || err != nil {
 			var used *audit.Resources
@@ -538,9 +639,19 @@ var errUnfinished = errors.New("the run did not finish")
 
 // finishResult ends the run fill took rows of (see resultCache.finish).
 func (s *Server) finishResult(fill *resultFill, err error) {
-	if fill != nil {
-		s.results.finish(fill, err, s.dataStamp(fill.loads))
+	if fill == nil || fill.finished {
+		return
 	}
+	if err == nil && fill.sess != nil {
+		wall := max(0, time.Since(fill.start)-fill.sess.wl.queued)
+		fill.cost = wall
+		if used := fill.sess.measure(fill.stmt); used != nil {
+			fill.cost = used.CPUTime + wall/2
+		}
+	}
+	q := s.dataStamp(fill.loads)
+	fill.tables = q.tables
+	s.results.finish(fill, err, q.version)
 }
 
 // resultCandidate reports whether st is a statement whose result the cache
@@ -700,7 +811,7 @@ func (s *Server) keepable(ctx context.Context, sess *session, st *statement, set
 	var vk resultKey
 	h.Sum(vk[:0])
 	c.mu.Lock()
-	v, ok := c.verdicts[vk]
+	v, ok := c.verdicts.get(vk)
 	c.mu.Unlock()
 	if ok {
 		return v, nil
@@ -710,10 +821,7 @@ func (s *Server) keepable(ctx context.Context, sess *session, st *statement, set
 		return false, err
 	}
 	c.mu.Lock()
-	if len(c.verdicts) >= maxVerdicts {
-		clear(c.verdicts)
-	}
-	c.verdicts[vk] = v
+	c.verdicts.put(vk, v, maxVerdicts)
 	c.mu.Unlock()
 	return v, nil
 }
