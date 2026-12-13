@@ -160,83 +160,51 @@ func (x *chronos2) Forecast(series []float32, horizon int, opts Options) (Foreca
 	if opts.Context > 0 && opts.Context < ctxLen {
 		ctxLen = opts.Context
 	}
-	ctx := slices.Clone(lastPoints(series, ctxLen))
-	nq, ps := len(c.Quantiles), c.OutputPatchSize
+	ctx := lastPoints(series, ctxLen)
+	ps := c.OutputPatchSize
 	patches := func(remaining int) int { return min((remaining+ps-1)/ps, c.MaxOutputPatches) }
 
+	s := workspaces.Get().(*scratch)
+	defer s.release()
 	np := patches(horizon)
-	first := x.forward(ctx, np)
 	steps := np * ps
-	preds := [][]float32{first}
-	widths := []int{steps}
-	remaining := horizon - steps
-	if remaining > 0 {
-		paths := make([][]float32, len(x.unrolled))
-		for p := range paths {
-			paths[p] = slices.Clone(ctx)
+	f := newForecast(x.Levels(), horizon)
+	f.writeChunk(0, steps, x.forward(s, [][]float32{ctx}, np))
+	if steps < horizon {
+		s.used = 0
+		paths := s.paths(ctx, len(x.unrolled), c.ContextLength, horizon)
+		levels := levels32(c.Quantiles)
+		// The loader only selects deciles present in the model's output.
+		indices := make([]int, len(x.unrolled))
+		for i, level := range x.unrolled {
+			indices[i] = sort.Search(len(levels), func(j int) bool { return levels[j] > float32(level) }) - 1
 		}
 		weights := outer(probMass(x.unrolled), probMass(c.Quantiles))
-		levels := levels32(c.Quantiles)
-		prev, prevSteps := first, steps
-		for remaining > 0 {
-			np := patches(remaining)
-			steps := np * ps
-			// Each unrolled level's path, from the last prediction.
-			samples := make([][]float32, 0, len(paths)*nq)
-			for p, level := range x.unrolled {
-				path := make([]float32, prevSteps)
-				for t := 0; t < prevSteps; t++ {
-					path[t] = interpolateQuantile(levels, func(q int) float32 { return prev[q*prevSteps+t] }, float32(level))
-				}
-				paths[p] = append(paths[p], path...)
-				if len(paths[p]) > c.ContextLength {
-					paths[p] = paths[p][len(paths[p])-c.ContextLength:]
-				}
-				out := x.forward(paths[p], np)
-				for q := 0; q < nq; q++ {
-					samples = append(samples, out[q*steps:(q+1)*steps])
-				}
+		w := newQuantileWorkspace(weights)
+		column := s.take(len(weights))
+		mark := s.used
+		for at := steps; at < horizon; at += steps {
+			for i, q := range indices {
+				paths[i] = advance(paths[i], f.Quantiles[q][at-steps:at])
 			}
-			next := make([]float32, nq*steps)
-			vals := make([]float32, len(samples))
-			for t := 0; t < steps; t++ {
-				for s, row := range samples {
-					vals[s] = row[t]
+			np = patches(horizon - at)
+			steps = np * ps
+			s.used = mark
+			samples := x.forward(s, paths, np)
+			for t := range min(steps, horizon-at) {
+				for i := range column {
+					column[i] = samples[i*steps+t]
 				}
-				qs := weightedQuantiles(levels, weights, vals)
-				if len(qs) != nq {
+				if !w.prepare(column) {
 					return Forecast{}, fmt.Errorf("model %s: invalid Chronos-2 continuation samples", x.name)
 				}
-				for q := range nq {
-					next[q*steps+t] = qs[q]
-				}
-			}
-			preds = append(preds, next)
-			widths = append(widths, steps)
-			prev, prevSteps = next, steps
-			remaining -= steps
-		}
-	}
-	f := Forecast{Levels: x.Levels(), Quantiles: make([][]float64, nq), Point: make([]float64, horizon)}
-	for q := range nq {
-		f.Quantiles[q] = make([]float64, 0, horizon)
-		for i, p := range preds {
-			w := widths[i]
-			for _, v := range p[q*w : (q+1)*w] {
-				if len(f.Quantiles[q]) < horizon {
-					f.Quantiles[q] = append(f.Quantiles[q], float64(v))
+				for q, level := range levels {
+					f.Quantiles[q][at+t] = float64(w.at(level))
 				}
 			}
 		}
 	}
-	median := slices.Index(c.Quantiles, 0.5)
-	for t := range horizon {
-		if median >= 0 {
-			f.Point[t] = f.Quantiles[median][t]
-		} else {
-			f.Point[t] = f.QuantileAt(0.5, t)
-		}
-	}
+	f.setMedian()
 	return f, nil
 }
 
@@ -276,32 +244,19 @@ func outer(a, b []float32) []float32 {
 // query level, in float32: linear between the levels, the outermost
 // values beyond.
 func interpolateQuantile(levels []float32, value func(int) float32, q float32) float32 {
-	// The levels padded with 0 and 1, holding the outermost values.
-	n := len(levels)
-	if n == 0 {
+	if len(levels) == 0 {
 		return float32(math.NaN())
 	}
-	lv := make([]float32, 0, n+2)
-	at := make([]int, 0, n+2)
-	if levels[0] > 0 {
-		lv, at = append(lv, 0), append(at, 0)
+	upper := sort.Search(len(levels), func(i int) bool { return levels[i] > q })
+	if upper == 0 {
+		return value(0)
 	}
-	for i, l := range levels {
-		lv, at = append(lv, l), append(at, i)
+	if upper == len(levels) {
+		return value(upper - 1)
 	}
-	if levels[n-1] < 1 {
-		lv, at = append(lv, 1), append(at, n-1)
-	}
-	upper := sort.Search(len(lv), func(i int) bool { return lv[i] > q })
-	upper = min(upper, len(lv)-1)
-	lower := max(upper-1, 0)
-	lo, hi := lv[lower], lv[upper]
-	var w float32
-	if hi != lo {
-		w = (q - lo) / (hi - lo)
-	}
-	a, b := value(at[lower]), value(at[upper])
-	return a + w*(b-a)
+	lo, hi := levels[upper-1], levels[upper]
+	a, b := value(upper-1), value(upper)
+	return a + (q-lo)/(hi-lo)*(b-a)
 }
 
 func levels32(levels []float64) []float32 {
@@ -312,162 +267,132 @@ func levels32(levels []float64) []float32 {
 	return out
 }
 
-// weightedQuantiles is chronos.utils.weighted_quantile of one step's
-// samples: weights normalized in float32, cumulated in float64 as
-// PyTorch's CPU cumsum does, and interpolated in float32.
-func weightedQuantiles(levels []float32, weights []float32, samples []float32) []float32 {
-	if len(samples) == 0 || len(weights) != len(samples) {
-		return nil
-	}
-	idx := make([]int, len(samples))
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.SliceStable(idx, func(a, b int) bool { return samples[idx[a]] < samples[idx[b]] })
+// The sample weights are the same at every forecast step. Normalize them
+// in float32 once, then accumulate in float64 as PyTorch's CPU cumsum does.
+type quantileWorkspace struct {
+	weights, cum, sorted []float32
+	order                []int
+}
+
+func newQuantileWorkspace(weights []float32) quantileWorkspace {
 	var total float32
-	for _, w := range weights {
-		total += w
+	for _, v := range weights {
+		total += v
 	}
 	if !(total > 0) {
-		return nil
+		return quantileWorkspace{}
 	}
-	cum := make([]float32, len(samples))
-	sorted := make([]float32, len(samples))
+	n := len(weights)
+	w := quantileWorkspace{
+		weights: make([]float32, n), cum: make([]float32, n),
+		sorted: make([]float32, n), order: make([]int, n),
+	}
+	for i, v := range weights {
+		w.weights[i] = v / total
+	}
+	return w
+}
+
+func (w quantileWorkspace) prepare(samples []float32) bool {
+	if len(samples) == 0 || len(samples) != len(w.weights) {
+		return false
+	}
+	for i := range w.order {
+		w.order[i] = i
+	}
+	// Tied predictions may have different weights. Preserve path order.
+	slices.SortStableFunc(w.order, func(i, j int) int {
+		if samples[i] < samples[j] {
+			return -1
+		}
+		if samples[i] > samples[j] {
+			return 1
+		}
+		return 0
+	})
 	var acc float64
-	for i, j := range idx {
-		acc += float64(weights[j] / total)
-		cum[i] = float32(math.Min(1, math.Max(0, acc)))
-		sorted[i] = samples[j]
+	for i, j := range w.order {
+		acc += float64(w.weights[j])
+		w.cum[i] = float32(math.Min(1, math.Max(0, acc)))
+		w.sorted[i] = samples[j]
+	}
+	return true
+}
+
+func (w quantileWorkspace) at(q float32) float32 {
+	return interpolateQuantile(w.cum, func(i int) float32 { return w.sorted[i] }, q)
+}
+
+func weightedQuantiles(levels, weights, samples []float32) []float32 {
+	w := newQuantileWorkspace(weights)
+	if !w.prepare(samples) {
+		return nil
 	}
 	out := make([]float32, len(levels))
 	for i, q := range levels {
-		out[i] = interpolateQuantile(cum, func(k int) float32 { return sorted[k] }, q)
+		out[i] = w.at(q)
 	}
 	return out
 }
 
-// forward runs the model on a context for np output patches, and returns
-// the quantiles of their steps, quantile by quantile.
-func (x *chronos2) forward(context []float32, np int) []float32 {
+// forward returns one row per path and quantile, with all np output
+// patches in time order.
+func (x *chronos2) forward(s *scratch, paths [][]float32, np int) []float32 {
 	cfg := x.cfg
 	c := cfg.Chronos
-	ps := c.PatchSize
-	d := cfg.DModel
-	loc, scale := instanceNorm(context)
-	pad := (ps - len(context)%ps) % ps
-	nc := (len(context) + pad) / ps
-	scaleT := float32(c.TimeEncodingScale)
-	feats := make([]float32, (nc+np)*3*ps)
-	observed := make([]bool, 0, nc+1+np)
-	finalLen := nc * ps
-	for p := 0; p < nc; p++ {
-		row := feats[p*3*ps : (p+1)*3*ps]
-		seen := false
-		for i := 0; i < ps; i++ {
-			row[i] = float32(-finalLen+p*ps+i) / scaleT
-			j := p*ps + i - pad
-			if j < 0 || isNaN32(context[j]) {
-				continue
-			}
-			v := (context[j] - loc) / scale
-			if c.UseArcsinh {
-				v = float32(math.Asinh(float64(v)))
-			}
-			row[ps+i] = v
-			row[2*ps+i] = 1
-			seen = true
-		}
-		observed = append(observed, seen)
-	}
-	for p := 0; p < np; p++ {
-		row := feats[(nc+p)*3*ps : (nc+p+1)*3*ps]
-		for i := 0; i < ps; i++ {
-			row[i] = float32(p*ps+i) / scaleT
-		}
-	}
-	emb := x.inEmbed.apply(feats, nc+np)
-	n := nc + np
-	h := make([]float32, 0, (n+1)*d)
-	h = append(h, emb[:nc*d]...)
-	if c.UseRegToken {
-		h = append(h, x.shared[d:2*d]...)
-		observed = append(observed, true)
-		n++
-	}
-	h = append(h, emb[nc*d:]...)
-	for range np {
-		observed = append(observed, true)
-	}
-	h = x.encode(h, n, observed)
-	states := h[(n-np)*d:]
-	out := x.out.apply(states, np) // np × (nq·ps)
-	nq := len(c.Quantiles)
-	res := make([]float32, nq*np*ps)
-	for p := 0; p < np; p++ {
-		for q := 0; q < nq; q++ {
-			for i := 0; i < ps; i++ {
-				v := out[p*nq*ps+q*ps+i]
-				if c.UseArcsinh {
-					v = float32(math.Sinh(float64(v)))
+	ps, nq := c.PatchSize, len(c.Quantiles)
+	batch := newChronosBatch(s, paths, ps, np, cfg.NumHeads, cfg.DKV, c.UseRegToken)
+	h := batch.embed(paths, x.inEmbed, x.shared, c.TimeEncodingScale, c.UseArcsinh)
+	states := x.encode(batch, h)
+	out := s.block(x.out, states, batch.count*np)
+	result := s.take(len(out))
+	for i := range paths {
+		for p := range np {
+			for q := range nq {
+				src := out[((i*np+p)*nq+q)*ps:][:ps]
+				dst := result[((i*nq+q)*np+p)*ps:][:ps]
+				for j, v := range src {
+					if c.UseArcsinh {
+						v = float32(math.Sinh(float64(v)))
+					}
+					dst[j] = v*batch.scale[i] + batch.loc[i]
 				}
-				res[q*np*ps+p*ps+i] = v*scale + loc
 			}
 		}
 	}
-	return res
+	return result
 }
 
-// rope rotates each head's halves of x's rows by their positions.
-func (x *chronos2) rope(v []float32, n int) {
-	heads, dkv := x.cfg.NumHeads, x.cfg.DKV
-	half := dkv / 2
-	for pos := 0; pos < n; pos++ {
-		for i, f := range x.invFreq {
-			ang := float32(float32(pos) * float32(f))
-			cos, sin := float32(math.Cos(float64(ang))), float32(math.Sin(float64(ang)))
-			for hd := 0; hd < heads; hd++ {
-				row := v[pos*heads*dkv+hd*dkv:]
-				a, b := row[i], row[i+half]
-				row[i] = a*cos - b*sin
-				row[i+half] = b*cos + a*sin
-			}
-		}
-	}
-}
-
-func (x *chronos2) encode(h []float32, n int, observed []bool) []float32 {
+func (x *chronos2) encode(batch chronosBatch, h []float32) []float32 {
 	cfg := x.cfg
-	d, heads, dkv := cfg.DModel, cfg.NumHeads, cfg.DKV
-	xs := make([]float32, n*d)
-	scores := make([]float32, n)
-	mask := func(_, j int) float32 {
-		if observed[j] {
-			return 0
-		}
-		return minFloat32
-	}
-	for _, blk := range x.blocks {
-		// Time attention, with rotary positions.
+	d, n, np := cfg.DModel, batch.n, batch.np
+	mark := batch.used
+	rotations := batch.rotations(n, len(x.invFreq), func(pos, i int) float32 {
+		return float32(pos) * float32(x.invFreq[i])
+	})
+	xs := batch.take(len(h))
+	for i, blk := range x.blocks {
 		rmsNorm(xs, h, d, blk.ln1, cfg.Eps)
-		q, k, v := blk.time.q.apply(xs, n), blk.time.k.apply(xs, n), blk.time.v.apply(xs, n)
-		x.rope(q, n)
-		x.rope(k, n)
-		att := make([]float32, n*heads*dkv)
-		for hd := 0; hd < heads; hd++ {
-			attention(att[hd*dkv:], heads*dkv, q[hd*dkv:], heads*dkv, k[hd*dkv:], v[hd*dkv:], heads*dkv, n, n, dkv, mask, scores)
+		queries := xs
+		// In the last layer only the prediction tokens need outputs.
+		// The full normalized input remains available for keys and values.
+		if i+1 == len(x.blocks) {
+			h = suffix(h, h, batch.count, n, np, d)
+			queries = suffix(batch.take(len(h)), xs, batch.count, n, np, d)
+			n = np
 		}
-		addTo(h, blk.time.o.apply(att, n))
-		// Group attention across a group of one series: each token
-		// attends to itself alone.
+		batch.attend(blk.time, h, queries, xs, n, rotations, nil)
+		xs = xs[:len(h)]
+		// Each univariate path forms a group of one series.
 		rmsNorm(xs, h, d, blk.ln2, cfg.Eps)
-		addTo(h, blk.group.o.apply(blk.group.v.apply(xs, n), n))
-		// Feed-forward.
+		batch.attendOne(blk.group, h, xs, batch.count*n)
 		rmsNorm(xs, h, d, blk.ln3, cfg.Eps)
-		f := blk.wi.apply(xs, n)
-		x.act(f)
-		addTo(h, blk.wo.apply(f, n))
+		batch.feedForward(h, xs, batch.count*n, blk.wi, blk.wo, x.act)
 	}
-	out := make([]float32, n*d)
-	rmsNorm(out, h, d, x.finalLN, cfg.Eps)
-	return out
+	if n != np {
+		h = suffix(h, h, batch.count, n, np, d)
+	}
+	rmsNorm(h, h, d, x.finalLN, cfg.Eps)
+	batch.used = mark
+	return h
 }
