@@ -186,6 +186,18 @@ func (f Frequency) season() int {
 	return 0
 }
 
+// secondSeason adds a week of sub-daily steps or a year of days.
+// Only use exact sub-daily periods: season can be capped for fine grids.
+func (f Frequency) secondSeason() int {
+	switch {
+	case f.Micros == microsPerDay:
+		return 365
+	case f.Micros > 0 && f.Micros < microsPerDay && microsPerDay%f.Micros == 0:
+		return int(microsPerWeek / f.Micros)
+	}
+	return 0
+}
+
 // calendarFeatures are the cyclic features of a timestamp worth having at
 // a frequency.
 func (f Frequency) calendarFeatures() []string {
@@ -317,6 +329,10 @@ func mean(v []float64) float64 {
 func quantileOf(v []float64, q float64) float64 {
 	s := slices.Clone(v)
 	slices.Sort(s)
+	return sortedQuantile(s, q)
+}
+
+func sortedQuantile(s []float64, q float64) float64 {
 	if len(s) == 0 {
 		return math.NaN()
 	}
