@@ -1,8 +1,7 @@
 //===----------------------------------------------------------------------===//
 // rb: scalar functions over bitmaps in BLOBs. Each returns NULL when an argument is NULL.
 //===----------------------------------------------------------------------===//
-#include "rb_bitmap.hpp"
-#include "rb_memory.hpp"
+#include "rb_portable.hpp"
 
 #include <cstring>
 #include <memory>
@@ -16,18 +15,10 @@
 namespace duckdb {
 namespace rb {
 
-//! The prefix of a BLOB that stands for an error of Igloo's in place of a bitmap: one a statement reads where
-//! a check it makes fails (a cohort's bitmap gone, its version changed), which reading it reports as it is.
-//! Unlike error(), whose volatility keeps a statement's copies of a subquery apart, such a BLOB is a constant.
-static constexpr const char *IGLOO_ERROR = "igloo: ";
-
 Bitmap ReadBitmap(const string_t &blob) {
 	const char *data = blob.GetData();
 	const size_t size = blob.GetSize();
-	const size_t prefix = strlen(IGLOO_ERROR);
-	if (size >= prefix && size < 1024 && memcmp(data, IGLOO_ERROR, prefix) == 0) {
-		throw InvalidInputException(string(data, size));
-	}
+	CheckBitmapError(blob);
 	// the portable format's size, read from its header and container headers: 0 if they do not fit
 	const size_t expected = roaring_bitmap_portable_deserialize_size(data, size);
 	if (expected == 0 || expected != size) {
@@ -58,8 +49,7 @@ string_t WriteBitmap(Vector &result, roaring_bitmap_t *bm) {
 //===--------------------------------------------------------------------===//
 // Memory: each expression charges the bitmaps it reads from its BLOBs to an account of its own (see rb_memory.hpp),
 // which reserves them with DuckDB's buffer manager as they grow and fails the statement past rb_memory_budget, as an
-// aggregate's states do. A call's bitmaps live while it runs (one for each argument, kept while the next row's BLOB
-// is the same); a constant's, read at bind (rb_contains), as long as the expression.
+// aggregate's states do. Cached copies are charged to the same account.
 //===--------------------------------------------------------------------===//
 struct ScalarData : public FunctionData {
 	explicit ScalarData(Account *account) : account(account) {
@@ -91,8 +81,20 @@ static Bitmap ReadCharged(Account &account, const string_t &blob) {
 static void Cardinality(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &account = AccountOf(state);
 	AccountScope scope(&account);
+	const char *last = nullptr;
+	uint32_t size = 0;
+	int64_t count = 0;
 	UnaryExecutor::Execute<string_t, int64_t>(args.data[0], result, args.size(), [&](string_t blob) {
-		return static_cast<int64_t>(roaring_bitmap_get_cardinality(ReadCharged(account, blob).get()));
+		if (!blob.IsInlined() && blob.GetData() == last && blob.GetSize() == size) {
+			return count;
+		}
+		PortableView view(blob);
+		ViewCharge charge(account, view.decoded_size);
+		account.Sync();
+		last = blob.IsInlined() ? nullptr : blob.GetData();
+		size = blob.GetSize();
+		count = static_cast<int64_t>(view.cardinality);
+		return count;
 	});
 }
 
@@ -114,59 +116,171 @@ static void SetOperation(DataChunk &args, ExpressionState &state, Vector &result
 	    });
 }
 
-//! The bitmap of the BLOB read last, kept while the next one is the same BLOB: an argument that is the same
-//! bitmap for every row, a constant or a subquery's, is read once a chunk rather than once a row (a dense
-//! bitmap of hundreds of millions of ids takes tens of milliseconds to read and check). A BLOB short enough to
-//! be inlined in its string_t has no address of its own to tell it by, and is read every time.
-class BitmapCache {
-public:
-	explicit BitmapCache(Account &account) : account(account) {
-	}
-	const roaring_bitmap_t *Get(const string_t &blob) {
-		if (blob.IsInlined()) {
-			inlined.reset();
-			inlined = ReadCharged(account, blob);
-			return inlined.get();
-		}
-		if (!bm || blob.GetData() != data || blob.GetSize() != size) {
-			bm.reset();
-			bm = ReadCharged(account, blob);
-			data = blob.GetData();
-			size = blob.GetSize();
-		}
-		return bm.get();
-	}
+//! Only owned, byte-verified BLOBs survive a chunk. DuckDB can reuse the very
+//! same address for different data on its next call.
+struct BitmapCache {
+	static constexpr idx_t CAPACITY = 16;
+	static constexpr idx_t MAX_BYTES = 4 << 20;
 
-private:
-	Account &account;
-	Bitmap bm;
-	Bitmap inlined;
-	const char *data = nullptr;
-	size_t size = 0;
+	struct Deleter {
+		void operator()(char *ptr) const {
+			Free(ptr);
+		}
+	};
+	struct Entry {
+		std::unique_ptr<char, Deleter> bytes;
+		PortableView view;
+		const char *alias = nullptr;
+		idx_t size = 0;
+		uint64_t stamp = 0, generation = 0, sample = 0;
+
+		idx_t Charge() const {
+			// The owned bytes have already been charged through Allocate.
+			return view.decoded_size - (bytes ? size : 0);
+		}
+	};
+	// The extra slot borrows a large input for this chunk only.
+	Entry entries[CAPACITY + 1];
+	idx_t hot = 0, held = 0;
+	uint64_t clock = 0;
+
+	void Begin() {
+		for (auto &entry : entries) {
+			entry.alias = nullptr;
+		}
+		entries[CAPACITY] = {};
+	}
+	void Evict(idx_t i) {
+		held -= entries[i].size;
+		entries[i] = {};
+	}
+	void DropCold() {
+		for (idx_t i = 0; i < CAPACITY; ++i) {
+			if (i != hot) {
+				Evict(i);
+			}
+		}
+	}
+	Entry &Get(const string_t &blob) {
+		const auto data = blob.GetData();
+		const auto size = blob.GetSize();
+		const auto alias = blob.IsInlined() ? nullptr : data;
+		auto &last = entries[hot];
+		++clock;
+		if (alias && alias == last.alias && size == last.size) {
+			last.stamp = clock;
+			return last;
+		}
+		const auto sample = size >= 16 ? PortableView::Read64(data + size - 8) ^
+		                                     PortableView::Read64(data + (size - 8) / 2)
+		                               : 0;
+		for (idx_t i = 0; i < CAPACITY; ++i) {
+			auto &e = entries[i];
+			if (e.bytes && e.size == size && e.sample == sample &&
+			    ((alias && alias == e.alias) || !std::memcmp(data, e.bytes.get(), size))) {
+				e.alias = alias;
+				e.stamp = clock;
+				hot = i;
+				return e;
+			}
+		}
+		PortableView view(blob);
+		if (size > MAX_BYTES) {
+			hot = CAPACITY;
+		} else {
+			do {
+				hot = CAPACITY;
+				for (idx_t i = 0; i < CAPACITY; ++i) {
+					if (!entries[i].bytes && held + size > MAX_BYTES) {
+						continue;
+					}
+					if (hot == CAPACITY || entries[i].stamp < entries[hot].stamp) {
+						hot = i;
+					}
+				}
+				Evict(hot);
+			} while (held + size > MAX_BYTES);
+			auto copy = static_cast<char *>(Allocate(size));
+			if (!copy) {
+				throw OutOfMemoryException("rb: could not cache a bitmap");
+			}
+			entries[hot].bytes.reset(copy);
+			std::memcpy(copy, data, size);
+			view.base = copy;
+			held += size;
+		}
+		auto &entry = entries[hot];
+		entry.alias = alias;
+		entry.view = view;
+		entry.size = size;
+		entry.stamp = entry.generation = clock;
+		entry.sample = sample;
+		return entry;
+	}
 };
+
+struct BitmapState : FunctionLocalState {
+	BitmapCache left, right;
+	struct Intersection {
+		uint64_t x = 0, y = 0, count = 0;
+	};
+	Intersection counts[BitmapCache::CAPACITY + 1][BitmapCache::CAPACITY + 1];
+
+	void Sync(Account &account) {
+		try {
+			account.Sync();
+		} catch (OutOfMemoryException &) {
+			// An optional cached input must not crowd out the current row.
+			left.DropCold();
+			right.DropCold();
+			account.Sync();
+		}
+	}
+};
+
+static unique_ptr<FunctionLocalState> InitBitmaps(ExpressionState &, const BoundFunctionExpression &, FunctionData *) {
+	return make_uniq<BitmapState>();
+}
 
 template <SetOp OP>
 static void SetCardinality(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &account = AccountOf(state);
 	AccountScope scope(&account);
-	BitmapCache xs(account), ys(account);
+	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<BitmapState>();
+	local.left.Begin();
+	local.right.Begin();
 	BinaryExecutor::Execute<string_t, string_t, int64_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t a, string_t b) {
-		    auto x = xs.Get(a);
-		    auto y = ys.Get(b);
-		    return static_cast<int64_t>(OP == SetOp::AND  ? roaring_bitmap_and_cardinality(x, y)
-		                                : OP == SetOp::OR ? roaring_bitmap_or_cardinality(x, y)
-		                                                  : roaring_bitmap_andnot_cardinality(x, y));
+		    auto &x = local.left.Get(a);
+		    auto &y = local.right.Get(b);
+		    ViewCharge charge(account, x.Charge() + y.Charge());
+		    local.Sync(account);
+		    auto &pair = local.counts[local.left.hot][local.right.hot];
+		    if (pair.x != x.generation || pair.y != y.generation) {
+			    pair = {x.generation, y.generation, x.view.Intersection(y.view)};
+		    }
+		    if constexpr (OP == SetOp::AND) {
+			    return pair.count;
+		    } else if constexpr (OP == SetOp::OR) {
+			    return x.view.cardinality + y.view.cardinality - pair.count;
+		    } else {
+			    return x.view.cardinality - pair.count;
+		    }
 	    });
 }
 
 static void Contains(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &account = AccountOf(state);
 	AccountScope scope(&account);
-	BitmapCache bms(account);
+	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<BitmapState>();
+	local.left.Begin();
 	BinaryExecutor::Execute<string_t, uint32_t, bool>(
-	    args.data[0], args.data[1], result, args.size(),
-	    [&](string_t blob, uint32_t id) { return roaring_bitmap_contains(bms.Get(blob), id); });
+	    args.data[0], args.data[1], result, args.size(), [&](string_t blob, uint32_t id) {
+		    auto &entry = local.left.Get(blob);
+		    ViewCharge charge(account, entry.Charge());
+		    local.Sync(account);
+		    return entry.view.Contains(id);
+	    });
 }
 
 //! rb_contains with a constant bitmap: one known when the statement is bound, such as a literal or a variable
@@ -180,6 +294,7 @@ struct FixedBitmap : public ScalarData {
 	}
 	std::shared_ptr<roaring_bitmap_t> bm;
 	std::shared_ptr<string> blob;
+	bool dense = false;
 
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<FixedBitmap>(*this);
@@ -193,7 +308,30 @@ struct FixedBitmap : public ScalarData {
 static void ContainsFixed(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &fixed = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<FixedBitmap>();
 	const roaring_bitmap_t *bm = fixed.bm.get();
-	UnaryExecutor::Execute<uint32_t, bool>(args.data[0], result, args.size(),
+	auto &input = args.data[0];
+	if (input.GetVectorType() == VectorType::FLAT_VECTOR && FlatVector::Validity(input).AllValid()) {
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		auto ids = FlatVector::GetData<uint32_t>(input);
+		auto out = FlatVector::GetData<bool>(result);
+		const auto &containers = bm->high_low_container;
+		if (fixed.dense) {
+			const auto base = containers.keys[0];
+			for (idx_t i = 0; i < args.size(); ++i) {
+				auto index = (ids[i] >> 16) - base;
+				out[i] = index < static_cast<uint32_t>(containers.size) &&
+				         roaring::internal::bitset_container_contains(
+				             static_cast<const roaring::internal::bitset_container_t *>(containers.containers[index]),
+				             static_cast<uint16_t>(ids[i]));
+			}
+		} else {
+			roaring_bulk_context_t context {};
+			for (idx_t i = 0; i < args.size(); ++i) {
+				out[i] = roaring_bitmap_contains_bulk(bm, &context, ids[i]);
+			}
+		}
+		return;
+	}
+	UnaryExecutor::Execute<uint32_t, bool>(input, result, args.size(),
 	                                       [&](uint32_t id) { return roaring_bitmap_contains(bm, id); });
 }
 
@@ -212,6 +350,15 @@ static unique_ptr<FunctionData> BindContains(ClientContext &context, ScalarFunct
 		AccountScope scope(fixed->account.get());
 		fixed->bm = ReadCharged(*fixed->account, string_t(fixed->blob->data(), static_cast<uint32_t>(fixed->blob->size())));
 	}
+	const auto &containers = fixed->bm->high_low_container;
+	fixed->dense = containers.size > 0;
+	for (int32_t i = 0; i < containers.size; ++i) {
+		if (containers.typecodes[i] != BITSET_CONTAINER_TYPE || containers.keys[i] != containers.keys[0] + i) {
+			fixed->dense = false;
+			break;
+		}
+	}
+	bound_function.SetInitStateCallback(nullptr);
 	Function::EraseArgument(bound_function, arguments, 0);
 	bound_function.SetFunctionCallback(ContainsFixed);
 	return std::move(fixed);
@@ -256,14 +403,14 @@ void RegisterScalars(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("rb_and", {blob, blob}, blob, SetOperation<SetOp::AND>, BindCharged));
 	loader.RegisterFunction(ScalarFunction("rb_or", {blob, blob}, blob, SetOperation<SetOp::OR>, BindCharged));
 	loader.RegisterFunction(ScalarFunction("rb_andnot", {blob, blob}, blob, SetOperation<SetOp::ANDNOT>, BindCharged));
-	loader.RegisterFunction(
-	    ScalarFunction("rb_and_cardinality", {blob, blob}, bigint, SetCardinality<SetOp::AND>, BindCharged));
-	loader.RegisterFunction(
-	    ScalarFunction("rb_or_cardinality", {blob, blob}, bigint, SetCardinality<SetOp::OR>, BindCharged));
-	loader.RegisterFunction(
-	    ScalarFunction("rb_andnot_cardinality", {blob, blob}, bigint, SetCardinality<SetOp::ANDNOT>, BindCharged));
-	loader.RegisterFunction(
-	    ScalarFunction("rb_contains", {blob, LogicalType::UINTEGER}, LogicalType::BOOLEAN, Contains, BindContains));
+	auto cached = [&](ScalarFunction function) {
+		function.SetInitStateCallback(InitBitmaps);
+		loader.RegisterFunction(function);
+	};
+	cached(ScalarFunction("rb_and_cardinality", {blob, blob}, bigint, SetCardinality<SetOp::AND>, BindCharged));
+	cached(ScalarFunction("rb_or_cardinality", {blob, blob}, bigint, SetCardinality<SetOp::OR>, BindCharged));
+	cached(ScalarFunction("rb_andnot_cardinality", {blob, blob}, bigint, SetCardinality<SetOp::ANDNOT>, BindCharged));
+	cached(ScalarFunction("rb_contains", {blob, LogicalType::UINTEGER}, LogicalType::BOOLEAN, Contains, BindContains));
 	loader.RegisterFunction(
 	    ScalarFunction("rb_to_list", {blob}, LogicalType::LIST(LogicalType::UINTEGER), ToList, BindCharged));
 }

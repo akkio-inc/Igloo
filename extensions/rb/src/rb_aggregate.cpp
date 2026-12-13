@@ -9,350 +9,21 @@
 //                                             are skipped, as COUNT(DISTINCT a, b) does, and one bitmap of ids is
 //                                             kept for each k, so k should have few values (dates, codes)
 //
-// Ids are buffered in each group's state and added in sorted batches, which merge linearly where adding ids one at
-// a time in random order inserts into sorted arrays. A group's set is a sorted array while its ids are sparse and a
-// roaring bitmap once they are dense, and a group that never fills its buffer is counted from the buffer: the many
-// small groups of a GROUP BY that fits in memory cost little more than DuckDB's hash, and a few ids in each 2^16
-// range of a large domain take no roaring containers.
+// Ids stay inline for small groups. Sparse groups compact a geometrically growing
+// buffer by high 16 bits. Dense groups insert batches into the same bitmap.
 //===----------------------------------------------------------------------===//
-#include "rb_bitmap.hpp"
-#include "rb_memory.hpp"
+#include "rb_portable.hpp"
 
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/storage/buffer_manager.hpp"
 
 #include <algorithm>
-#include <cstddef>
 #include <cstring>
+#include <new>
 
 namespace duckdb {
 namespace rb {
-
-//! The fewest and most ids buffered before a batch goes into a group's set (see IdState::Limit)
-static constexpr uint32_t FLUSH_AT = 1024;
-static constexpr uint32_t MAX_FLUSH_AT = 16384;
-
-template <class T>
-static void Push(T *&buf, uint32_t &n, uint32_t &cap, const T &value) {
-	if (n == cap) {
-		uint32_t next = cap ? MinValue<uint32_t>(cap * 2, FLUSH_AT) : 16;
-		auto grown = static_cast<T *>(Reallocate(buf, next * sizeof(T)));
-		if (!grown) {
-			throw OutOfMemoryException("rb: could not grow a buffer of %u ids", next);
-		}
-		buf = grown;
-		cap = next;
-	}
-	buf[n++] = value;
-}
-
-static void OrInto(roaring_bitmap_t *&target, Bitmap src) {
-	if (!target) {
-		target = src.release();
-	} else {
-		roaring_bitmap_or_inplace(target, src.get());
-	}
-}
-
-static Bitmap FromSorted(const uint32_t *ids, size_t n) {
-	Bitmap bm(roaring_bitmap_create());
-	roaring_bitmap_add_many(bm.get(), n, ids);
-	return bm;
-}
-
-//===--------------------------------------------------------------------===//
-// One set of ids
-//===--------------------------------------------------------------------===//
-
-//! A set of distinct ids as a sorted array, for sets too sparse for roaring bitmaps: a roaring container costs some
-//! 50 bytes of its own besides 2 bytes an id, which a few ids in each 2^16 range of a large domain do not repay.
-struct FlatSet {
-	uint32_t size;
-	//! distinct high 16 bits among the ids: the roaring containers they would take
-	uint32_t keys;
-	uint32_t ids[1];
-
-	static FlatSet *Make(uint32_t capacity) {
-		auto set = static_cast<FlatSet *>(Allocate(offsetof(FlatSet, ids) + capacity * sizeof(uint32_t)));
-		if (!set) {
-			throw OutOfMemoryException("rb: could not allocate a set of %u ids", capacity);
-		}
-		set->size = set->keys = 0;
-		return set;
-	}
-	//! The union of a (may be null) and the sorted, distinct ids b[0..m), as a new set; frees a.
-	static FlatSet *Merge(FlatSet *a, const uint32_t *b, uint32_t m) {
-		const uint32_t n = a ? a->size : 0;
-		auto out = Make(n + m);
-		uint32_t i = 0, j = 0, k = 0, keys = 0;
-		uint32_t last_key = 0;
-		auto put = [&](uint32_t id) {
-			if (k == 0 || out->ids[k - 1] != id) {
-				const uint32_t key = id >> 16;
-				if (k == 0 || key != last_key) {
-					keys++;
-					last_key = key;
-				}
-				out->ids[k++] = id;
-			}
-		};
-		while (i < n && j < m) {
-			put(a->ids[i] <= b[j] ? a->ids[i++] : b[j++]);
-		}
-		while (i < n) {
-			put(a->ids[i++]);
-		}
-		while (j < m) {
-			put(b[j++]);
-		}
-		out->size = k;
-		out->keys = keys;
-		Free(a);
-		return out;
-	}
-	//! Whether roaring containers would hold these ids in less room than the array: dozens to a container
-	bool Dense() const {
-		return size >= FLUSH_AT && size >= 32 * keys;
-	}
-};
-
-//! Ids are first buffered, unsorted, in the state itself and then in a buffer; batches go sorted into a flat set
-//! while the ids are sparse, and into a roaring bitmap once they are dense. A group that never fills its buffer
-//! is counted from the buffer, with no set at all.
-struct IdState {
-	//! Ids a state holds in itself before it allocates a buffer: most partial states of a GROUP BY with many groups
-	//! see only a few ids, since DuckDB's hash aggregate starts new partial states as it goes.
-	static constexpr uint32_t INLINE = 4;
-
-	roaring_bitmap_t *bm; // the set once dense (then flat is null)
-	FlatSet *flat;        // the set while sparse
-	uint32_t *heap;       // the buffer once it outgrows inline_ids, of cap ids
-	uint32_t n;
-	uint32_t cap;
-	uint32_t inline_ids[INLINE];
-
-	uint32_t *Buffer() {
-		return heap ? heap : inline_ids;
-	}
-	uint64_t SetSize() const {
-		return bm ? roaring_bitmap_get_cardinality(bm) : flat ? flat->size : 0;
-	}
-	//! The set as a roaring bitmap from now on (an empty one if none)
-	roaring_bitmap_t *&AsBitmap() {
-		if (!bm) {
-			if (flat) {
-				bm = FromSorted(flat->ids, flat->size).release();
-				Free(flat);
-				flat = nullptr;
-			} else {
-				bm = roaring_bitmap_create();
-			}
-		}
-		return bm;
-	}
-	//! Adds the sorted, distinct ids[0..m) to the set.
-	void AddSorted(const uint32_t *ids, uint32_t m) {
-		if (m == 0) {
-			return;
-		}
-		if (bm) {
-			OrInto(bm, FromSorted(ids, m));
-			return;
-		}
-		flat = FlatSet::Merge(flat, ids, m);
-		if (flat->Dense()) {
-			AsBitmap();
-		}
-	}
-	void Flush() {
-		if (n == 0) {
-			return;
-		}
-		auto buf = Buffer();
-		std::sort(buf, buf + n);
-		const auto m = static_cast<uint32_t>(std::unique(buf, buf + n) - buf);
-		n = 0;
-		AddSorted(buf, m);
-	}
-	void Add(uint32_t id) {
-		if (!heap) {
-			if (n < INLINE) {
-				inline_ids[n++] = id;
-				return;
-			}
-			Grow();
-		} else if (n == cap) {
-			if (cap < Limit()) {
-				Grow();
-			} else {
-				Flush();
-			}
-		}
-		heap[n++] = id;
-	}
-	//! How many ids to buffer before adding them to the set: a quarter of what it holds, within bounds. Each batch
-	//! rewrites what of the set it touches, so batches that grow with the set keep the work linear, while the
-	//! buffer stays smaller than the set.
-	uint32_t Limit() const {
-		const uint64_t quarter = SetSize() / 4;
-		return static_cast<uint32_t>(MinValue<uint64_t>(MaxValue<uint64_t>(quarter, FLUSH_AT), MAX_FLUSH_AT));
-	}
-	void Grow() {
-		uint32_t next = heap ? cap * 2 : 32;
-		auto grown = static_cast<uint32_t *>(Reallocate(heap, next * sizeof(uint32_t)));
-		if (!grown) {
-			throw OutOfMemoryException("rb: could not grow a buffer of %u ids", next);
-		}
-		if (!heap) {
-			std::memcpy(grown, inline_ids, n * sizeof(uint32_t));
-		}
-		heap = grown;
-		cap = next;
-	}
-	//! Adds other's ids and set here. destructive: other may be emptied, and its buffer and set taken.
-	void Combine(IdState &other, bool destructive) {
-		auto obuf = other.Buffer();
-		if (destructive && n == 0 && other.heap) {
-			std::swap(heap, other.heap);
-			std::swap(cap, other.cap);
-			n = other.n;
-			other.n = 0;
-		} else {
-			for (uint32_t k = 0; k < other.n; k++) {
-				Add(obuf[k]);
-			}
-			if (destructive) {
-				other.n = 0;
-			}
-		}
-		if (other.flat) {
-			if (destructive && !bm && !flat) {
-				flat = other.flat;
-				other.flat = nullptr;
-			} else {
-				AddSorted(other.flat->ids, other.flat->size);
-			}
-		}
-		if (other.bm) {
-			if (destructive && !bm && !flat) {
-				bm = other.bm;
-				other.bm = nullptr;
-			} else if (!bm && !flat) {
-				bm = roaring_bitmap_copy(other.bm);
-			} else {
-				roaring_bitmap_or_inplace(AsBitmap(), other.bm);
-			}
-		}
-	}
-	void Destroy() {
-		if (bm) {
-			roaring_bitmap_free(bm);
-		}
-		Free(flat);
-		Free(heap);
-		std::memset(this, 0, sizeof(*this));
-	}
-	//! The ids so far as one bitmap (an empty one if none)
-	roaring_bitmap_t *Finish() {
-		Flush();
-		return AsBitmap();
-	}
-	//! How many distinct ids
-	int64_t Count() {
-		if (!bm && !flat) {
-			// never outgrew the buffer: count it without making a set (leaving each id in it once)
-			auto buf = Buffer();
-			std::sort(buf, buf + n);
-			n = static_cast<uint32_t>(std::unique(buf, buf + n) - buf);
-			return static_cast<int64_t>(n);
-		}
-		Flush();
-		return static_cast<int64_t>(SetSize());
-	}
-};
-
-//===--------------------------------------------------------------------===//
-// One bitmap of ids per key k
-//===--------------------------------------------------------------------===//
-struct KeyedId {
-	int64_t key;
-	uint32_t id;
-	bool operator<(const KeyedId &o) const {
-		return key < o.key || (key == o.key && id < o.id);
-	}
-};
-
-struct KeyedBitmaps {
-	vector<std::pair<int64_t, roaring_bitmap_t *>> items; // sorted by key
-	~KeyedBitmaps() {
-		for (auto &e : items) {
-			if (e.second) {
-				roaring_bitmap_free(e.second);
-			}
-		}
-	}
-	roaring_bitmap_t *&Slot(int64_t key) {
-		auto it = std::lower_bound(items.begin(), items.end(), key,
-		                           [](const std::pair<int64_t, roaring_bitmap_t *> &e, int64_t k) { return e.first < k; });
-		if (it == items.end() || it->first != key) {
-			it = items.insert(it, std::make_pair(key, static_cast<roaring_bitmap_t *>(nullptr)));
-		}
-		return it->second;
-	}
-};
-
-struct PairState {
-	KeyedBitmaps *map;
-	KeyedId *buf;
-	uint32_t n;
-	uint32_t cap;
-
-	void Flush() {
-		if (n == 0) {
-			return;
-		}
-		if (!map) {
-			map = new KeyedBitmaps();
-		}
-		std::sort(buf, buf + n);
-		vector<uint32_t> ids;
-		ids.reserve(n);
-		uint32_t i = 0;
-		while (i < n) {
-			const int64_t key = buf[i].key;
-			ids.clear();
-			for (; i < n && buf[i].key == key; i++) {
-				ids.push_back(buf[i].id);
-			}
-			OrInto(map->Slot(key), FromSorted(ids.data(), ids.size()));
-		}
-		n = 0;
-	}
-	void Add(int64_t key, uint32_t id) {
-		Push(buf, n, cap, KeyedId {key, id});
-		if (n == FLUSH_AT) {
-			Flush();
-		}
-	}
-	void Destroy() {
-		delete map;
-		Free(buf);
-		std::memset(this, 0, sizeof(*this));
-	}
-	int64_t Count() {
-		Flush();
-		int64_t c = 0;
-		if (map) {
-			for (auto &e : map->items) {
-				if (e.second) {
-					c += static_cast<int64_t>(roaring_bitmap_get_cardinality(e.second));
-				}
-			}
-		}
-		return c;
-	}
-};
 
 //===--------------------------------------------------------------------===//
 // Memory: each aggregate charges its bitmaps to an account (see rb_memory.hpp)
@@ -394,6 +65,394 @@ private:
 };
 
 //===--------------------------------------------------------------------===//
+// One set of ids
+//===--------------------------------------------------------------------===//
+
+static constexpr uint32_t FLUSH_AT = 1024;
+
+//! Partition by container, then deduplicate the low halves within each bucket.
+//! The offsets become end positions as we scatter. The original buffer is free
+//! for the compacted ids as soon as all the low halves have been copied.
+static uint32_t Compact(uint32_t *ids, uint32_t n, Charged &charged) {
+	if (n < 16384 || std::is_sorted(ids, ids + n)) {
+		if (n < 16384) {
+			std::sort(ids, ids + n);
+		}
+		return static_cast<uint32_t>(std::unique(ids, ids + n) - ids);
+	}
+	constexpr uint32_t buckets = 1 << 16;
+	std::unique_ptr<void, decltype(&Free)> scratch(
+	    Allocate(buckets * sizeof(uint32_t) + n * sizeof(uint16_t)), Free);
+	if (!scratch) {
+		throw OutOfMemoryException("rb: could not partition %u ids", n);
+	}
+	charged.Sync();
+	auto ends = static_cast<uint32_t *>(scratch.get());
+	auto lows = reinterpret_cast<uint16_t *>(ends + buckets);
+	std::memset(ends, 0, buckets * sizeof(uint32_t));
+	for (uint32_t i = 0; i < n; ++i) {
+		++ends[ids[i] >> 16];
+	}
+	uint32_t offset = 0;
+	for (uint32_t k = 0; k < buckets; ++k) {
+		const auto count = ends[k];
+		ends[k] = offset;
+		offset += count;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		lows[ends[ids[i] >> 16]++] = static_cast<uint16_t>(ids[i]);
+	}
+	uint32_t start = 0, written = 0;
+	for (uint32_t k = 0; k < buckets; ++k) {
+		const auto end = ends[k];
+		if (end == start) {
+			continue;
+		}
+		const uint32_t high = k << 16;
+		if (end - start < 768) {
+			auto first = lows + start;
+			std::sort(first, lows + end);
+			auto last = std::unique(first, lows + end);
+			while (first != last) {
+				ids[written++] = high | *first++;
+			}
+		} else {
+			uint64_t bits[1024] {};
+			for (uint32_t i = start; i < end; ++i) {
+				bits[lows[i] >> 6] |= uint64_t(1) << (lows[i] & 63);
+			}
+			for (uint32_t i = 0; i < 1024; ++i) {
+				for (auto word = bits[i]; word; word &= word - 1) {
+					ids[written++] = high | (i << 6) | __builtin_ctzll(word);
+				}
+			}
+		}
+		start = end;
+	}
+	return written;
+}
+
+//! Build each container once, with room for exactly its distinct ids.
+static Bitmap MakeBitmap(const uint32_t *ids, uint32_t n) {
+	using namespace roaring::internal;
+	uint32_t keys = n ? 1 : 0;
+	for (uint32_t i = 1; i < n; ++i) {
+		keys += (ids[i] >> 16) != (ids[i - 1] >> 16);
+	}
+	Bitmap result(roaring_bitmap_create_with_capacity(keys));
+	if (!result) {
+		throw OutOfMemoryException("rb: could not create a bitmap");
+	}
+	for (uint32_t i = 0; i < n;) {
+		const auto key = ids[i] >> 16;
+		uint32_t end = i + 1;
+		while (end < n && ids[end] >> 16 == key) {
+			++end;
+		}
+		if (end - i <= DEFAULT_MAX_SIZE) {
+			auto array = array_container_create_given_capacity(end - i);
+			if (!array) {
+				throw OutOfMemoryException("rb: could not allocate an array container");
+			}
+			array->cardinality = end - i;
+			for (uint32_t j = i; j < end; ++j) {
+				array->array[j - i] = static_cast<uint16_t>(ids[j]);
+			}
+			ra_append(&result->high_low_container, key, array, ARRAY_CONTAINER_TYPE);
+		} else {
+			auto bits = bitset_container_create();
+			if (!bits) {
+				throw OutOfMemoryException("rb: could not allocate a bitset container");
+			}
+			bits->cardinality = end - i;
+			for (uint32_t j = i; j < end; ++j) {
+				const auto low = static_cast<uint16_t>(ids[j]);
+				bits->words[low >> 6] |= uint64_t(1) << (low & 63);
+			}
+			ra_append(&result->high_low_container, key, bits, BITSET_CONTAINER_TYPE);
+		}
+		i = end;
+	}
+	return result;
+}
+
+struct IdState {
+	static constexpr uint32_t INLINE = 4;
+
+	roaring_bitmap_t *bm;
+	uint32_t *heap;
+	uint32_t n;
+	uint32_t cap;
+	uint32_t inline_ids[INLINE];
+
+	uint32_t *Buffer() {
+		return heap ? heap : inline_ids;
+	}
+	bool Empty() const {
+		return !bm && !n;
+	}
+	uint32_t Capacity() const {
+		return heap ? cap : INLINE;
+	}
+	void Flush() {
+		if (n) {
+			roaring_bitmap_add_many(bm, n, Buffer());
+			n = 0;
+		}
+	}
+	void Promote(Charged &charged) {
+		bm = MakeBitmap(Buffer(), n).release();
+		n = 0;
+		// The bitmap replaces the sparse set. Keep only small batch buffers.
+		if (cap > FLUSH_AT) {
+			charged.Sync();
+			Free(heap);
+			heap = nullptr;
+			cap = 0;
+		}
+	}
+	void MakeRoom(Charged &charged) {
+		if (bm) {
+			Flush();
+			return;
+		}
+		if (n >= FLUSH_AT) {
+			n = Compact(heap, n, charged);
+			// Even a full uint32 domain fits in 65,536 containers, so
+			// promote by the time we have 2^21 distinct ids.
+			if (n >= FLUSH_AT && n >= 32 * ((heap[n - 1] >> 16) - (heap[0] >> 16) + 1)) {
+				Promote(charged);
+				return;
+			}
+			if (n <= cap - cap / 4) {
+				return;
+			}
+		}
+		const uint32_t next = heap ? cap * 2 : 16;
+		auto grown = static_cast<uint32_t *>(Reallocate(heap, next * sizeof(uint32_t)));
+		if (!grown) {
+			throw OutOfMemoryException("rb: could not grow a buffer of %u ids", next);
+		}
+		if (!heap) {
+			std::memcpy(grown, inline_ids, n * sizeof(uint32_t));
+		}
+		heap = grown;
+		cap = next;
+	}
+	void Add(uint32_t id, Charged &charged) {
+		if (n == Capacity()) {
+			MakeRoom(charged);
+		}
+		Buffer()[n++] = id;
+	}
+	void AddBatch(const uint32_t *ids, idx_t count, Charged &charged) {
+		while (count) {
+			if (bm) {
+				roaring_bitmap_add_many(bm, count, ids);
+				return;
+			}
+			if (n == Capacity()) {
+				MakeRoom(charged);
+				continue;
+			}
+			const auto take = MinValue<idx_t>(Capacity() - n, count);
+			std::memcpy(Buffer() + n, ids, take * sizeof(uint32_t));
+			n += take;
+			ids += take;
+			count -= take;
+		}
+	}
+	void Combine(IdState &other, bool destructive, Charged &charged) {
+		if (this == &other) {
+			return;
+		}
+		if (destructive && !bm && (other.bm || other.n > n)) {
+			std::swap(*this, other);
+		}
+		if (other.bm) {
+			if (bm) {
+				roaring_bitmap_or_inplace(bm, other.bm);
+			} else {
+				bm = roaring_bitmap_copy(other.bm);
+			}
+		}
+		AddBatch(other.Buffer(), other.n, charged);
+		if (destructive) {
+			other.Destroy();
+		}
+	}
+	void Destroy() {
+		if (bm) {
+			roaring_bitmap_free(bm);
+		}
+		Free(heap);
+		*this = {};
+	}
+	roaring_bitmap_t *Finish(Charged &charged) {
+		if (bm) {
+			Flush();
+		} else {
+			n = Compact(Buffer(), n, charged);
+			Promote(charged);
+		}
+		return bm;
+	}
+	int64_t Count(Charged &charged) {
+		if (bm) {
+			Flush();
+			return static_cast<int64_t>(roaring_bitmap_get_cardinality(bm));
+		}
+		n = Compact(Buffer(), n, charged);
+		return n;
+	}
+};
+
+//! A lazy union can have unknown bitset cardinalities. Repair once before
+//! reading or serializing the result, even if the group spans many chunks.
+struct OrState {
+	roaring_bitmap_t *bm;
+	bool lazy;
+
+	void Add(const string_t &blob, Account *account) {
+		if (bm && account && bm->high_low_container.size && bm->high_low_container.typecodes[0] == BITSET_CONTAINER_TYPE) {
+			PortableView view(blob);
+			if (view.OrIntoBitsets(*bm)) {
+				ViewCharge charge(*account, view.decoded_size);
+				account->Sync();
+				lazy = true;
+				return;
+			}
+		}
+		auto input = ReadBitmap(blob);
+		if (account) {
+			account->Sync();
+		}
+		if (!bm) {
+			bm = input.release();
+		} else {
+			roaring_bitmap_lazy_or_inplace(bm, input.get(), false);
+			lazy = true;
+		}
+	}
+	void Repair() {
+		if (lazy) {
+			roaring_bitmap_repair_after_lazy(bm);
+			lazy = false;
+		}
+	}
+	void Combine(OrState &other, bool destructive, Charged &) {
+		if (this == &other || !other.bm) {
+			return;
+		}
+		if (destructive && !bm) {
+			std::swap(*this, other);
+			return;
+		}
+		other.Repair();
+		if (!bm) {
+			bm = roaring_bitmap_copy(other.bm);
+		} else {
+			roaring_bitmap_lazy_or_inplace(bm, other.bm, false);
+			lazy = true;
+		}
+	}
+	roaring_bitmap_t *Finish(Charged &) {
+		Repair();
+		if (!bm) {
+			bm = roaring_bitmap_create();
+		}
+		return bm;
+	}
+	void Destroy() {
+		if (bm) {
+			roaring_bitmap_free(bm);
+		}
+		*this = {};
+	}
+};
+
+//===--------------------------------------------------------------------===//
+// One set of ids per key. The open-addressed table stores small sets inline.
+//===--------------------------------------------------------------------===//
+struct PairState {
+	struct Slot {
+		int64_t key;
+		IdState ids;
+	};
+	Slot *slots;
+	idx_t size;
+	idx_t capacity;
+
+	static Slot &Find(Slot *table, idx_t cap, int64_t key) {
+		auto i = Hash(key) & (cap - 1);
+		while (!table[i].ids.Empty() && table[i].key != key) {
+			i = (i + 1) & (cap - 1);
+		}
+		return table[i];
+	}
+	void Grow() {
+		const auto next = capacity ? capacity * 2 : 4;
+		auto memory = Allocate(next * sizeof(Slot));
+		if (!memory) {
+			throw OutOfMemoryException("rb: could not grow the pair table");
+		}
+		auto table = new (memory) Slot[next] {};
+		for (idx_t i = 0; i < capacity; ++i) {
+			if (!slots[i].ids.Empty()) {
+				Find(table, next, slots[i].key) = slots[i];
+			}
+		}
+		Free(slots);
+		slots = table;
+		capacity = next;
+	}
+	IdState &Get(int64_t key) {
+		if (!capacity || size * 4 >= capacity * 3) {
+			Grow();
+		}
+		auto &slot = Find(slots, capacity, key);
+		if (slot.ids.Empty()) {
+			slot.key = key;
+			++size;
+		}
+		return slot.ids;
+	}
+	void Combine(PairState &other, bool destructive, Charged &charged) {
+		if (this == &other) {
+			return;
+		}
+		if (destructive && size < other.size) {
+			std::swap(*this, other);
+		}
+		for (idx_t i = 0; i < other.capacity; ++i) {
+			auto &slot = other.slots[i];
+			if (!slot.ids.Empty()) {
+				Get(slot.key).Combine(slot.ids, destructive, charged);
+			}
+		}
+		if (destructive) {
+			other.Destroy();
+		}
+	}
+	int64_t Count(Charged &charged) {
+		int64_t result = 0;
+		for (idx_t i = 0; i < capacity; ++i) {
+			if (!slots[i].ids.Empty()) {
+				result += slots[i].ids.Count(charged);
+			}
+		}
+		return result;
+	}
+	void Destroy() {
+		for (idx_t i = 0; i < capacity; ++i) {
+			slots[i].ids.Destroy();
+		}
+		Free(slots);
+		*this = {};
+	}
+};
+
+//===--------------------------------------------------------------------===//
 // Callbacks
 //===--------------------------------------------------------------------===//
 template <class STATE>
@@ -416,21 +475,36 @@ static void StateDestroy(Vector &states, AggregateInputData &, idx_t count) {
 
 static void IdUpdate(Vector inputs[], AggregateInputData &aggr, idx_t, Vector &states, idx_t count) {
 	Charged charged(aggr);
-	UnifiedVectorFormat idata, sdata;
-	inputs[0].ToUnifiedFormat(count, idata);
-	states.ToUnifiedFormat(count, sdata);
-	auto ids = UnifiedVectorFormat::GetData<uint32_t>(idata);
-	auto sts = UnifiedVectorFormat::GetData<IdState *>(sdata);
-	for (idx_t i = 0; i < count; i++) {
-		auto ii = idata.sel->get_index(i);
-		if (idata.validity.RowIsValid(ii)) {
-			sts[sdata.sel->get_index(i)]->Add(ids[ii]);
+	if (inputs[0].GetVectorType() == VectorType::FLAT_VECTOR && FlatVector::Validity(inputs[0]).AllValid() &&
+	    states.GetVectorType() == VectorType::FLAT_VECTOR) {
+		auto ids = FlatVector::GetData<uint32_t>(inputs[0]);
+		auto groups = FlatVector::GetData<IdState *>(states);
+		for (idx_t i = 0; i < count; ++i) {
+			groups[i]->Add(ids[i], charged);
+		}
+	} else {
+		UnifiedVectorFormat idata, sdata;
+		inputs[0].ToUnifiedFormat(count, idata);
+		states.ToUnifiedFormat(count, sdata);
+		auto ids = UnifiedVectorFormat::GetData<uint32_t>(idata);
+		auto sts = UnifiedVectorFormat::GetData<IdState *>(sdata);
+		for (idx_t i = 0; i < count; i++) {
+			auto ii = idata.sel->get_index(i);
+			if (idata.validity.RowIsValid(ii)) {
+				sts[sdata.sel->get_index(i)]->Add(ids[ii], charged);
+			}
 		}
 	}
 	charged.Sync();
 }
 
 static void IdSimpleUpdate(Vector inputs[], AggregateInputData &aggr, idx_t n, data_ptr_t state, idx_t count) {
+	if (inputs[0].GetVectorType() == VectorType::FLAT_VECTOR && FlatVector::Validity(inputs[0]).AllValid()) {
+		Charged charged(aggr);
+		reinterpret_cast<IdState *>(state)->AddBatch(FlatVector::GetData<uint32_t>(inputs[0]), count, charged);
+		charged.Sync();
+		return;
+	}
 	Vector states(Value::POINTER(CastPointerToValue(state)));
 	IdUpdate(inputs, aggr, n, states, count);
 }
@@ -441,11 +515,12 @@ static void OrUpdate(Vector inputs[], AggregateInputData &aggr, idx_t, Vector &s
 	inputs[0].ToUnifiedFormat(count, idata);
 	states.ToUnifiedFormat(count, sdata);
 	auto blobs = UnifiedVectorFormat::GetData<string_t>(idata);
-	auto sts = UnifiedVectorFormat::GetData<IdState *>(sdata);
+	auto sts = UnifiedVectorFormat::GetData<OrState *>(sdata);
+	auto account = AccountOf(aggr);
 	for (idx_t i = 0; i < count; i++) {
 		auto ii = idata.sel->get_index(i);
 		if (idata.validity.RowIsValid(ii)) {
-			OrInto(sts[sdata.sel->get_index(i)]->AsBitmap(), ReadBitmap(blobs[ii]));
+			sts[sdata.sel->get_index(i)]->Add(blobs[ii], account);
 		}
 	}
 	charged.Sync();
@@ -456,15 +531,26 @@ static void OrSimpleUpdate(Vector inputs[], AggregateInputData &aggr, idx_t n, d
 	OrUpdate(inputs, aggr, n, states, count);
 }
 
-// DuckDB's hash aggregate abandons partial states and combines them later when more than two threads run, so most
-// combines are of states that never filled their buffer: those pass their ids on rather than building a bitmap.
-static void IdCombine(Vector &source, Vector &target, AggregateInputData &aggr, idx_t count) {
+template <class STATE>
+static void Combine(Vector &source, Vector &target, AggregateInputData &aggr, idx_t count) {
 	Charged charged(aggr);
-	auto src = FlatVector::GetData<IdState *>(source);
-	auto tgt = FlatVector::GetData<IdState *>(target);
 	const bool destructive = aggr.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
-	for (idx_t i = 0; i < count; i++) {
-		tgt[i]->Combine(*src[i], destructive);
+	if (source.GetVectorType() == VectorType::FLAT_VECTOR && target.GetVectorType() == VectorType::FLAT_VECTOR) {
+		auto src = FlatVector::GetData<STATE *>(source);
+		auto tgt = FlatVector::GetData<STATE *>(target);
+		for (idx_t i = 0; i < count; ++i) {
+			tgt[i]->Combine(*src[i], destructive, charged);
+		}
+	} else {
+		UnifiedVectorFormat sdata, tdata;
+		source.ToUnifiedFormat(count, sdata);
+		target.ToUnifiedFormat(count, tdata);
+		auto src = UnifiedVectorFormat::GetData<STATE *>(sdata);
+		auto tgt = UnifiedVectorFormat::GetData<STATE *>(tdata);
+		for (idx_t i = 0; i < count; ++i) {
+			// A selection can reference a source state more than once.
+			tgt[tdata.sel->get_index(i)]->Combine(*src[sdata.sel->get_index(i)], false, charged);
+		}
 	}
 	charged.Sync();
 }
@@ -497,9 +583,9 @@ static void PairUpdate(Vector inputs[], AggregateInputData &aggr, idx_t, Vector 
 		}
 		auto &st = *sts[sdata.sel->get_index(i)];
 		if constexpr (ID_FIRST) {
-			st.Add(KeyValue(bs[bi]), static_cast<uint32_t>(as[ai]));
+			st.Get(KeyValue(bs[bi])).Add(static_cast<uint32_t>(as[ai]), charged);
 		} else {
-			st.Add(KeyValue(as[ai]), static_cast<uint32_t>(bs[bi]));
+			st.Get(KeyValue(as[ai])).Add(static_cast<uint32_t>(bs[bi]), charged);
 		}
 	}
 	charged.Sync();
@@ -509,49 +595,6 @@ template <class HI, class LO, bool ID_FIRST>
 static void PairSimpleUpdate(Vector inputs[], AggregateInputData &aggr, idx_t n, data_ptr_t state, idx_t count) {
 	Vector states(Value::POINTER(CastPointerToValue(state)));
 	PairUpdate<HI, LO, ID_FIRST>(inputs, aggr, n, states, count);
-}
-
-static void PairCombine(Vector &source, Vector &target, AggregateInputData &aggr, idx_t count) {
-	Charged charged(aggr);
-	auto src = FlatVector::GetData<PairState *>(source);
-	auto tgt = FlatVector::GetData<PairState *>(target);
-	const bool destructive = aggr.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
-	for (idx_t i = 0; i < count; i++) {
-		auto &s = *src[i];
-		auto &t = *tgt[i];
-		for (uint32_t k = 0; k < s.n; k++) {
-			t.Add(s.buf[k].key, s.buf[k].id);
-		}
-		if (destructive) {
-			s.n = 0;
-		}
-		if (!s.map) {
-			continue;
-		}
-		if (!t.map && destructive) {
-			t.map = s.map;
-			s.map = nullptr;
-			continue;
-		}
-		if (!t.map) {
-			t.map = new KeyedBitmaps();
-		}
-		for (auto &e : s.map->items) {
-			if (!e.second) {
-				continue;
-			}
-			auto &slot = t.map->Slot(e.first);
-			if (destructive) {
-				OrInto(slot, Bitmap(e.second));
-				e.second = nullptr;
-			} else if (!slot) {
-				slot = roaring_bitmap_copy(e.second);
-			} else {
-				roaring_bitmap_or_inplace(slot, e.second);
-			}
-		}
-	}
-	charged.Sync();
 }
 
 // Finalize: DuckDB passes a constant state vector for an ungrouped aggregate, a flat one otherwise.
@@ -572,21 +615,22 @@ static void FinalizeEach(Vector &states, Vector &result, idx_t count, idx_t offs
 
 static void IdFinalizeCount(Vector &states, AggregateInputData &aggr, Vector &result, idx_t count, idx_t offset) {
 	Charged charged(aggr);
-	FinalizeEach<IdState, int64_t>(states, result, count, offset, [](IdState &st, Vector &) { return st.Count(); });
+	FinalizeEach<IdState, int64_t>(states, result, count, offset, [&](IdState &st, Vector &) { return st.Count(charged); });
 	charged.Sync();
 }
 
+template <class STATE>
 static void IdFinalizeBlob(Vector &states, AggregateInputData &aggr, Vector &result, idx_t count, idx_t offset) {
 	Charged charged(aggr);
-	FinalizeEach<IdState, string_t>(states, result, count, offset,
-	                                [](IdState &st, Vector &res) { return WriteBitmap(res, st.Finish()); });
+	FinalizeEach<STATE, string_t>(states, result, count, offset,
+	                                [&](STATE &st, Vector &res) { return WriteBitmap(res, st.Finish(charged)); });
 	charged.Sync();
 }
 
 static void PairFinalizeCount(Vector &states, AggregateInputData &aggr, Vector &result, idx_t count, idx_t offset) {
 	Charged charged(aggr);
 	FinalizeEach<PairState, int64_t>(states, result, count, offset,
-	                                 [](PairState &st, Vector &) { return st.Count(); });
+	                                 [&](PairState &st, Vector &) { return st.Count(charged); });
 	charged.Sync();
 }
 
@@ -599,19 +643,20 @@ static AggregateFunction Unordered(AggregateFunction f) {
 	return f;
 }
 
+template <class STATE = IdState>
 static AggregateFunction IdAggregate(const LogicalType &input, const LogicalType &ret, aggregate_update_t update,
                                      aggregate_simple_update_t simple, aggregate_finalize_t finalize) {
 	// SPECIAL_HANDLING: NULL inputs reach the update, which skips them; an empty group still finalizes
-	return Unordered(AggregateFunction({input}, ret, StateSize<IdState>, StateInit<IdState>, update, IdCombine,
+	return Unordered(AggregateFunction({input}, ret, StateSize<STATE>, StateInit<STATE>, update, Combine<STATE>,
 	                                   finalize, FunctionNullHandling::SPECIAL_HANDLING, simple, RbBind,
-	                                   StateDestroy<IdState>));
+	                                   StateDestroy<STATE>));
 }
 
 template <class K>
 static void AddPairOverloads(AggregateFunctionSet &set, const LogicalType &key) {
 	auto id = LogicalType::UINTEGER;
 	set.AddFunction(Unordered(AggregateFunction({id, key}, LogicalType::BIGINT, StateSize<PairState>,
-	                                            StateInit<PairState>, PairUpdate<uint32_t, K, true>, PairCombine,
+	                                            StateInit<PairState>, PairUpdate<uint32_t, K, true>, Combine<PairState>,
 	                                            PairFinalizeCount, FunctionNullHandling::SPECIAL_HANDLING,
 	                                            PairSimpleUpdate<uint32_t, K, true>, RbBind,
 	                                            StateDestroy<PairState>)));
@@ -619,7 +664,7 @@ static void AddPairOverloads(AggregateFunctionSet &set, const LogicalType &key) 
 		return; // (UINTEGER, UINTEGER): the first is the id
 	}
 	set.AddFunction(Unordered(AggregateFunction({key, id}, LogicalType::BIGINT, StateSize<PairState>,
-	                                            StateInit<PairState>, PairUpdate<K, uint32_t, false>, PairCombine,
+	                                            StateInit<PairState>, PairUpdate<K, uint32_t, false>, Combine<PairState>,
 	                                            PairFinalizeCount, FunctionNullHandling::SPECIAL_HANDLING,
 	                                            PairSimpleUpdate<K, uint32_t, false>, RbBind,
 	                                            StateDestroy<PairState>)));
@@ -627,11 +672,13 @@ static void AddPairOverloads(AggregateFunctionSet &set, const LogicalType &key) 
 
 void RegisterAggregates(ExtensionLoader &loader) {
 	AggregateFunctionSet agg("rb_agg");
-	agg.AddFunction(IdAggregate(LogicalType::UINTEGER, LogicalType::BLOB, IdUpdate, IdSimpleUpdate, IdFinalizeBlob));
+	agg.AddFunction(
+	    IdAggregate(LogicalType::UINTEGER, LogicalType::BLOB, IdUpdate, IdSimpleUpdate, IdFinalizeBlob<IdState>));
 	loader.RegisterFunction(agg);
 
 	AggregateFunctionSet oragg("rb_or_agg");
-	oragg.AddFunction(IdAggregate(LogicalType::BLOB, LogicalType::BLOB, OrUpdate, OrSimpleUpdate, IdFinalizeBlob));
+	oragg.AddFunction(IdAggregate<OrState>(LogicalType::BLOB, LogicalType::BLOB, OrUpdate, OrSimpleUpdate,
+	                                      IdFinalizeBlob<OrState>));
 	loader.RegisterFunction(oragg);
 
 	AggregateFunctionSet count("rb_count_distinct");
