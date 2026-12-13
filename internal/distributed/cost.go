@@ -1041,11 +1041,25 @@ func union(sets map[string]columnSet, k string, cols columnSet) columnSet {
 	return out
 }
 
-// bytes estimates what reading the columns s of t takes: t's size times
-// the columns' share of its columns, weighed by their types (typeBytes).
+// bytes uses compressed column sizes when the files report all of them.
+// Otherwise estimate the share of the table by column types (typeBytes).
 func (s columnSet) bytes(t *Table) int64 {
 	if s == nil {
 		return t.Bytes
+	}
+	if len(s) > 0 && len(t.ColumnBytes) > 0 {
+		var sum int64
+		for name := range s {
+			n := t.ColumnBytes[name]
+			if n <= 0 || n > math.MaxInt64-sum {
+				sum = 0
+				break
+			}
+			sum += n
+		}
+		if sum > 0 {
+			return sum
+		}
 	}
 	var all, some float64
 	for _, c := range t.Columns {
