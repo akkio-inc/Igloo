@@ -1524,6 +1524,95 @@ func TestCostConcurrentObserveRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestPeakCreditsNewGrowth(t *testing.T) {
+	const gib = 1 << 30
+	c := NewController(16 * gib)
+	large, _, _ := c.Admit(t.Context(), Limits{Memory: 12 * gib})
+	c.sample(4 * gib)
+	next, _, _ := c.Admit(t.Context(), Limits{Sample: true})
+	c.sample(10 * gib)
+	if peak, sampled := next(); !sampled || peak != 6*gib {
+		t.Errorf("new query credited %d bytes, want the 6 GiB rise", peak)
+	}
+	// The departing query's share is gone even if the total barely changes.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	third, _, err := c.Admit(ctx, Limits{Memory: gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.sample(9 * gib)
+	if peak, sampled := third(); !sampled || peak != 5*gib {
+		t.Errorf("replacement credited %d bytes, want 5 GiB", peak)
+	}
+	if peak, sampled := large(); !sampled || peak != 4*gib {
+		t.Errorf("original query credited %d bytes, want 4 GiB", peak)
+	}
+}
+
+func TestUnfinishedWatermarkDecays(t *testing.T) {
+	const gib = 1 << 30
+	c := NewController(16 * gib)
+	c.EstimateFromHistory(1)
+	c.ObserveUnfinished("report", 12*gib)
+	c.ObserveUnfinished("empty", 12*gib)
+	c.Observe("empty", 0)
+	if got := c.Estimate("empty"); got != 9*gib {
+		t.Errorf("a zero allocation removed the reservation: %d", got)
+	}
+	c.Observe("report", 1<<20)
+	if got := c.Estimate("report"); got != 9*gib {
+		t.Errorf("reserved %d bytes after a tiny run, want 9 GiB", got)
+	}
+	if _, ok := c.Completed("report"); ok {
+		t.Error("a failed run's high-water mark was counted as a completed run")
+	}
+	if got, seen := c.Reserve("other", "report"); !seen || got != 9*gib {
+		t.Errorf("new literal reserved %d bytes, want 9 GiB", got)
+	}
+	for range 12 {
+		c.Observe("report", 1<<20)
+	}
+	if got := c.Estimate("report"); got != 0 {
+		t.Errorf("reserved %d bytes after repeated small completions", got)
+	}
+}
+
+func TestHistoryAtCapacity(t *testing.T) {
+	c := NewController(16 << 30)
+	for i := range maxFootprints {
+		c.Observe(string(rune(0x10000+i)), 1<<30)
+	}
+	c.ObserveUnfinished(string(rune(0x10000)), 12<<30)
+	if len(c.history.held) != maxFootprints {
+		t.Fatal("updating a known statement evicted other histories")
+	}
+	c.Observe("new", 2<<30)
+	if len(c.history.held) != maxFootprints || len(c.history.onWorkers) != maxFootprints {
+		t.Fatal("an insertion at capacity did not replace just one key")
+	}
+	if got, ok := c.Footprint("new"); !ok || got != 2<<30 {
+		t.Fatalf("new history: %d, seen %v", got, ok)
+	}
+}
+
+func TestCostIgnoresIsolatedOutliers(t *testing.T) {
+	c := NewController(16 << 30)
+	c.WeighCosts(4, LightCPU)
+	for range costRuns - 1 {
+		c.ObserveCost("report", 40*time.Second)
+		c.ObserveCost("tile", 40*time.Millisecond)
+	}
+	c.ObserveCost("report", time.Millisecond)
+	c.ObserveCost("tile", time.Minute)
+	if got := c.Expect("report"); got != 10*time.Second || c.Light("report") {
+		t.Errorf("report expected %s, light %v", got, c.Light("report"))
+	}
+	if got, light := c.Cost("new", "tile"); got != 10*time.Millisecond || !light {
+		t.Errorf("tile expected %s, light %v", got, light)
+	}
+}
+
 func TestParseTimeoutOverflow(t *testing.T) {
 	for _, ok := range []struct {
 		in   string

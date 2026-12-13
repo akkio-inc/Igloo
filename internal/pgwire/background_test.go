@@ -533,6 +533,55 @@ func TestHeavyHistory(t *testing.T) {
 	}
 }
 
+func TestBackgroundProbesOnlyWhenIdle(t *testing.T) {
+	h := newHeavyHistory()
+	h.observe("report", heavyAtOnce*h.cpu, false)
+	s := &Server{heavy: h, sessions: newRegistry()}
+	report := &session{wl: workloadState{shape: "report"}}
+	check := func(wantBackground bool) {
+		t.Helper()
+		preview, _ := s.placeRead(report, false)
+		background, mayMove := s.placeRead(report, true)
+		if preview != wantBackground || background != wantBackground || mayMove == wantBackground {
+			t.Fatalf("preview %v, background %v, may move %v, want background %v", preview, background, mayMove, wantBackground)
+		}
+	}
+	for range heavyProbeEvery - 1 {
+		check(true)
+	}
+	// The next idle run is due for a probe. A burst of new dashboard
+	// queries must neither see the probe nor consume it.
+	s.sessions.byPID[1] = &session{statement: "tile", started: time.Now()}
+	for range 2 * heavyProbeEvery {
+		check(true)
+	}
+	delete(s.sessions.byPID, 1)
+	check(false)
+	check(true)
+}
+
+func TestBackgroundAllHeavyBatch(t *testing.T) {
+	h := newHeavyHistory()
+	h.observe("report", heavyAtOnce*h.cpu, false)
+	s := &Server{heavy: h, sessions: newRegistry()}
+	report := &session{wl: workloadState{shape: "report"}}
+	other := &session{statement: "report", runShape: "report", started: time.Now()}
+	s.sessions.byPID[1] = other
+	for _, apart := range []bool{false, true} {
+		other.inBackground = apart
+		for range heavyProbeEvery {
+			if bg, _ := s.placeRead(report, true); bg {
+				t.Fatalf("sent another report to the background with only a report beside it (background %v)", apart)
+			}
+		}
+	}
+	// A new interactive request changes the choice before execution.
+	s.sessions.byPID[2] = &session{statement: "tile", started: time.Now()}
+	if bg, move := s.placeRead(report, true); !bg || move {
+		t.Errorf("beside a tile: background %v, may move %v", bg, move)
+	}
+}
+
 // TestMostOfSize checks when what runs beside a heavy statement gives it nothing
 // to give way to: most of it known to take as much as makes a statement heavy at
 // the least, or running long enough to have used that much.
