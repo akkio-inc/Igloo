@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -438,5 +439,27 @@ func TestWriteRequiresRowTotal(t *testing.T) {
 	conn := &worker{addr: h.lns[0].Addr().String()}
 	if _, err := h.co.fetchTask(t.Context(), conn, []byte("{}"), "", nil); err == nil {
 		t.Fatal("accepted an incomplete write as an empty result")
+	}
+}
+
+// TestRowWidthOfFilteredFill: a filter by a value leaves a row as wide as it
+// was, whatever share of the rows the plan and the stages each take it to keep.
+func TestRowWidthOfFilteredFill(t *testing.T) {
+	src := &Table{Schema: "s", Name: "src", Rows: 1e6, Bytes: 4e8, Columns: []Column{
+		{Name: "id", Type: "BIGINT"}, {Name: "g", Type: "BIGINT"}, {Name: "x", Type: "BIGINT"}, {Name: "y", Type: "BIGINT"}}}
+	st := planStats{tables: []*Table{src}, distinct: map[string]float64{"g": 5}}
+	width := func(extra ...any) float64 {
+		p, err := planOf(planJSON(t, op("ICEBERG_SCAN", nil, append([]any{
+			"Projections", []string{"id", "g", "x"}, "Estimated Cardinality", "200000"}, extra...)...)), st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The stages take the filter to keep a hundredth of the rows.
+		x := features{bytes: 3e6, rows: 1e6 * filterSelectivity, fill: true, planned: true, planBytes: p.bytes, planWidth: p.width}
+		return x.rowBytes()
+	}
+	all, some := width(), width("Filters", "g=1")
+	if want := 300 / rowFileShare; math.Abs(all-want) > 1 || math.Abs(some-want) > 1 {
+		t.Errorf("rows of %.0f bytes, and of %.0f where a filter keeps some, want %.0f of both", all, some, want)
 	}
 }

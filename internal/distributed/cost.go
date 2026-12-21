@@ -328,6 +328,9 @@ type features struct {
 	// rows DuckDB's plan says its result has, and writeParts the partitions
 	// of the table it fills (see fillPartitions), zero for none or not known.
 	fillWidth, planRows, writeParts float64
+	// planWidth is the bytes of files a row its scans read takes, by the
+	// plan (see planEstimate.width).
+	planWidth float64
 	// planFields are the fields of its result's rows, which a read sends
 	// the client (see clientFieldRate), and planSorted what its largest
 	// sort or window holds, by the plan (see riskyShare); planJoins the
@@ -456,14 +459,18 @@ const (
 // fillWidth): what its scans read says nothing of what an expression makes of a
 // row, as repeat() does. It is 0 where neither is known.
 func (x features) rowBytes() float64 {
-	if x.rows <= 0 {
-		return x.fillWidth
+	// The plan's bytes only over the plan's rows, and the stages' over the
+	// stages': each allows for a filter its own way, and a fill of the rows of
+	// one group, its bytes by the plan over its rows by its stages, was taken
+	// for rows many times as wide as they were and kept off the workers. The
+	// lesser of the two: a stage's fragment may read a view's every column.
+	width := x.planWidth
+	if x.rows > 0 {
+		if by := float64(x.bytes) / x.rows; width <= 0 || by < width {
+			width = by
+		}
 	}
-	read := float64(x.bytes)
-	if x.planBytes > 0 {
-		read = float64(x.planBytes)
-	}
-	return max(read/x.rows/rowFileShare, x.fillWidth)
+	return max(width/rowFileShare, x.fillWidth)
 }
 
 // writeFits reports whether a worker's task of f holds a fill's rows as it

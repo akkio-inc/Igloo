@@ -470,6 +470,9 @@ type planEstimate struct {
 	parts []heldPart
 	bytes int64
 	work  float64
+	// width is the bytes of files a row its scans read takes, zero where not
+	// known: bytes over the rows of the same tables, filters allowed for alike.
+	width float64
 	// keeps is the share of the rows its scans read that its result has,
 	// up to maxKeeps: about 1 for a copy, next to nothing for an
 	// aggregate's few groups.
@@ -590,8 +593,8 @@ func planOf(plan string, st planStats) (planEstimate, error) {
 	if w.scanHeld > 0 {
 		w.parts = append(w.parts, heldPart{op: "SCAN", bytes: w.scanHeld, scratch: w.scanScratch})
 	}
-	cold, decoded := w.readBytes()
-	out := planEstimate{parts: w.parts, bytes: cold, fields: result * float64(max(columns, 1)), rows: result}
+	cold, decoded, width := w.readBytes()
+	out := planEstimate{parts: w.parts, bytes: cold, width: width, fields: result * float64(max(columns, 1)), rows: result}
 	var joins, all, scratch float64
 	largest := w.scanHeld
 	for _, p := range w.parts {
@@ -711,8 +714,10 @@ type scanRead struct {
 // readBytes counts a table's columns once across its scans. A value
 // predicate can skip row groups. Other filters still need the cold read
 // but can avoid decoding some pages from cache. Interpolate between the
-// full column and the surviving rows for that part of the work.
-func (w *setWalker) readBytes() (cold int64, decoded float64) {
+// full column and the surviving rows for that part of the work. width is
+// the cold bytes a row of those tables takes, zero where a table's rows are
+// not known.
+func (w *setWalker) readBytes() (cold int64, decoded, width float64) {
 	type read struct {
 		cols          columnSet
 		cold, decoded float64
@@ -737,14 +742,20 @@ func (w *setWalker) readBytes() (cold int64, decoded float64) {
 		r.cold = max(r.cold, fetch)
 		r.decoded = max(r.decoded, decode)
 	}
-	var total float64
+	var total, rows float64
+	counted := true
 	for _, t := range order {
 		r := reads[t]
 		b := float64(r.cols.bytes(t))
 		total += b * r.cold
 		decoded += b * r.decoded
+		rows += float64(max(t.Rows, 0)) * r.cold
+		counted = counted && t.Rows > 0
 	}
-	return int64(bounded(total, 0, 1<<62)), decoded
+	if counted && rows > 0 {
+		width = total / rows
+	}
+	return int64(bounded(total, 0, 1<<62)), decoded, width
 }
 
 // What a row costs DuckDB's operators, in seconds of a thread, fitted to the
