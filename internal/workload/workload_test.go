@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/akkio-inc/igloo/internal/auth"
@@ -118,45 +119,48 @@ func TestResolve(t *testing.T) {
 }
 
 func TestControllerLimitsSlots(t *testing.T) {
-	c := NewController(0)
-	l := Limits{Slots: Slots{Key: "role analysts", Max: 2}}
-	ctx := context.Background()
-	r1, _, err := c.Admit(ctx, l)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r2, _, _ := c.Admit(ctx, l)
-
-	// A third waits until one of the two ends.
-	started := make(chan time.Duration)
-	go func() {
-		r3, waited, err := c.Admit(ctx, l)
+	synctest.Test(t, func(t *testing.T) {
+		c := NewController(0)
+		l := Limits{Slots: Slots{Key: "role analysts", Max: 2}}
+		ctx := context.Background()
+		r1, _, err := c.Admit(ctx, l)
 		if err != nil {
-			t.Error(err)
+			t.Fatal(err)
 		}
-		started <- waited
-		r3()
-	}()
-	select {
-	case <-started:
-		t.Fatal("a third statement started while two ran")
-	case <-time.After(50 * time.Millisecond):
-	}
-	// Other limits are not held up.
-	if r, _, err := c.Admit(ctx, Limits{Slots: Slots{Key: "role acme", Max: 1}}); err != nil {
-		t.Fatal(err)
-	} else {
-		r()
-	}
-	r1()
-	r1() // releasing twice frees one slot
-	if waited := <-started; waited < 50*time.Millisecond {
-		t.Errorf("waited %v", waited)
-	}
-	r2()
-	if n := c.Running("role analysts"); n != 0 {
-		t.Errorf("%d still running", n)
-	}
+		r2, _, _ := c.Admit(ctx, l)
+
+		// A third waits until one of the two ends.
+		started := make(chan time.Duration)
+		go func() {
+			r3, waited, err := c.Admit(ctx, l)
+			if err != nil {
+				t.Error(err)
+			}
+			started <- waited
+			r3()
+		}()
+		select {
+		case <-started:
+			t.Fatal("a third statement started while two ran")
+		case <-time.After(50 * time.Millisecond):
+		}
+		// Other limits are not held up.
+		if r, _, err := c.Admit(ctx, Limits{Slots: Slots{Key: "role acme", Max: 1}}); err != nil {
+			t.Fatal(err)
+		} else {
+			r()
+		}
+		r1()
+		r1() // releasing twice frees one slot
+		if waited := <-started; waited < 50*time.Millisecond {
+			t.Errorf("waited %v", waited)
+		}
+		r2()
+		synctest.Wait() // the third ends too
+		if n := c.Running("role analysts"); n != 0 {
+			t.Errorf("%d still running", n)
+		}
+	})
 }
 
 func TestControllerGivesUpWithTheContext(t *testing.T) {
