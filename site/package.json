@@ -23,5 +23,8 @@
     "mdast-util-gfm": "3.1.0",
     "micromark-extension-gfm": "3.0.0",
     "sharp": "0.35.6"
+  },
+  "overrides": {
+    "css-what": "8.1.0"
   }
 }
