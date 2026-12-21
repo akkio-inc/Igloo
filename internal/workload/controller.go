@@ -397,14 +397,15 @@ func (c *Controller) backfill(w, head *waiter, now time.Time) bool {
 }
 
 // fits checks both the promises made to other statements and what DuckDB
-// actually holds. A late statement can disregard a sample, but cannot spend
-// memory reserved by another statement.
+// actually holds. A late statement disregards both (see unseenPatience): what
+// holds the memory may not end for hours. Its reservation still counts, so
+// that others wait for it.
 func (c *Controller) fits(w *waiter) bool {
-	if w.memory > 0 && w.memory > c.budget-c.reserved {
-		return false
-	}
 	if w.late {
 		return true
+	}
+	if w.memory > 0 && w.memory > c.budget-c.reserved {
+		return false
 	}
 	if w.unseen && c.full() {
 		// Unplanned work may still grow into three quarters of the
@@ -416,20 +417,27 @@ func (c *Controller) fits(w *waiter) bool {
 	return w.memory == 0 || c.heldLeaves(w.memory)
 }
 
+// slotless reports whether w waits for one of its role's or the replica's
+// slots, whatever memory is free. The caller holds c.mu.
+func (c *Controller) slotless(w *waiter) bool {
+	return w.slots.Max > 0 && c.running[w.slots.Key] >= w.slots.Max ||
+		w.counted && c.replicaRunning >= c.replicaMax
+}
+
 // admit starts every waiting statement that may start, in the line's order.
 // The caller holds c.mu.
 func (c *Controller) admit() {
 	if len(c.queue) == 0 {
 		return
 	}
-	if c.lateRunning == 0 && time.Since(c.lastLate) >= unseenGrows && time.Since(c.lastTurn) >= c.patience &&
-		!slices.ContainsFunc(c.queue, func(w *waiter) bool { return w.late }) {
-		// The first overdue in line goes, whatever is held (see unseenPatience).
-		if i := slices.IndexFunc(c.queue, func(w *waiter) bool { return w.overdue }); i >= 0 {
-			c.queue[i].late, c.lastLate = true, time.Now()
+	now := time.Now()
+	if c.lateRunning == 0 && now.Sub(c.lastLate) >= unseenGrows && now.Sub(c.lastTurn) >= c.patience {
+		// The first overdue in line goes, whatever is held (see unseenPatience),
+		// but for those that wait for a slot and not for memory.
+		if i := slices.IndexFunc(c.queue, func(w *waiter) bool { return w.overdue && !c.slotless(w) }); i >= 0 {
+			c.queue[i].late = true
 		}
 	}
-	now := time.Now()
 	slotBlocked := map[string]bool{}
 	var memoryHead *waiter
 	unseenBlocked := false
@@ -437,14 +445,12 @@ func (c *Controller) admit() {
 	for _, w := range c.queue {
 		// A full role cannot claim memory ahead of other roles. Conversely,
 		// waiting for memory does not tie up a free slot in this role.
-		if w.slots.Max > 0 && (slotBlocked[w.slots.Key] || c.running[w.slots.Key] >= w.slots.Max) {
-			if !w.yields {
+		if w.slots.Max > 0 && slotBlocked[w.slots.Key] || c.slotless(w) {
+			if w.slots.Max > 0 && c.running[w.slots.Key] >= w.slots.Max && !w.yields {
 				slotBlocked[w.slots.Key] = true
 			}
-			kept = append(kept, w)
-			continue
-		}
-		if w.counted && c.replicaRunning >= c.replicaMax {
+			// One ahead took the slot: the late start is the next's to take.
+			w.late = false
 			kept = append(kept, w)
 			continue
 		}
@@ -473,6 +479,7 @@ func (c *Controller) admit() {
 			}
 			if w.late {
 				c.lateRunning++
+				c.lastLate = now
 			}
 			w.admitted = true
 			close(w.ready)

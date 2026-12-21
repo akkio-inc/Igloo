@@ -268,3 +268,74 @@ func TestAdmissionBackfillDrains(t *testing.T) {
 		}
 	})
 }
+
+// TestLateSlotNotHeldByOneThatCannotStart: what holds the memory may run for
+// hours. A first-seen statement with a plan that does not fit beside it must
+// start once its patience is up, as one without a plan does, and must not keep
+// the late slot from the others.
+func TestLateSlotNotHeldByOneThatCannotStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewController(16 << 30)
+		long, _, err := c.Admit(t.Context(), Limits{Memory: 16 << 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer long()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		type start struct {
+			name   string
+			waited time.Duration
+			err    error
+		}
+		started := make(chan start, 2)
+		run := func(name string, plan func(context.Context) (int64, bool)) {
+			release, waited, err := c.AdmitPlanned(ctx, Limits{Unseen: true}, plan)
+			if err == nil {
+				release()
+			}
+			started <- start{name, waited, err}
+		}
+		go run("planned", func(context.Context) (int64, bool) { return 128 << 20, true })
+		synctest.Wait()
+		go run("unplanned", nil)
+		for range 2 {
+			if s := <-started; s.err != nil || s.waited > 5*unseenPatience {
+				t.Errorf("%s waited %s behind a long statement: %v", s.name, s.waited, s.err)
+			}
+		}
+	})
+}
+
+// TestLateSlotPassesOneWithoutASlot: an overdue statement that waits for its
+// role's slot, not for memory, leaves the late start to the next in line.
+func TestLateSlotPassesOneWithoutASlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewController(16 << 30)
+		busy := Slots{Key: "busy", Max: 1}
+		long, _, err := c.Admit(t.Context(), Limits{Memory: 16 << 30, Slots: busy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		blocked := make(chan error, 1)
+		go func() {
+			release, _, err := c.AdmitPlanned(ctx, Limits{Unseen: true, Slots: busy}, nil)
+			if err == nil {
+				release()
+			}
+			blocked <- err
+		}()
+		synctest.Wait()
+		release, waited, err := c.AdmitPlanned(ctx, Limits{Unseen: true}, nil)
+		if err != nil || waited > 5*unseenPatience {
+			t.Fatalf("waited %s behind one without a slot: %v", waited, err)
+		}
+		release()
+		long()
+		if err := <-blocked; err != nil {
+			t.Errorf("the one without a slot, once it was free: %v", err)
+		}
+	})
+}
