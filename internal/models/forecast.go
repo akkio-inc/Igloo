@@ -500,13 +500,17 @@ func (f *Forecaster) chooseFeatures(all []*series) {
 	}
 	add(f.Freq.secondSeason())
 	slices.Sort(f.Lags)
-	for _, w := range []int{3, f.Freq.season()} {
+	// A window's mean is summed at every step: a day of minutes takes part of one.
+	for _, w := range []int{3, min(f.Freq.season(), maxWindow)} {
 		if w >= 2 && w <= limit && !slices.Contains(f.Windows, w) {
 			f.Windows = append(f.Windows, w)
 		}
 	}
 	f.Calendar = f.Freq.calendarFeatures()
 }
+
+// maxWindow is the most steps a feature takes the mean of.
+const maxWindow = 288
 
 // normalize scales a series, takes out its trend if it has one, and
 // fills in the steps it lacks.

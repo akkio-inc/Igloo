@@ -177,7 +177,7 @@ func (f Frequency) season() int {
 	case f.Months > 0:
 		return 0
 	case f.Micros < microsPerDay && microsPerDay%f.Micros == 0:
-		return int(min(microsPerDay/f.Micros, 288))
+		return int(microsPerDay / f.Micros)
 	case f.Micros == microsPerDay:
 		return 7
 	case f.Micros == microsPerWeek:
@@ -187,7 +187,7 @@ func (f Frequency) season() int {
 }
 
 // secondSeason adds a week of sub-daily steps or a year of days.
-// Only use exact sub-daily periods: season can be capped for fine grids.
+// Only use exact sub-daily periods.
 func (f Frequency) secondSeason() int {
 	switch {
 	case f.Micros == microsPerDay:

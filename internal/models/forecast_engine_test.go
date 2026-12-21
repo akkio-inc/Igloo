@@ -485,3 +485,45 @@ func TestForecastLegacyArtifact(t *testing.T) {
 		}
 	}
 }
+
+// A day of minutes is 1440 steps, not the 288 of a day of five minutes: each
+// finer grid's forecast of the next day comes as near as the noise lets it.
+func TestForecastFineGridDailyCycle(t *testing.T) {
+	const minute = microsPerHour / 60
+	for _, step := range []int64{minute / 2, minute, 2 * minute, 5 * minute, 15 * minute} {
+		day := int(microsPerDay / step)
+		r := rand.New(rand.NewPCG(1, 2))
+		value := make([]float64, 6*day)
+		rows := make([]seriesRow, 5*day)
+		for i := range value {
+			value[i] = 100 + 30*math.Sin(2*math.Pi*float64(i)/float64(day)) + 2*r.NormFloat64()
+			if i < len(rows) {
+				rows[i].y = value[i]
+			}
+		}
+		tbl := seriesTable(rows, false, false)
+		for i := range rows {
+			tbl.Cols[0].Micros[i] = day0.UnixMicro() + int64(i)*step
+		}
+		f, err := TrainForecaster(tbl, "day", "spend", "", "", ForecastConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := f.Forecast(ForecastQuery{Periods: day, Interval: .95})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var miss, covered float64
+		for i, row := range res.Rows {
+			y := value[len(rows)+i]
+			miss += math.Abs(row[2].(float64)-y) / float64(day)
+			if y >= row[3].(float64) && y <= row[4].(float64) {
+				covered += 1 / float64(day)
+			}
+		}
+		// The noise alone misses by 1.6; five-minute lags missed minutes by 17.
+		if miss > 2 || covered < .9 {
+			t.Errorf("steps of %d s: mean absolute error %.2f, %.0f%% within the 95%% interval", step/1e6, miss, 100*covered)
+		}
+	}
+}

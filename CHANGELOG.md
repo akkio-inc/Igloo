@@ -9,6 +9,18 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- `FORECAST` and `ANOMALY_DETECTION` follow the daily cycle of series sampled
+  more often than every five minutes. They took a day for 288 steps at any
+  finer interval.
+- Workers again write the rows of a `CREATE TABLE AS` or `INSERT` whose query
+  filters a table by a value. The planner compared filtered row counts with
+  bytes filtered differently, and could take the rows for too wide to write.
+- A first-seen query whose planned memory does not fit beside a long-running
+  query starts after a minute, as other first-seen queries do, instead of
+  waiting for the long one to end and holding up the others.
+
 ## [1.0.0-rc.21] - 2026-12-12
 
 ### Changed
