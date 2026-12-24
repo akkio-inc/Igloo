@@ -23,7 +23,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/snowflakedb/gosnowflake/v2 v2.4.1
 	github.com/xdg-go/scram v1.4.1
-	gocloud.dev v0.50.0
+	gocloud.dev v0.51.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
