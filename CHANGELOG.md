@@ -11,6 +11,14 @@ The release workflow publishes the section whose heading matches the tag
 
 ### Fixed
 
+- `ANOMALY_DETECTION` no longer flags the points of a series that simply goes
+  on along its trend. With 12 to 19 points of history it flagged nearly every
+  one. The intervals of forecasts from short histories now widen with the
+  uncertainty of the trend, so with fewer than 12 points a small spike can go
+  unflagged that was caught before.
+- `FORECAST` on a series of a few dozen points or fewer no longer runs away.
+  About one random walk in 17 with 12 points of history got a forecast more
+  than five times its whole range away.
 - `FORECAST` and `ANOMALY_DETECTION` follow the daily cycle of series sampled
   more often than every five minutes. They took a day for 288 steps at any
   finer interval.

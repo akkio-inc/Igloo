@@ -539,7 +539,9 @@ func (w *forecasts) normalize() {
 	}
 }
 
-func (e *forecastEngine) prior(st *SeriesState) forecasts {
+// prior weighs the forecasts before any held-out errors are seen;
+// validated says that some will be.
+func (e *forecastEngine) prior(st *SeriesState, validated bool) forecasts {
 	w := forecasts{harmonicForecast: 1.55, dampedForecast: 1.8, thetaForecast: 1.05}
 	if len(e.Season) > 0 {
 		w[seasonalForecast] = .85
@@ -547,12 +549,11 @@ func (e *forecastEngine) prior(st *SeriesState) forecasts {
 	if st.Points >= minPoints {
 		w[treeForecast] = 1
 	}
-	if st.Points < minPoints {
-		// Early rolling origins are scarce. Give a well-determined short
-		// trend more influence than a noisy extrapolation.
-		if math.Abs(e.Signal.Slope) > e.Noise {
-			w[harmonicForecast] *= 8
-		}
+	// These two flatten or halve a trend, and no held-out errors will say
+	// so. Trust them less the clearer the trend is.
+	if slope := math.Abs(e.Signal.Slope); !validated && slope > e.Noise {
+		w[dampedForecast] *= e.Noise / slope
+		w[thetaForecast] *= e.Noise / slope
 	}
 	if e.Demand != nil {
 		w[demandForecast] = 2
@@ -834,7 +835,13 @@ func fitWeights(rows []forecastSample, rw []float64, prior forecasts, evidence, 
 			w.normalize()
 		}
 	}
-	shrink := .16 / (1 + evidence/8)
+	// A method the held-out errors rule out must not come back through
+	// the prior: shrink less the more the best one improves on it.
+	var priorLoss float64
+	for j, v := range loss {
+		priorLoss += prior[j] * v
+	}
+	shrink := .16 / (1 + evidence/8) * (best + floor) / (priorLoss + floor)
 	for j := range w {
 		w[j] += shrink * (prior[j] - w[j])
 	}
@@ -870,13 +877,24 @@ func (c *forecastCalibration) relativeScale(point, scale float64) float64 {
 }
 
 func (e *forecastEngine) calibrate(st *SeriesState, rows []forecastSample, anomaly bool) {
-	prior := e.prior(st)
-	if len(rows) < 5 {
+	validated := len(rows) >= 5
+	prior := e.prior(st, validated)
+	if !validated {
 		sd := e.Noise
 		if st.Points < minPoints {
 			sd = max(sd, .25*st.NaiveSigma)
 		}
-		e.Calibration = []forecastCalibration{{Horizon: 1, Weights: prior, Widths: [4]float64{z95 * sd, z80 * sd, z80 * sd, z95 * sd}}}
+		// Without held-out errors, take the standard error of a regression
+		// on time: the noise, corrected for the terms fitted to it, and
+		// the uncertainty of the level and trend, which grows with the
+		// distance from the middle of the history.
+		n, steps := float64(st.Points), float64(st.N)
+		sd *= math.Sqrt(n / max(1, n-2-2*float64(len(e.Signal.Waves))))
+		for h := 1; h == 1 || h <= 4*st.N; h = 2*h + 1 {
+			d := (steps-1)/2 + float64(h)
+			v := sd * math.Sqrt(1+1/n+12*d*d/(n*(steps*steps-1)))
+			e.Calibration = append(e.Calibration, forecastCalibration{Horizon: h, Weights: prior, Widths: [4]float64{z95 * v, z80 * v, z80 * v, z95 * v}})
+		}
 		return
 	}
 	last := 1

@@ -104,6 +104,10 @@ type SeriesState struct {
 	// History holds the last steps' detrended, scaled values, the last
 	// one step N-1's.
 	History []float64 `json:"history"`
+	// Low and High are the range of the detrended, scaled values. Older
+	// artifacts have neither.
+	Low  float64 `json:"low,omitempty"`
+	High float64 `json:"high,omitempty"`
 	// Naive series forecast their Last value, with NaiveSigma's spread.
 	Naive      bool    `json:"naive,omitempty"`
 	Last       float64 `json:"last"`
@@ -605,6 +609,7 @@ func (f *Forecaster) normalize(s *series) {
 	for m := last + 1; m < n; m++ {
 		s.r[m] = s.r[last]
 	}
+	st.Low, st.High = slices.Min(s.r), slices.Max(s.r)
 }
 
 // featureNames are the model's features, in order.
@@ -876,6 +881,12 @@ func (f *Forecaster) path(st *SeriesState, last int, ex exogAt) []float64 {
 			v = out[0]
 		} else {
 			v = f.Linear.RowContributions(&r, pos, out)
+			// Fitted to few rows, the regression can amplify its own
+			// forecasts at every step, without end. Hold it to the values
+			// the series has had, as a tree's leaves are.
+			if st.Low < st.High {
+				v = max(st.Low, min(st.High, v))
+			}
 		}
 		known[k-base] = finiteOr(v, 0)
 	}

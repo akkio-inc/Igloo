@@ -458,6 +458,80 @@ func TestAnomalyConstantSeries(t *testing.T) {
 	}
 }
 
+// The points of a series that goes on along its trend are not anomalies,
+// however short the history, and a point well off the trend is.
+func TestAnomalyShortTrend(t *testing.T) {
+	for _, noise := range []float64{0, .2, 1} {
+		var flagged, normal, found, spikes int
+		for n := 8; n <= 60; n += 4 {
+			for seed := range uint64(6) {
+				r := rand.New(rand.NewPCG(seed, uint64(n)))
+				var rows []seriesRow
+				for k := range n + 14 {
+					rows = append(rows, seriesRow{day: k, y: 10 + 2*float64(k) + noise*r.NormFloat64()})
+				}
+				rows[n+7].y += 30
+				f, err := TrainForecaster(seriesTable(rows[:n], false, false), "day", "spend", "", "", ForecastConfig{Anomaly: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := reloadForecast(t, ClassAnomaly, f).Detect(ForecastQuery{TimeCol: "day", TargetCol: "spend", Input: seriesTable(rows[n:], false, false), Interval: .99})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, row := range res.Rows {
+					switch flag := row[6].(bool); {
+					case i == 7:
+						spikes++
+						found += btoi(flag)
+					default:
+						normal++
+						flagged += btoi(flag)
+					}
+				}
+			}
+		}
+		t.Logf("noise %v: %d/%d points on the trend flagged, %d/%d spikes found", noise, flagged, normal, found, spikes)
+		if limit := normal * 8 / 100; noise == 0 && flagged > 0 || flagged > limit {
+			t.Errorf("noise %v: %d of %d points on the trend are anomalies", noise, flagged, normal)
+		}
+		if found < spikes*95/100 {
+			t.Errorf("noise %v: found %d of %d spikes", noise, found, spikes)
+		}
+	}
+}
+
+// The regression that stands in for the trees on short series forecasts
+// from its own forecasts, and must not run away.
+func TestForecastShortSeriesStaysInRange(t *testing.T) {
+	for _, n := range []int{12, 16, 24} {
+		for seed := range uint64(200) {
+			r := rand.New(rand.NewPCG(seed, uint64(n)))
+			var rows []seriesRow
+			lo, hi, walk := math.Inf(1), math.Inf(-1), 0.
+			for k := range n {
+				walk += r.NormFloat64()
+				y := 200 + 2*walk
+				lo, hi = min(lo, y), max(hi, y)
+				rows = append(rows, seriesRow{day: k, y: y})
+			}
+			f, err := TrainForecaster(seriesTable(rows, false, false), "day", "spend", "", "", ForecastConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := reloadForecast(t, ClassForecast, f).Forecast(ForecastQuery{Periods: 14, Interval: .95})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range res.Rows {
+				if p := row[2].(float64); p < lo-4*(hi-lo) || p > hi+4*(hi-lo) {
+					t.Fatalf("%d steps between %v and %v, seed %d: forecast %v", n, lo, hi, seed, p)
+				}
+			}
+		}
+	}
+}
+
 // Before per-series calibration was added, the shared model stored
 // only normalized spreads in horizon buckets.
 func TestForecastLegacyArtifact(t *testing.T) {
