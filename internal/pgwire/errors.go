@@ -186,6 +186,10 @@ func sqlState(err *duckdb.Error) codes.Code {
 			return codes.InFailedSQLTransaction
 		}
 		return codes.SerializationFailure
+	case duckdb.ErrorTypeInvalidConfiguration:
+		if firstSnapshotRace(err) {
+			return codes.SerializationFailure
+		}
 	case duckdb.ErrorTypeNotImplemented:
 		return codes.FeatureNotSupported
 	case duckdb.ErrorTypeInterrupt:

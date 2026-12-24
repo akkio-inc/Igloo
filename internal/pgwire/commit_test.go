@@ -15,6 +15,7 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/duckdb/duckdb-go/v2"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/akkio-inc/igloo/internal/catalog"
@@ -402,4 +403,40 @@ func TestCommitConflictErrorIsKept(t *testing.T) {
 		_, _ = conn.Exec(context.Background(), "ROLLBACK")
 	}
 	env.checkOnce(t, conn)
+}
+
+// TestFirstSnapshotNewerThanTransaction reads a table that was empty when a
+// transaction block began and has had its first rows committed since. The
+// iceberg extension has no state of it to read. The client gets SQLSTATE
+// 40001, on which it can run the block again, and outside a block Igloo runs
+// the statement again itself.
+func TestFirstSnapshotNewerThanTransaction(t *testing.T) {
+	t.Parallel()
+	env := newCatalogEnv(t)
+	conn := env.admin(t, pgx.QueryExecModeSimpleProtocol)
+	other := env.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, other, "CREATE TABLE "+env.table+" (n INTEGER)")
+
+	mustExec(t, conn, "BEGIN")
+	mustExec(t, conn, "SELECT 1")
+	// Snapshots are stamped in milliseconds: a later one.
+	time.Sleep(5 * time.Millisecond)
+	mustExec(t, other, "INSERT INTO "+env.table+" VALUES (1), (2), (3)")
+	_, err := conn.Exec(context.Background(), "INSERT INTO "+env.table+" SELECT n FROM "+env.table+" WHERE n > 3")
+	if got := pgCode(err); got != "40001" {
+		t.Errorf("code %q, want 40001 (%v)", got, err)
+	}
+	mustExec(t, conn, "ROLLBACK")
+	env.checkOnce(t, conn)
+
+	raced := &duckdb.Error{Type: duckdb.ErrorTypeInvalidConfiguration, Msg: "Invalid Configuration Error: Table p.t does not have a reachable state in this transaction"}
+	runs := 0
+	if err := runWithCommitRetry(context.Background(), &session{}, &statement{kind: command}, func() error {
+		if runs++; runs == 1 {
+			return raced
+		}
+		return nil
+	}); err != nil || runs != 2 {
+		t.Errorf("ran %d times, want 2 (%v)", runs, err)
+	}
 }
