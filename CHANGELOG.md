@@ -9,6 +9,11 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Changed
+
+- The Helm chart runs Lakekeeper 0.15.3, RustFS 1.1.0 and curl 8.24.0, as the
+  Compose stack does.
+
 ### Fixed
 
 - `ANOMALY_DETECTION` no longer flags the points of a series that simply goes

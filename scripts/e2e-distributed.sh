@@ -675,7 +675,7 @@ compose up -d --wait worker >/dev/null 2>&1 || compose up -d --wait --scale work
 # What the killed worker had uploaded goes with the statement, though no listing
 # of files shows it, and tasks' last writes a minute after that.
 s3_uploads() {
-  docker run --rm --network "$network" curlimages/curl:8.23.0 -sS \
+  docker run --rm --network "$network" curlimages/curl:8.24.0 -sS \
     --aws-sigv4 "aws:amz:$(grep '^S3_REGION=' "$env_file" | cut -d= -f2):s3" \
     --user "$(grep '^S3_ACCESS_KEY_ID=' "$env_file" | cut -d= -f2):$(grep '^S3_SECRET_ACCESS_KEY=' "$env_file" | cut -d= -f2)" \
     "http://storage:9000/$(grep '^S3_BUCKET=' "$env_file" | cut -d= -f2)?uploads&prefix=warehouse/"
@@ -735,7 +735,7 @@ if [ "${got:-0}" -ge 1 ]; then pass "and runs on workers"; else fail "a protecte
 echo "worker endpoint"
 # reaches NETWORK URL: a container on NETWORK gets an answer from URL.
 reaches() {
-  docker run --rm --network "$1" curlimages/curl:8.23.0 -sk -o /dev/null --max-time 10 "$2" >/dev/null 2>&1
+  docker run --rm --network "$1" curlimages/curl:8.24.0 -sk -o /dev/null --max-time 10 "$2" >/dev/null 2>&1
 }
 if reaches "$network" http://worker:8080/healthz; then
   fail "a client on the stack's network reached a worker"
