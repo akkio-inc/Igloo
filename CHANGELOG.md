@@ -9,30 +9,43 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.22] - 2026-12-24
+
 ### Changed
 
+- `FORECAST` and `ANOMALY_DETECTION` models combine trend and seasonal methods
+  with the boosted trees, and give each series intervals of its own. On our
+  test panels of daily series the forecast error (symmetric mean absolute
+  percentage error) falls from 6.2% to 2.2%, and anomaly detection finds all 48
+  planted spikes with 9 false alarms, where it found 26 with 11. On a single
+  series with a short, noisy trend it finds more spikes than before but also
+  flags more ordinary points, about 6% against 3%. Models trained by an earlier
+  release go on working as they did; train them again for the new forecasts.
+- Chronos and TimesFM forecasts run two to three times faster.
+- Bitmap functions, and reads of several fields from JSON documents that repeat
+  from row to row, are faster: up to 40 times on a repeated document of 3,000
+  keys, and 4 times for aggregating sparse bitmaps.
+- The result cache keeps the results that save the most work for their size,
+  skips copying ones unlikely to be asked for again, and drops results as soon
+  as it sees that a table under them changed.
+- Queries seen for the first time reserve memory by their plan, so several small
+  ones can start together where each used to wait for the one before. The
+  estimates that choose between the replica and the workers are closer: 76% of
+  first runs in our test set are within a factor of two, up from 69%.
 - The Helm chart runs Lakekeeper 0.15.3, RustFS 1.1.0 and curl 8.24.0, as the
   Compose stack does.
 
 ### Fixed
 
-- `ANOMALY_DETECTION` no longer flags the points of a series that simply goes
-  on along its trend. With 12 to 19 points of history it flagged nearly every
-  one. The intervals of forecasts from short histories now widen with the
-  uncertainty of the trend, so with fewer than 12 points a small spike can go
-  unflagged that was caught before.
 - `FORECAST` on a series of a few dozen points or fewer no longer runs away.
-  About one random walk in 17 with 12 points of history got a forecast more
-  than five times its whole range away.
+  About one random walk in six with 12 points of history got a forecast more
+  than four times its whole range away.
 - `FORECAST` and `ANOMALY_DETECTION` follow the daily cycle of series sampled
   more often than every five minutes. They took a day for 288 steps at any
   finer interval.
-- Workers again write the rows of a `CREATE TABLE AS` or `INSERT` whose query
-  filters a table by a value. The planner compared filtered row counts with
-  bytes filtered differently, and could take the rows for too wide to write.
-- A first-seen query whose planned memory does not fit beside a long-running
-  query starts after a minute, as other first-seen queries do, instead of
-  waiting for the long one to end and holding up the others.
+- A first-seen query that has waited its minute for memory starts even when the
+  one ahead of it is waiting for a free slot of its role. It used to wait for
+  that one too, for as long as the role stayed full.
 - A statement that reads a table which gets its first rows just as it starts is
   run again instead of failing with "does not have a reachable state in this
   transaction". Concurrent inserts into tables that share a new ID domain could
