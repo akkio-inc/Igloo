@@ -368,6 +368,26 @@ else
   fail "create-bucket configures multipart abort and shuffle expiration lifecycle rules"
 fi
 
+# Dependabot moves only the Compose file's images. Every other place that
+# names one of them, in the chart and the end-to-end tests, must follow.
+echo "image versions"
+while IFS= read -r image; do
+  name="${image%:*}" tag="${image##*:}"
+  others="$(grep -rnoE "(^|[^[:alnum:]_./-])$name:v?[0-9][[:alnum:]._-]*" igloo e2e.sh ../../scripts |
+    grep -vE ":(${tag//./\\.}|5432)\$" || true)"
+  # The chart keeps the catalog's repository and tag apart.
+  split="$(grep -A1 "repository: $name\$" igloo/values.yaml | sed -n 's/^ *tag: //p' || true)"
+  if [ -n "$split" ] && [ "$split" != "$tag" ]; then others="$others igloo/values.yaml: $name $split"; fi
+  if row="$(grep -F "\`$name\` / " igloo/README.md)" && ! grep -qF "\`$tag\`" <<<"$row"; then
+    others="$others igloo/README.md: $row"
+  fi
+  if [ -z "$others" ]; then
+    pass "$image is the version everywhere"
+  else
+    fail "Compose runs $image; change these to match: $others"
+  fi
+done < <(sed -nE 's/^ +image: ([^ $]+:[^ ]+)$/\1/p' ../single-vm/docker-compose.yml | sort -u)
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed"
   exit 1

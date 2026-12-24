@@ -621,7 +621,7 @@ func (co *Coordinator) planOn(ctx context.Context, query string, env Env, mode M
 		if ok && !dry && r.planSet != p.set {
 			co.history.update(plan.Key, func(r *runs) {
 				r.planSet, r.planBytes, r.planWork, r.planKeeps, r.planFields, r.planSorted = p.set, p.bytes, p.work, p.keeps, p.fields, p.sorted
-				r.planJoins, r.planRows = p.joins, p.rows
+				r.planJoins, r.planRows, r.planWidth = p.joins, p.rows, p.width
 			})
 		}
 		x.planSet, x.planParts, x.planned = p.set*co.memory.scale(), p.parts, ok
@@ -631,6 +631,7 @@ func (co *Coordinator) planOn(ctx context.Context, query string, env Env, mode M
 		}
 		x.planBytes, x.planWork, x.planKeeps = p.bytes, p.work, p.keeps
 		x.planFields, x.planSorted, x.planJoins, x.planRows = p.fields, p.sorted*co.memory.scale(), p.joins, p.rows
+		x.planWidth = p.width
 	}
 	if x.fill && !dry && !(x.planned && x.planKeeps <= aggregateKeeps) {
 		// What its rows take, which their types do not say (see rowBytes).
@@ -811,7 +812,7 @@ func (co *Coordinator) fleet(ctx context.Context, ws []*worker, mayStart, large 
 func (co *Coordinator) planSet(ctx context.Context, env Env, query, key string, stages []*Stage, r runs) (planEstimate, bool) {
 	if r.planSet > 0 {
 		return planEstimate{set: r.planSet, bytes: r.planBytes, work: r.planWork, keeps: r.planKeeps, fields: r.planFields, sorted: r.planSorted,
-			joins: r.planJoins, rows: r.planRows}, true
+			joins: r.planJoins, rows: r.planRows, width: r.planWidth}, true
 	}
 	ex, can := env.(Explainer)
 	if !can {

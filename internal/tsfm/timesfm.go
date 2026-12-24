@@ -186,73 +186,59 @@ func (x *timesfm) Forecast(series []float32, horizon int, opts Options) (Forecas
 			return Forecast{}, fmt.Errorf("%w: %s forecasts at most %d steps", ErrInput, x.name, x.cfg.ContextLimit-x.cfg.Patch)
 		}
 	}
-	flags := recommended
-	if mh > x.cfg.QuantileHorizon {
-		flags.continuousHead = false
-	}
-	return x.forecast(series, horizon, mc, mh, flags), nil
+	return x.forecast(series, horizon, mc, mh, recommended), nil
 }
 
 // prepareSeries is TimesFM's: leading NaNs stripped, the rest linearly
 // interpolated, the last mc points kept, left-padded with masked zeros.
-func prepareSeries(series []float32, mc int) ([]float32, []bool) {
+func prepareSeries(s *scratch, series []float32, mc int) ([]float32, []bool) {
 	start := 0
 	for start < len(series) && isNaN32(series[start]) {
 		start++
 	}
-	if start == len(series) {
-		start = 0
+	allMissing := start == len(series)
+	if !allMissing {
+		series = series[start:]
 	}
-	v := make([]float64, len(series)-start)
-	var known []int
-	for i, s := range series[start:] {
-		v[i] = float64(s)
-		if !isNaN32(s) {
-			known = append(known, i)
-		}
-	}
-	if len(known) == 0 {
-		clear(v)
-	} else if len(known) < len(v) {
-		k := 0
-		for i := range v {
-			if !math.IsNaN(v[i]) {
-				continue
-			}
-			for k+1 < len(known) && known[k+1] < i {
-				k++
-			}
-			switch {
-			case i < known[0]:
-				v[i] = v[known[0]]
-			case i > known[len(known)-1]:
-				v[i] = v[known[len(known)-1]]
-			default:
-				a, b := known[k], known[k+1]
-				v[i] = v[a] + (v[b]-v[a])*float64(i-a)/float64(b-a)
-			}
-		}
-	}
-	values := make([]float32, mc)
-	mask := make([]bool, mc)
-	if len(v) >= mc {
-		for i := range values {
-			values[i] = float32(v[len(v)-mc+i])
-		}
-		return values, mask
-	}
-	pad := mc - len(v)
+	values, mask := s.zeros(mc), s.flags(mc)
+	pad := max(0, mc-len(series))
 	for i := range pad {
 		mask[i] = true
 	}
-	for i, f := range v {
-		values[pad+i] = float32(f)
+	if allMissing {
+		return values, mask
+	}
+	// A gap at the left edge of the window can still interpolate
+	// from a point just outside it.
+	from := max(0, len(series)-mc)
+	for i := from; i < len(series); {
+		if !isNaN32(series[i]) {
+			values[pad+i-from] = series[i]
+			i++
+			continue
+		}
+		a, b := i-1, i+1
+		for isNaN32(series[a]) {
+			a--
+		}
+		for b < len(series) && isNaN32(series[b]) {
+			b++
+		}
+		for ; i < b; i++ {
+			v := float64(series[a])
+			if b < len(series) {
+				v += (float64(series[b]) - v) * float64(i-a) / float64(b-a)
+			}
+			values[pad+i-from] = float32(v)
+		}
 	}
 	return values, mask
 }
 
 func (x *timesfm) forecast(series []float32, horizon, mc, mh int, flags timesfmFlags) Forecast {
-	inputs, mask := prepareSeries(series, mc)
+	s := workspaces.Get().(*scratch)
+	defer s.release()
+	inputs, mask := prepareSeries(s, series, mc)
 	positive := true
 	for _, v := range inputs {
 		if v < 0 {
@@ -280,35 +266,15 @@ func (x *timesfm) forecast(series []float32, horizon, mc, mh int, flags timesfmF
 		}
 	}
 	nq := len(x.cfg.Quantiles) + 1
-	full, spread := x.decode(mh, inputs, mask)
-	if flags.flip {
-		neg := make([]float32, len(inputs))
-		for i, v := range inputs {
-			neg[i] = -v
-		}
-		ffull, fspread := x.decode(mh, neg, mask)
-		flip := func(a, b []float32) {
-			for t := 0; t < len(a)/nq; t++ {
-				ra, rb := a[t*nq:(t+1)*nq], b[t*nq:(t+1)*nq]
-				ra[0] = (ra[0] - rb[0]) / 2
-				for c := 1; c < nq; c++ {
-					ra[c] = (ra[c] - rb[nq-c]) / 2
-				}
-			}
-		}
-		flip(full, ffull)
-		flip(spread, fspread)
-	}
-	if flags.continuousHead {
-		med := 5
-		for t := 0; t < mh; t++ {
-			row, s := full[t*nq:(t+1)*nq], spread[t*nq:(t+1)*nq]
+	full, spread := x.decode(s, inputs, mask, horizon, flags.flip, flags.continuousHead && mh <= x.cfg.QuantileHorizon)
+	if spread != nil {
+		for t := range horizon {
+			row, quantiles := full[t*nq:(t+1)*nq], spread[t*nq:(t+1)*nq]
 			for _, c := range []int{1, 2, 3, 4, 6, 7, 8, 9} {
-				row[c] = s[c] - s[med] + row[med]
+				row[c] = quantiles[c] - quantiles[5] + row[5]
 			}
 		}
 	}
-	full = full[:horizon*nq]
 	if flags.fixCrossing {
 		for t := 0; t < horizon; t++ {
 			row := full[t*nq : (t+1)*nq]
@@ -336,9 +302,8 @@ func (x *timesfm) forecast(series []float32, horizon, mc, mh int, flags timesfmF
 			}
 		}
 	}
-	f := Forecast{Levels: x.Levels(), Quantiles: make([][]float64, nq-1), Point: make([]float64, horizon)}
+	f := newForecast(x.Levels(), horizon)
 	for c := 1; c < nq; c++ {
-		f.Quantiles[c-1] = make([]float64, horizon)
 		for t := 0; t < horizon; t++ {
 			f.Quantiles[c-1][t] = float64(full[t*nq+c])
 		}
@@ -388,163 +353,218 @@ func revinForward(v, mu, sigma float32) float32 {
 	return (v - mu) / sigma
 }
 
-// kvCache holds each layer's keys and values of the patches so far.
+// The two signs share positions, but each has its own running statistics
+// and key/value history. With one decode step every layer can reuse the
+// same cache storage.
 type kvCache struct {
-	k, v   [][]float32 // per layer: rows of heads×headDim
-	n      int         // patches cached
-	masked int         // patches masked, at the front
+	k, v, rotations              []float32
+	batch, capacity, layerStride int
+	start, masked                int
 }
 
-// decode is TimesFM_2p5_200M_torch_module.decode: the forecast of mh
-// steps (mean and deciles of each), and the last patch's continuous
-// quantile spread.
-func (x *timesfm) decode(mh int, inputs []float32, mask []bool) ([]float32, []float32) {
+// decode batches the positive and negative passes for flip invariance.
+// Only the median of each pass feeds its own subsequent patches.
+func (x *timesfm) decode(s *scratch, inputs []float32, mask []bool, horizon int, flip, continuous bool) ([]float32, []float32) {
 	cfg := x.cfg
-	p, o := cfg.Patch, cfg.OutputPatch
-	nq := len(cfg.Quantiles) + 1
-	steps := (mh - 1) / o
-	np := len(inputs) / p
-	stats := runningStats{}
-	mus, sigmas := make([]float32, np), make([]float32, np)
-	feats := make([]float32, np*2*p)
-	patchMask := make([]bool, np)
-	for i := 0; i < np; i++ {
-		stats = stats.update(inputs[i*p:(i+1)*p], mask[i*p:(i+1)*p])
-		mus[i], sigmas[i] = stats.mu, stats.sigma
-		row := feats[i*2*p : (i+1)*2*p]
-		for j := 0; j < p; j++ {
-			if mask[i*p+j] {
-				row[p+j] = 1
-				continue
-			}
-			row[j] = revinForward(inputs[i*p+j], stats.mu, stats.sigma)
-		}
-		patchMask[i] = mask[(i+1)*p-1]
+	p, o, nq := cfg.Patch, cfg.OutputPatch, len(cfg.Quantiles)+1
+	steps := (horizon + o - 1) / o
+	initial := len(inputs) / p
+	// Fully padded patches contribute neither observations nor keys.
+	// Keep one token for the output heads if the entire input is padding.
+	drop := 0
+	for drop < initial-1 && mask[(drop+1)*p-1] {
+		drop++
 	}
-	cache := &kvCache{k: make([][]float32, len(x.layers)), v: make([][]float32, len(x.layers))}
-	h := x.run(feats, np, patchMask, cache)
-	// The last patch's point forecast and spread, renormalized.
-	last := h[(np-1)*cfg.Hidden : np*cfg.Hidden]
-	pt := x.point.apply(last, 1)
-	sp := x.quantile.apply(last, 1)
-	mu, sigma := mus[np-1], sigmas[np-1]
-	for i := range pt {
-		pt[i] = pt[i]*sigma + mu
-	}
-	for i := range sp {
-		sp[i] = sp[i]*sigma + mu
-	}
-	full := make([]float32, 0, (steps+1)*o*nq)
-	full = append(full, pt...)
-	prev := make([]float32, o)
-	for t := range o {
-		prev[t] = pt[t*nq+5]
-	}
-	m := o / p
-	for range steps {
-		feats := make([]float32, m*2*p)
-		pmus, psigmas := make([]float32, m), make([]float32, m)
-		for i := 0; i < m; i++ {
-			stats = stats.update(prev[i*p:(i+1)*p], nil)
-			pmus[i], psigmas[i] = stats.mu, stats.sigma
-			for j := 0; j < p; j++ {
-				feats[i*2*p+j] = revinForward(prev[i*p+j], stats.mu, stats.sigma)
-			}
-		}
-		h := x.run(feats, m, make([]bool, m), cache)
-		out := x.point.apply(h[(m-1)*cfg.Hidden:m*cfg.Hidden], 1)
-		for i := range out {
-			out[i] = out[i]*psigmas[m-1] + pmus[m-1]
-		}
-		full = append(full, out...)
-		for t := range o {
-			prev[t] = out[t*nq+5]
+	initial -= drop
+	inputs, mask = inputs[drop*p:], mask[drop*p:]
+	paths := [2][]float32{inputs}
+	batch := 1
+	if flip {
+		batch = 2
+		paths[1] = s.take(len(inputs))
+		for i, v := range inputs {
+			paths[1][i] = -v
 		}
 	}
-	return full, sp
-}
+	cache := kvCache{batch: batch, capacity: initial + (steps-1)*(o/p)}
+	if mask[p-1] {
+		cache.masked = 1
+	}
+	size := batch * cache.capacity * cfg.Hidden
+	if steps > 1 {
+		cache.layerStride = size
+		size *= len(x.layers)
+	}
+	cache.k, cache.v = s.take(size), s.take(size)
+	cache.rotations = s.rotations(cache.capacity-cache.masked, len(x.timescale), func(pos, i int) float32 {
+		return float32(pos) / x.timescale[i]
+	})
 
-// run runs the transformer over n new patches' features, after the cached
-// ones, and returns their states.
-func (x *timesfm) run(feats []float32, n int, patchMask []bool, cache *kvCache) []float32 {
-	cfg := x.cfg
-	md, heads, hd := cfg.Hidden, cfg.NumHeads, cfg.HeadDim
-	h := x.tokenizer.apply(feats, n)
-	newMasked := 0
-	for _, m := range patchMask {
-		if m {
-			newMasked++
-		}
+	full := s.take(horizon * nq)
+	var spread, prev []float32
+	if continuous {
+		spread = s.take(horizon * nq)
 	}
-	masked := cache.masked + newMasked
-	start := cache.n
-	total := start + n
-	xs := make([]float32, n*md)
-	scores := make([]float32, total)
-	for li, l := range x.layers {
-		rmsNorm(xs, h, md, l.preAttn, cfg.Eps)
-		qkv := l.qkv.apply(xs, n) // n × 3md: q, k, v
-		q := make([]float32, n*md)
-		k := make([]float32, n*md)
-		v := make([]float32, n*md)
-		for r := 0; r < n; r++ {
-			copy(q[r*md:(r+1)*md], qkv[r*3*md:r*3*md+md])
-			copy(k[r*md:(r+1)*md], qkv[r*3*md+md:r*3*md+2*md])
-			copy(v[r*md:(r+1)*md], qkv[r*3*md+2*md:(r+1)*3*md])
-		}
-		for r := 0; r < n; r++ {
-			pos := float32(r + start - masked)
-			for hh := 0; hh < heads; hh++ {
-				x.rotate(q[r*md+hh*hd:r*md+(hh+1)*hd], pos)
-				x.rotate(k[r*md+hh*hd:r*md+(hh+1)*hd], pos)
-				qrow := q[r*md+hh*hd : r*md+(hh+1)*hd]
-				rmsNorm(qrow, qrow, hd, l.queryLN, cfg.Eps)
-				for j := range qrow {
-					qrow[j] *= l.scale[j]
+	if steps > 1 {
+		prev = s.take(batch * o)
+	}
+	var stats [2]runningStats
+	mark := s.used
+	n := initial
+	for step := range steps {
+		s.used = mark
+		features := s.zeros(batch * n * 2 * p)
+		for path := range batch {
+			for i := range n {
+				patch := paths[path][i*p : (i+1)*p]
+				var padding []bool
+				if step == 0 {
+					padding = mask[i*p : (i+1)*p]
 				}
-				krow := k[r*md+hh*hd : r*md+(hh+1)*hd]
-				rmsNorm(krow, krow, hd, l.keyLN, cfg.Eps)
+				st := stats[path].update(patch, padding)
+				stats[path] = st
+				row := features[(path*n+i)*2*p:][:2*p]
+				for j, v := range patch {
+					if padding != nil && padding[j] {
+						row[p+j] = 1
+					} else {
+						row[j] = revinForward(v, st.mu, st.sigma)
+					}
+				}
 			}
 		}
-		cache.k[li] = append(cache.k[li], k...)
-		cache.v[li] = append(cache.v[li], v...)
-		ks, vs := cache.k[li], cache.v[li]
-		att := make([]float32, n*md)
-		for r := 0; r < n; r++ {
-			qi := start + r
-			lo, hi := masked, qi // keys [masked, qi]
-			if hi < lo {
-				// A padding patch attends to nothing: zero.
-				continue
-			}
-			for hh := 0; hh < heads; hh++ {
-				attention(att[r*md+hh*hd:], md, q[r*md+hh*hd:], md, ks[lo*md+hh*hd:], vs[lo*md+hh*hd:], md, 1, hi-lo+1, hd, nil, scores)
+		h := x.run(s, features, n, &cache)
+		if step == 0 && continuous {
+			s.predict(x.quantile, h, stats[:batch], nq, spread, nil)
+		}
+		if step+1 == steps {
+			prev = nil
+		}
+		out := full[step*o*nq : min(horizon, (step+1)*o)*nq]
+		s.predict(x.point, h, stats[:batch], nq, out, prev)
+		if prev != nil {
+			for path := range batch {
+				paths[path] = prev[path*o : (path+1)*o]
 			}
 		}
-		a := l.out.apply(att, n)
-		rmsNorm(a, a, md, l.postAttn, cfg.Eps)
-		addTo(a, h)
-		rmsNorm(xs, a, md, l.preFF, cfg.Eps)
-		f := l.ff0.apply(xs, n)
-		silu(f)
-		g := l.ff1.apply(f, n)
-		rmsNorm(g, g, md, l.postFF, cfg.Eps)
-		addTo(g, a)
-		h = g
+		n = o / p
 	}
-	cache.n = total
-	cache.masked = masked
+	return full, spread
+}
+
+// predict projects just the requested prefix of an output head. The two
+// passes combine after reversing the deciles of the negated series.
+func (s *scratch) predict(head residualBlock, h []float32, stats []runningStats, nq int, dst, prev []float32) {
+	mark := s.used
+	head.output.out, head.residual.out = len(dst), len(dst)
+	out := s.block(head, h, len(stats))
+	for path, st := range stats {
+		row := out[path*len(dst) : (path+1)*len(dst)]
+		for i, v := range row {
+			row[i] = v*st.sigma + st.mu
+		}
+		if prev != nil {
+			for t := range len(row) / nq {
+				prev[path*(len(row)/nq)+t] = row[t*nq+5]
+			}
+		}
+	}
+	copy(dst, out)
+	if len(stats) == 2 {
+		neg := out[len(dst):]
+		for i := 0; i < len(dst); i += nq {
+			dst[i] = (dst[i] - neg[i]) / 2
+			for q := 1; q < nq; q++ {
+				dst[i+q] = (dst[i+q] - neg[i+nq-q]) / 2
+			}
+		}
+	}
+	s.used = mark
+}
+
+// run consumes n new patches per path and returns their last states.
+func (x *timesfm) run(s *scratch, features []float32, n int, cache *kvCache) []float32 {
+	cfg := x.cfg
+	d := cfg.Hidden
+	rows := n * cache.batch
+	h := s.block(x.tokenizer, features, rows)
+	mark := s.used
+	xs := s.take(rows * d)
+	scores := s.take(cache.start + n)
+	layer := s.used
+	for li, l := range x.layers {
+		s.used = layer
+		rmsNorm(xs, h, d, l.preAttn, cfg.Eps)
+		qkv := s.project(l.qkv, xs, rows)
+		// Earlier positions in the last layer contribute keys and
+		// values but their outputs never reach the prediction heads.
+		keep := n
+		if li+1 == len(x.layers) {
+			keep = 1
+			h = suffix(h, h, cache.batch, n, keep, d)
+		}
+		live := cache.batch * keep
+		afterQKV := s.used
+		att := s.take(live * d)
+		x.attend(cache, li, n, keep, qkv, att, scores)
+		// The packed projections are dead once their keys and values
+		// have been cached. Reuse them for the attention residual.
+		a := qkv[:live*d]
+		l.out.apply(a, att, live)
+		rmsNorm(a, a, d, l.postAttn, cfg.Eps)
+		addTo(a, h)
+		rmsNorm(xs, a, d, l.preFF, cfg.Eps)
+		s.used = afterQKV
+		f := s.project(l.ff0, xs, live)
+		silu(f)
+		l.ff1.apply(h, f, live)
+		rmsNorm(h, h, d, l.postFF, cfg.Eps)
+		addTo(h, a)
+	}
+	cache.start += n
+	s.used = mark
 	return h
 }
 
-// rotate applies TimesFM's rotary embedding to one head's vector.
-func (x *timesfm) rotate(v []float32, pos float32) {
-	half := len(v) / 2
-	for i := 0; i < half; i++ {
-		ang := pos / x.timescale[i]
-		sin, cos := float32(math.Sin(float64(ang))), float32(math.Cos(float64(ang)))
-		a, b := v[i], v[i+half]
-		v[i] = a*cos - b*sin
-		v[i+half] = b*cos + a*sin
+// attend caches all n new keys and values per path and computes the
+// last keep queries. Each query can see only its own prefix.
+func (x *timesfm) attend(cache *kvCache, li, n, keep int, qkv, att, scores []float32) {
+	cfg := x.cfg
+	d, hd := cfg.Hidden, cfg.HeadDim
+	l := &x.layers[li]
+	if cache.start < cache.masked {
+		clear(att)
+	}
+	keys, values := cache.k[li*cache.layerStride:], cache.v[li*cache.layerStride:]
+	for path := range cache.batch {
+		base := path * cache.capacity
+		for i := range n {
+			pos := cache.start + i
+			if pos < cache.masked {
+				continue
+			}
+			rot := cache.rotations[(pos-cache.masked)*hd:][:hd]
+			row := qkv[(path*n+i)*3*d:][:3*d]
+			k := keys[(base+pos)*d:][:d]
+			copy(k, row[d:2*d])
+			copy(values[(base+pos)*d:], row[2*d:])
+			for j := 0; j < d; j += hd {
+				kr := k[j : j+hd]
+				rotate(kr, rot)
+				rmsNorm(kr, kr, hd, l.keyLN, cfg.Eps)
+				if i < n-keep {
+					continue
+				}
+				q := row[j : j+hd]
+				rotate(q, rot)
+				rmsNorm(q, q, hd, l.queryLN, cfg.Eps)
+				for u := range q {
+					q[u] *= l.scale[u]
+				}
+				lo := (base+cache.masked)*d + j
+				at := (path*keep+i-(n-keep))*d + j
+				attention(att[at:at+hd], q, keys[lo:], values[lo:], d, scores[:pos-cache.masked+1], nil, nil)
+			}
+		}
 	}
 }

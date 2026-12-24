@@ -177,11 +177,23 @@ func (f Frequency) season() int {
 	case f.Months > 0:
 		return 0
 	case f.Micros < microsPerDay && microsPerDay%f.Micros == 0:
-		return int(min(microsPerDay/f.Micros, 288))
+		return int(microsPerDay / f.Micros)
 	case f.Micros == microsPerDay:
 		return 7
 	case f.Micros == microsPerWeek:
 		return 52
+	}
+	return 0
+}
+
+// secondSeason adds a week of sub-daily steps or a year of days.
+// Only use exact sub-daily periods.
+func (f Frequency) secondSeason() int {
+	switch {
+	case f.Micros == microsPerDay:
+		return 365
+	case f.Micros > 0 && f.Micros < microsPerDay && microsPerDay%f.Micros == 0:
+		return int(microsPerWeek / f.Micros)
 	}
 	return 0
 }
@@ -317,6 +329,10 @@ func mean(v []float64) float64 {
 func quantileOf(v []float64, q float64) float64 {
 	s := slices.Clone(v)
 	slices.Sort(s)
+	return sortedQuantile(s, q)
+}
+
+func sortedQuantile(s []float64, q float64) float64 {
 	if len(s) == 0 {
 		return math.NaN()
 	}

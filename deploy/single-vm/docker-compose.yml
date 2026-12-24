@@ -216,7 +216,7 @@ services:
   # network, and it is not published on the host. Other engines use the
   # catalog through Igloo's port 8181 instead.
   lakekeeper:
-    image: quay.io/lakekeeper/catalog:v0.15.1
+    image: quay.io/lakekeeper/catalog:v0.15.3
     user: "65532:65532"
     <<: *locked-down
     restart: unless-stopped
@@ -233,7 +233,7 @@ services:
         condition: service_completed_successfully
 
   catalog-migrate:
-    image: quay.io/lakekeeper/catalog:v0.15.1
+    image: quay.io/lakekeeper/catalog:v0.15.3
     user: "65532:65532"
     <<: *locked-down
     networks: [metadata]
@@ -269,7 +269,7 @@ services:
   # Local S3-compatible object store, for machines without cloud storage.
   # Enabled by COMPOSE_PROFILES=local-storage in .env.
   storage:
-    image: rustfs/rustfs:1.0.7
+    image: rustfs/rustfs:1.1.0
     <<: *locked-down
     profiles: ["local-storage"]
     restart: unless-stopped
@@ -294,7 +294,7 @@ services:
       retries: 30
 
   create-bucket:
-    image: curlimages/curl:8.23.0
+    image: curlimages/curl:8.24.0
     <<: *locked-down
     profiles: ["local-storage"]
     entrypoint: ["sh", "-c"]

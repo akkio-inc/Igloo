@@ -75,6 +75,7 @@ type runs struct {
 	planSorted float64
 	planJoins  float64
 	planRows   float64
+	planWidth  float64
 	// peak is the most it held at its peak in its runs to their end on
 	// this replica, short of the share of memory at which it may have
 	// spilled (see ObservePeak); zero if none. It stands for planSet.

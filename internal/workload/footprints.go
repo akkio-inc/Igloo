@@ -1,6 +1,7 @@
 package workload
 
 import (
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -54,8 +55,24 @@ const LongUnfinished = 10 * time.Second
 // budget, that an estimate makes; a smaller one is none.
 const minReservationShare = 16
 
-// maxFootprints bounds the shapes kept; they are forgotten all at once.
+// maxFootprints bounds the keys kept in each history.
 const maxFootprints = 1 << 16
+
+// putHistory replaces one arbitrary key when a new key needs room. A
+// full history can still learn from repeats without evicting anything.
+// The caller holds the history's lock.
+func putHistory[V any](m *map[string]V, key string, value V) {
+	if *m == nil {
+		*m = make(map[string]V)
+	}
+	if _, known := (*m)[key]; !known && len(*m) >= maxFootprints {
+		for old := range *m {
+			delete(*m, old)
+			break
+		}
+	}
+	(*m)[key] = value
+}
 
 // footprints are what statements of each shape held at once, as of their
 // latest runs.
@@ -69,8 +86,8 @@ type footprints struct {
 }
 
 // footprint is what statements of a shape held at once: what its latest
-// completed runs held, and the most a run seen since, which ended before its
-// end, held.
+// completed runs held, and a lower bound from runs cut short. The latter
+// decays as more runs complete.
 type footprint struct {
 	runs       []int64
 	unfinished int64
@@ -83,16 +100,15 @@ type localTimes struct {
 	runs map[string][]time.Duration
 }
 
-// held is what statements of the shape hold, and whether a run that ended
-// before its end says so: the median of its latest runs, the lower one of two,
-// or more, what a run that ended early held.
-func (f *footprint) held() (int64, bool) {
-	var median int64
-	if len(f.runs) > 0 {
-		sorted := slices.Sorted(slices.Values(f.runs))
-		median = sorted[(len(sorted)-1)/2]
+// median is the lower median of the latest completed runs.
+func (f *footprint) median() int64 {
+	if len(f.runs) == 0 {
+		return 0
 	}
-	return max(median, f.unfinished), f.unfinished > median
+	var runs [footprintRuns]int64
+	n := copy(runs[:], f.runs)
+	slices.Sort(runs[:n])
+	return runs[(n-1)/2]
 }
 
 // ReadNothing says that a run read no bytes and took next to no CPU, as a statement
@@ -115,18 +131,15 @@ func (c *Controller) ObserveEmpty(shape string) {
 		return
 	}
 	fp := c.history.of(shape)
-	if len(fp.runs) == 0 {
+	if len(fp.runs) == 0 && fp.unfinished == 0 {
 		fp.runs = append(fp.runs, 0)
 	}
 	c.history.mu.Unlock()
 	k := &c.costs
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.runs == nil || len(k.runs) >= maxFootprints {
-		k.runs = make(map[string][]time.Duration)
-	}
 	if len(k.runs[shape]) == 0 {
-		k.runs[shape] = []time.Duration{0}
+		putHistory(&k.runs, shape, []time.Duration{0})
 	}
 }
 
@@ -139,16 +152,6 @@ func (f *footprint) most() int64 {
 	return m
 }
 
-// pick returns which of a statement's keys to go by (see Alike), and whether by the
-// most its runs took, not what they took most of the time: a statement whose text
-// with its literals has not run may be any of those alike but for them.
-func (c *Controller) pick(exact, shape string) (key string, most bool) {
-	if key = c.Alike(exact, shape); key != exact && exact != "" {
-		return key, true
-	}
-	return key, false
-}
-
 // Reserve returns what a statement is to reserve (see Estimate) and whether its runs
 // say so (seen), by those of the same text with the same literals if there are any,
 // and otherwise by the most any run alike but for its literals held. Those alike can
@@ -156,20 +159,23 @@ func (c *Controller) pick(exact, shape string) (key string, most bool) {
 // has, a dashboard's statements took seconds, and others of them with no runs of
 // their own, so estimated, reserved nothing, started together and spilled.
 func (c *Controller) Reserve(exact, shape string) (memory int64, seen bool) {
-	key, most := c.pick(exact, shape)
-	if !most {
-		_, seen = c.Footprint(key)
-		return c.Estimate(key), seen
+	if c == nil {
+		return 0, false
 	}
 	f := &c.history
 	f.mu.Lock()
-	fp, ok := f.held[key]
-	var held int64
-	if ok {
-		held = fp.most()
+	defer f.mu.Unlock()
+	fp := f.held[exact]
+	if fp == nil {
+		fp = f.held[shape]
+		if fp == nil {
+			return 0, false
+		}
+		if exact != "" {
+			return c.estimate(fp.most()), true
+		}
 	}
-	f.mu.Unlock()
-	return c.estimate(held), ok
+	return c.estimate(max(fp.median(), fp.unfinished)), true
 }
 
 // Alike returns which of a statement's two keys to go by, what it reserves and how
@@ -184,7 +190,10 @@ func (c *Controller) Alike(exact, shape string) string {
 	if c == nil || exact == "" {
 		return shape
 	}
-	if _, _, ok := c.footprint(exact); ok {
+	c.history.mu.Lock()
+	known := c.history.held[exact] != nil
+	c.history.mu.Unlock()
+	if known {
 		return exact
 	}
 	return shape
@@ -192,10 +201,7 @@ func (c *Controller) Alike(exact, shape string) string {
 
 // setOnWorkers records where key's latest run ran. f.mu is held.
 func (f *footprints) setOnWorkers(key string, on bool) {
-	if f.onWorkers == nil || len(f.onWorkers) >= maxFootprints {
-		f.onWorkers = make(map[string]bool)
-	}
-	f.onWorkers[key] = on
+	putHistory(&f.onWorkers, key, on)
 }
 
 // ObserveOnWorkers records a run of key that ran on workers: it says nothing of what
@@ -255,7 +261,9 @@ func (c *Controller) Observe(shape string, footprint int64) {
 	if len(fp.runs) > footprintRuns {
 		fp.runs = fp.runs[len(fp.runs)-footprintRuns:]
 	}
-	fp.unfinished = 0
+	// One small result (for example, a different date) is weak evidence
+	// against a previous failure. Repeated completions retire the bound.
+	fp.unfinished = fp.unfinished/4*3 + fp.unfinished%4*3/4
 }
 
 // ObserveTook records how long a statement of shape took on this replica in a
@@ -272,14 +280,11 @@ func (c *Controller) ObserveTook(shape string, took time.Duration) {
 	k := &c.took
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.runs == nil || len(k.runs) >= maxFootprints {
-		k.runs = make(map[string][]time.Duration)
-	}
 	runs := append(k.runs[shape], took)
 	if len(runs) > footprintRuns {
 		runs = runs[len(runs)-footprintRuns:]
 	}
-	k.runs[shape] = runs
+	putHistory(&k.runs, shape, runs)
 }
 
 // Took is how long statements of shape take on this replica, the median of
@@ -310,19 +315,19 @@ func (c *Controller) ObserveUnfinished(shape string, held int64) {
 	}
 	fp := c.history.of(shape)
 	defer c.history.mu.Unlock()
+	if held > 0 {
+		fp.runs = slices.DeleteFunc(fp.runs, func(n int64) bool { return n == 0 })
+	}
 	fp.unfinished = max(fp.unfinished, held)
 }
 
 // of returns shape's footprint, a new one if it has none, with f.mu held.
 func (f *footprints) of(shape string) *footprint {
 	f.mu.Lock()
-	if f.held == nil || len(f.held) >= maxFootprints {
-		f.held = make(map[string]*footprint)
-	}
 	fp := f.held[shape]
 	if fp == nil {
 		fp = &footprint{}
-		f.held[shape] = fp
+		putHistory(&f.held, shape, fp)
 	}
 	return fp
 }
@@ -348,8 +353,8 @@ func (c *Controller) Estimate(shape string) int64 {
 	if c == nil || shape == "" || c.history.fraction == 0 || c.budget <= 0 {
 		return 0
 	}
-	held, _, _ := c.footprint(shape)
-	return c.estimate(held)
+	memory, _ := c.Reserve(shape, shape)
+	return memory
 }
 
 // estimate is the reservation for what statements held: none under a sixteenth of the
@@ -358,7 +363,11 @@ func (c *Controller) estimate(held int64) int64 {
 	if c == nil || c.history.fraction == 0 || c.budget <= 0 {
 		return 0
 	}
-	r := int64(float64(held) * c.history.fraction)
+	bytes := float64(held) * c.history.fraction
+	if bytes >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	r := int64(bytes)
 	if r < c.budget/minReservationShare {
 		return 0
 	}
@@ -401,6 +410,11 @@ func (c *Controller) footprint(shape string) (held int64, unfinished, ok bool) {
 	if !ok {
 		return 0, false, false
 	}
-	held, unfinished = fp.held()
-	return held, unfinished, true
+	median := fp.median()
+	if median == 0 && len(fp.runs) > 0 {
+		// A completed run that held nothing is still a measurement of
+		// zero. Reserve keeps the decaying bound for admission.
+		return 0, false, true
+	}
+	return max(median, fp.unfinished), fp.unfinished > median, true
 }

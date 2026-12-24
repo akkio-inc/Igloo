@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -157,10 +159,11 @@ type planStats struct {
 	timestamp map[string]bool
 	// bounds are the columns' bounds, as span is of them; date the columns
 	// that are dates.
-	bounds  map[string][2]float64
-	date    map[string]bool
-	tables  []*Table
-	threads int
+	bounds   map[string][2]float64
+	date     map[string]bool
+	integral map[string]bool
+	tables   []*Table
+	threads  int
 	// learned are the rows operators made before (see learned), if any;
 	// with observe, the plan's estimates are the rows its operators made in
 	// a run, and walking it teaches learned.
@@ -169,6 +172,10 @@ type planStats struct {
 	// exact says the plan's estimates are the rows its operators made, as
 	// when observing: they are taken as they are.
 	exact bool
+	// recentPlans keeps a copy of these statistics before planOf runs.
+	// Publish the completed profile once so ObservePeak can use it
+	// without re-planning or reading file statistics a second time.
+	prediction *atomic.Pointer[estimateProfile]
 }
 
 // newPlanStats collects the columns of a plan's tables, for a machine of
@@ -184,24 +191,49 @@ func newPlanStats(stages []*Stage, threads int) planStats {
 			}
 		}
 	}
-	return tableStats(tables, threads)
+	st := tableStats(tables, threads)
+	st.prediction = new(atomic.Pointer[estimateProfile])
+	return st
+}
+
+func finite(x float64) bool {
+	return !math.IsNaN(x) && !math.IsInf(x, 0)
+}
+
+func bounded(x, lo, hi float64) float64 {
+	if math.IsNaN(x) {
+		return lo
+	}
+	return max(lo, min(hi, x))
+}
+
+func integerType(typ string) bool {
+	switch strings.ToUpper(strings.TrimSpace(typ)) {
+	case "TINYINT", "UTINYINT", "SMALLINT", "USMALLINT", "INTEGER", "UINTEGER",
+		"BIGINT", "UBIGINT", "HUGEINT", "UHUGEINT", "DATE":
+		return true
+	}
+	return false
 }
 
 // tableStats collects the columns of tables, for a machine of threads DuckDB
 // threads.
 func tableStats(tables []*Table, threads int) planStats {
 	st := planStats{width: map[string]float64{}, distinct: map[string]float64{}, owner: map[string]string{}, span: map[string]float64{},
-		timestamp: map[string]bool{}, bounds: map[string][2]float64{}, date: map[string]bool{}, tables: tables, threads: max(threads, 1)}
+		timestamp: map[string]bool{}, bounds: map[string][2]float64{}, date: map[string]bool{}, integral: map[string]bool{}, tables: tables, threads: max(threads, 1)}
 	owners := map[string]map[string]bool{}
 	for _, t := range tables {
 		for _, c := range t.Columns {
 			name := strings.ToLower(c.Name)
 			if owners[name] == nil {
 				owners[name] = map[string]bool{}
+				st.integral[name] = integerType(c.Type)
+			} else {
+				st.integral[name] = st.integral[name] && integerType(c.Type)
 			}
-			owners[name][strings.ToLower(t.Schema+"."+t.Name)] = true
+			owners[name][t.key()] = true
 			st.width[name] = max(st.width[name], memoryBytes(c.Type))
-			if b, ok := t.Bounds[name]; ok && b[1] >= b[0] {
+			if b, ok := t.Bounds[name]; ok && b[1] >= b[0] && finite(b[1]-b[0]) {
 				st.span[name] = max(st.span[name], b[1]-b[0]+1)
 				if old, seen := st.bounds[name]; seen {
 					b = [2]float64{min(old[0], b[0]), max(old[1], b[1])}
@@ -269,25 +301,49 @@ func memoryBytes(typ string) float64 {
 // groups are as many rows as rowGroupRows makes of its bytes. Scans run
 // one pipeline at a time, so the largest counts.
 const (
+	minRowGroup     = 122_880
+	vectorRows      = 2048
+	bufferBlock     = 256 << 10
 	scanChunkShare  = 3.0
 	scanThreadBytes = 11 << 20
 	scanWidthShare  = 0.135
 )
 
-// scanBytes is what a scan of t's columns cols, width bytes wide a row,
-// holds on threads threads.
-func scanBytes(t *Table, cols []column, threads int) float64 {
+// The number of row groups limits how many readers can work at once.
+// Interpolate between the smallest row groups and the size inferred from
+// the table's compressed bytes.
+func scanLanes(t *Table, cores float64) float64 {
 	if t == nil || t.Rows <= 0 {
 		return 0
 	}
-	rows := float64(rowGroupRows(t))
-	busy := min(float64(threads), math.Ceil(float64(t.Rows)/rows))
-	if compressed, ok := columnsBytes(t, cols); ok {
-		return busy * scanChunkShare * compressed * min(rows/float64(t.Rows), 1)
+	total := float64(t.Rows)
+	small := min(cores, math.Ceil(total/minRowGroup))
+	large := min(cores, math.Ceil(total/float64(rowGroupRows(t))))
+	return max(1, math.Sqrt(max(1, small)*max(1, large)))
+}
+
+// scanBytes returns the larger of compressed read-ahead and the readers'
+// decoding buffers, and how much of it is due to those buffers alone.
+func scanBytes(t *Table, cols []column, threads int) (float64, float64) {
+	if t == nil || t.Rows <= 0 {
+		return 0, 0
 	}
-	// No more than the columns take whole, about as often over: a table of
-	// a few rows holds next to nothing.
-	return min(busy*(scanThreadBytes+scanWidthShare*min(rows, float64(t.Rows))*width(cols)), scanChunkShare*float64(t.Rows)*width(cols))
+	rows := float64(rowGroupRows(t))
+	total := float64(t.Rows)
+	busy := min(float64(threads), math.Ceil(total/rows))
+	if compressed, ok := columnsBytes(t, cols); ok {
+		physical := busy * scanChunkShare * compressed * min(rows/total, 1)
+		perReader := float64(bufferBlock)
+		localRows := min(rows, total/max(busy, 1))
+		for _, c := range cols {
+			decoded := localRows * max(c.width, 4)
+			perReader += min(1<<20, max(vectorRows*max(c.width, 4), decoded))
+		}
+		scratch := min(busy*min(float64(scanThreadBytes), perReader), scanChunkShare*total*width(cols))
+		return max(physical, scratch), max(0, scratch-physical)
+	}
+	return min(busy*(scanThreadBytes+scanWidthShare*min(rows, total)*width(cols)),
+		scanChunkShare*total*width(cols)), 0
 }
 
 // columnsBytes is what cols take in t's data files, compressed; ok is
@@ -299,7 +355,7 @@ func columnsBytes(t *Table, cols []column) (float64, bool) {
 	var sum float64
 	for _, c := range cols {
 		n, ok := t.ColumnBytes[c.name]
-		if !ok {
+		if !ok || n <= 0 {
 			return 0, false
 		}
 		sum += float64(n)
@@ -311,11 +367,11 @@ func columnsBytes(t *Table, cols []column) (float64, bool) {
 // about 16 MiB of its compressed bytes a row (see filerewrite.TargetRows),
 // 500,000 where its bytes are not known.
 func rowGroupRows(t *Table) int64 {
-	const target, least, most, unknown = 16 << 20, 122_880, 16 << 20, 500_000
+	const target, most, unknown = 16 << 20, 16 << 20, 500_000
 	if t.Bytes <= 0 || t.Rows <= 0 {
 		return unknown
 	}
-	return min(max(int64(float64(target)*float64(t.Rows)/float64(t.Bytes)), least), most)
+	return int64(bounded(float64(target)*float64(t.Rows)/float64(t.Bytes), minRowGroup, most))
 }
 
 // memoryScale corrects the working sets DuckDB's plans give by what
@@ -339,12 +395,12 @@ const (
 
 // observe takes in a statement estimated to hold set bytes that held peak.
 func (m *memoryScale) observe(set, peak float64) {
-	if set < scaleFloor || peak < scaleFloor {
+	if set < scaleFloor || peak < scaleFloor || !finite(set) || !finite(peak) {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.log = 0.9*m.log + 0.1*math.Log(peak/set)
+	m.log = 0.9*m.log + 0.1*bounded(math.Log(peak/set), -math.Log(12), math.Log(12))
 	m.log = max(min(m.log, math.Log(scaleBound)), -math.Log(scaleBound))
 	m.count++
 }
@@ -373,7 +429,16 @@ func (co *Coordinator) ObservePeak(key string, peak int64) {
 		return
 	}
 	if r, ok := co.history.get(key); ok && r.planSet > 0 {
-		co.memory.observe(r.planSet, float64(peak))
+		set := r.planSet
+		var p *estimateProfile
+		if _, st, found := co.plans.get(key); found && st.prediction != nil {
+			p = st.prediction.Load()
+			if p != nil {
+				set = p.raw.peak
+			}
+		}
+		co.memory.observe(set, float64(peak))
+		co.learned.observeResources(p, float64(peak), r.local, co.memory.scale(), co.opts.Cores)
 	}
 	co.history.update(key, func(r *runs) { r.peak = max(r.peak, float64(peak)) })
 }
@@ -382,6 +447,7 @@ func (co *Coordinator) ObservePeak(key string, peak int64) {
 type heldPart struct {
 	op          string
 	rows, bytes float64
+	scratch     float64 // temporary buffers in excess of the rows themselves
 }
 
 // workingSetOf estimates the bytes a statement whose DuckDB plan is plan
@@ -397,14 +463,16 @@ func workingSetOf(plan string, st planStats) (float64, []heldPart, error) {
 // planEstimate is what one machine does with a statement, by DuckDB's plan
 // of it: set is its working set and parts what each operator holds; bytes
 // what it reads of tables cold, each table's columns its scans project
-// once, a hundredth of them for a table every scan of which is filtered
-// by a constant (zero where no scan's table is known); work the
-// core-seconds its operators take (see operatorWork).
+// once, allowing for filters by constants (zero where no scan's table
+// is known); work the core-seconds its operators take (see operatorWork).
 type planEstimate struct {
 	set   float64
 	parts []heldPart
 	bytes int64
 	work  float64
+	// width is the bytes of files a row its scans read takes, zero where not
+	// known: bytes over the rows of the same tables, filters allowed for alike.
+	width float64
 	// keeps is the share of the rows its scans read that its result has,
 	// up to maxKeeps: about 1 for a copy, next to nothing for an
 	// aggregate's few groups.
@@ -448,6 +516,42 @@ func topAggregate(n *planNode) bool {
 	return false
 }
 
+// A pipeline's live state is retained during consumption of its output.
+// Its peak also includes state which can be released before consumption.
+type lifetime struct {
+	peak, live float64
+}
+
+func pipeline(name string, inputs []lifetime, own float64) lifetime {
+	var in lifetime
+	for _, c := range inputs {
+		in.peak = max(in.peak, c.peak)
+		in.live = max(in.live, c.live)
+	}
+	if len(inputs) == 2 {
+		a, b := inputs[0], inputs[1]
+		switch {
+		case name == "CTE":
+			return lifetime{
+				peak: max(a.peak, a.live+b.peak),
+				live: a.live + b.live,
+			}
+		case strings.Contains(name, "JOIN") || name == "CROSS_PRODUCT":
+			return lifetime{
+				peak: max(b.peak, b.live+own, a.peak+own),
+				live: a.live + own,
+			}
+		}
+	}
+	if strings.HasSuffix(name, "DELIM_JOIN") && len(inputs) > 1 {
+		return lifetime{peak: in.peak + own, live: in.live + own}
+	}
+	if own > 0 {
+		return lifetime{peak: max(in.peak, in.live+own), live: own}
+	}
+	return in
+}
+
 // planOf estimates a statement by its DuckDB plan (see planEstimate).
 func planOf(plan string, st planStats) (planEstimate, error) {
 	var roots []*planNode
@@ -458,11 +562,16 @@ func planOf(plan string, st planStats) (planEstimate, error) {
 		return planEstimate{}, errors.New("an empty plan")
 	}
 	w := &setWalker{st: st, ctes: map[string]cte{}}
-	var result float64
+	if st.learned != nil && !st.observe && !st.exact {
+		w.profile = &estimateProfile{shape: hashStart, template: hashStart, exact: hashStart,
+			threads: float64(st.threads), cores: w.cores(), family: "SCAN"}
+	}
+	var result, peak float64
 	var columns int
 	aggregated := false
 	for _, r := range roots {
 		rows, cols := w.walk(r)
+		peak = max(peak, w.stage.peak)
 		result = rows.ours
 		if result <= 0 {
 			result = rows.duck
@@ -482,10 +591,12 @@ func planOf(plan string, st planStats) (planEstimate, error) {
 		result = min(result, aggregateKeeps*w.scanned)
 	}
 	if w.scanHeld > 0 {
-		w.parts = append(w.parts, heldPart{op: "SCAN", bytes: w.scanHeld})
+		w.parts = append(w.parts, heldPart{op: "SCAN", bytes: w.scanHeld, scratch: w.scanScratch})
 	}
-	out := planEstimate{parts: w.parts, work: w.work, bytes: w.bytes(), fields: result * float64(max(columns, 1)), rows: result}
-	var joins, all float64
+	cold, decoded, width := w.readBytes()
+	out := planEstimate{parts: w.parts, bytes: cold, width: width, fields: result * float64(max(columns, 1)), rows: result}
+	var joins, all, scratch float64
+	largest := w.scanHeld
 	for _, p := range w.parts {
 		op := strings.ToUpper(p.op)
 		if strings.Contains(op, "ORDER_BY") || strings.Contains(op, "WINDOW") {
@@ -494,7 +605,16 @@ func planOf(plan string, st planStats) (planEstimate, error) {
 		if strings.Contains(op, "JOIN") {
 			joins += p.bytes
 		}
+		if w.profile != nil {
+			if p.bytes > largest {
+				largest, w.profile.family = p.bytes, op
+			}
+			if strings.Contains(op, "JOIN") || strings.Contains(op, "GROUP_BY") {
+				w.profile.hash += p.bytes
+			}
+		}
 		all += p.bytes
+		scratch += p.scratch
 	}
 	if all > 0 {
 		out.joins = joins / all
@@ -505,15 +625,39 @@ func planOf(plan string, st planStats) (planEstimate, error) {
 			out.keeps = min(out.keeps, aggregateKeeps)
 		}
 	}
-	for _, p := range w.parts {
-		out.set += p.bytes
+	// The allocator can keep pages from an earlier pipeline. Discount more
+	// of them as the share of the plan released before its peak grows.
+	out.set = all
+	if released := all - w.scanHeld - peak; peak > 0 && released > bufferBlock {
+		out.set -= released * math.Sqrt(released/all)
+	}
+	if w.physicalScans > 0 && w.scanned > 0 {
+		fill := min(1.0, w.scanned/minRowGroup)
+		fixed := (1 << 20) * (1.4 + 1.1*math.Sqrt(float64(min(w.physicalScans, 16)))) * (fill * fill)
+		if extra := max(0, fixed-0.8*scratch); extra > 0 {
+			out.parts = append(out.parts, heldPart{op: "BUFFERS", bytes: extra})
+			out.set += extra
+		}
+	}
+	out.work = w.coreSeconds(decoded)
+	if p := w.profile; p != nil {
+		p.raw = resources{peak: out.set, seconds: out.work / p.cores}
+		p.io, p.scanHeld, p.held = float64(out.bytes), w.scanHeld, max(0, out.set-w.scanHeld)
+		p.work, p.serial = w.work, w.underfill
+		p.ioTime = p.io / (p.cores * coldRateAt(p.threads/p.cores))
+		if st.prediction != nil {
+			st.prediction.Store(p)
+		}
+		st.learned.adjust(p, &out)
 	}
 	return out, nil
 }
 
 type setWalker struct {
-	st    planStats
-	parts []heldPart
+	st      planStats
+	stage   lifetime
+	profile *estimateProfile
+	parts   []heldPart
 	// unknown names a scan whose rows nothing estimates.
 	unknown string
 	// ctes are the rows of the plan's common table expressions, by index,
@@ -522,13 +666,18 @@ type setWalker struct {
 	ctes  map[string]cte
 	scans []scanRead
 	work  float64
+	// Seconds lost to idle cores on small inputs, and setup time for
+	// readers that cannot overlap with the longest setup.
+	underfill, setup, largestSetup float64
+	physicalScans, hashJoins       int
 	// scanned is the rows of the tables its scans read.
 	scanned float64
 	// scanHeld is what its largest scan's readers hold (see scanBytes).
-	scanHeld float64
+	scanHeld, scanScratch float64
 	// filterIn are the columns of the input of the filter being estimated
 	// (see valuesShare).
-	filterIn []column
+	filterIn    []column
+	filterTable *Table
 	// delim is the correlated subquery the walk is in (see delimScope).
 	delim delimScope
 }
@@ -542,8 +691,8 @@ type setWalker struct {
 // DuckDB took each DELIM_SCAN of such a report for every row of the largest
 // table it read, 282 million, where it made 189,000.
 type delimScope struct {
-	rows float64
-	cols int
+	rows, scale float64
+	cols        int
 }
 
 // cte is a common table expression's rows and columns, for its scans.
@@ -552,38 +701,61 @@ type cte struct {
 	cols []column
 }
 
-// scanRead is what a scan reads of a table: the columns it projects, and
-// whether it is filtered by a constant, or by one row's value.
+// scanRead records the columns needed by a scan, whether it can skip
+// row groups by value, and the share and count of rows surviving it.
 type scanRead struct {
 	t         *Table
 	cols      columnSet
 	selective bool
+	share     float64
+	rows      float64
 }
 
-// bytes is what the scans read cold: each table's columns once, a
-// hundredth of them where every scan of the table is filtered so.
-func (w *setWalker) bytes() int64 {
-	cols, all := map[*Table]columnSet{}, map[*Table]bool{}
+// readBytes counts a table's columns once across its scans. A value
+// predicate can skip row groups. Other filters still need the cold read
+// but can avoid decoding some pages from cache. Interpolate between the
+// full column and the surviving rows for that part of the work. width is
+// the cold bytes a row of those tables takes, zero where a table's rows are
+// not known.
+func (w *setWalker) readBytes() (cold int64, decoded, width float64) {
+	type read struct {
+		cols          columnSet
+		cold, decoded float64
+	}
+	reads := map[*Table]*read{}
 	var order []*Table
 	for _, s := range w.scans {
-		if _, seen := cols[s.t]; !seen {
-			order, all[s.t] = append(order, s.t), true
-			cols[s.t] = columnSet{}
+		r := reads[s.t]
+		if r == nil {
+			order = append(order, s.t)
+			r = &read{cols: columnSet{}}
+			reads[s.t] = r
 		}
-		for c := range s.cols {
-			cols[s.t][c] = true
+		maps.Copy(r.cols, s.cols)
+		fetch, decode := 1.0, 1.0
+		if s.selective {
+			fetch = max(filterSelectivity, min(1, s.share))
+			decode = fetch
+		} else if len(s.t.ColumnBytes) > 0 && s.share > 0 {
+			decode = math.Sqrt(min(1, s.share))
 		}
-		all[s.t] = all[s.t] && s.selective
+		r.cold = max(r.cold, fetch)
+		r.decoded = max(r.decoded, decode)
 	}
-	var total int64
+	var total, rows float64
+	counted := true
 	for _, t := range order {
-		b := cols[t].bytes(t)
-		if all[t] {
-			b = int64(float64(b) * filterSelectivity)
-		}
-		total += b
+		r := reads[t]
+		b := float64(r.cols.bytes(t))
+		total += b * r.cold
+		decoded += b * r.decoded
+		rows += float64(max(t.Rows, 0)) * r.cold
+		counted = counted && t.Rows > 0
 	}
-	return total
+	if counted && rows > 0 {
+		width = total / rows
+	}
+	return int64(bounded(total, 0, 1<<62)), decoded, width
 }
 
 // What a row costs DuckDB's operators, in seconds of a thread, fitted to the
@@ -632,6 +804,11 @@ const (
 // holistic matches an aggregate over all of a group's values, which it keeps.
 var holistic = regexp.MustCompile(`(?i)\b(list|array_agg|string_agg|median|quantile\w*|mode|approx_quantile|histogram)\(`)
 
+func physicalScan(name string) bool {
+	return name == "ICEBERG_SCAN" || name == "TABLE_SCAN" || name == "SEQ_SCAN" ||
+		name == "PARQUET_SCAN" || name == "INDEX_SCAN" || strings.HasPrefix(name, "READ_")
+}
+
 // operatorWork is the core-seconds an operator n takes, by the rows its
 // children made, in, and it made, out, as made of columns cols; flattens says
 // it is within a delim join's subquery that unnests a row's own columns (see
@@ -645,7 +822,7 @@ func operatorWork(n *planNode, in []rowsEstimate, out rowsEstimate, cols []colum
 	ordered := func(rows float64) float64 { return rows * math.Log2(max(rows, 2)) * orderedRowCost }
 	var cost float64
 	switch {
-	case len(in) == 0 && (name == "ICEBERG_SCAN" || name == "TABLE_SCAN" || name == "SEQ_SCAN" || strings.HasPrefix(name, "READ_")):
+	case len(in) == 0 && physicalScan(name):
 		cost = out.ours * (scanRowCost + scanByteCost*width(cols))
 	case strings.HasSuffix(name, "DELIM_JOIN") && len(in) > 0:
 		cost = in[0].ours * delimInCost
@@ -672,7 +849,12 @@ func operatorWork(n *planNode, in []rowsEstimate, out rowsEstimate, cols []colum
 			cost = all * windowRowCost
 		}
 	case name == "ORDER_BY":
-		cost = ordered(all)
+		// Beyond a key and a row pointer, a wide sort also moves the
+		// payload through each pass.
+		payload := max(0, width(cols)-2*planExprWidth)
+		cost = all * math.Log2(max(all, 2)) * (orderedRowCost + payload*scanByteCost)
+	case name == "TOP_N":
+		cost = all * (4e-9 + 1.6e-9*math.Log2(max(2, out.ours)))
 	case name == "UNNEST", name == "INOUT_FUNCTION" && unnestFunction(n):
 		if _, written := writtenValues(n); written || flattens {
 			cost = out.ours * writtenUnnestCost
@@ -683,6 +865,67 @@ func operatorWork(n *planNode, in []rowsEstimate, out rowsEstimate, cols []colum
 		cost = all * filterInCost
 	}
 	return cost / operatorShare
+}
+
+// The operator costs were measured on a 16-core replica. Estimate the
+// idle portion of that many cores, or fewer for a smaller thread pool.
+// The router divides the resulting core-seconds by the machine's cores.
+func (w *setWalker) cores() float64 {
+	return float64(min(16, max(1, w.st.threads)))
+}
+
+func (w *setWalker) coreSeconds(decoded float64) float64 {
+	cores := w.cores()
+	start := 0.014 + 0.0016*float64(min(w.physicalScans, 10))
+	idle := w.underfill
+	if w.hashJoins > 0 && w.physicalScans > 1 {
+		start = 0.0125 + max(0, w.setup-w.largestSetup)
+	} else {
+		idle *= 0.58
+	}
+	// Even a warm scan must read the projected column chunks from cache.
+	// The cost of a cold read is accounted for separately in cost.go.
+	read := 0.035 * decoded / coldRateAt(float64(w.st.threads)/cores)
+	// operatorShare already includes part of query startup. Treat
+	// startup as a floor once that allowance covers it.
+	return max(w.work+idle*cores, read) + max(0, start*cores-(1-operatorShare)*w.work)
+}
+
+// accountWork adds the cost of the operator and the time its pipeline
+// cannot use all cores, for example when probing just a few row groups.
+func (w *setWalker) accountWork(n *planNode, in []rowsEstimate, out rowsEstimate, cols []column, flattens bool) {
+	work := operatorWork(n, in, out, cols, flattens)
+	w.work += work
+	cores := w.cores()
+	if cores <= 1 {
+		return
+	}
+	shortfall := func(work, lanes float64) float64 {
+		if lanes <= 0 || lanes >= cores || work <= 0 {
+			return 0
+		}
+		return work * (1/max(1, lanes) - 1/cores)
+	}
+	name := strings.ToUpper(n.Name)
+	switch {
+	case len(in) == 0 && physicalScan(name) && out.lanes > 0:
+		w.underfill += shortfall(work, out.lanes)
+		setup := max(0, 0.002-work/max(1, out.lanes))
+		w.setup += setup
+		w.largestSetup = max(w.largestSetup, setup)
+	case name == "FILTER" && len(in) == 1:
+		w.underfill += shortfall(work, in[0].lanes)
+	case name == "HASH_JOIN" && len(in) == 2:
+		probe := in[0].ours*joinProbeCost + min(in[0].ours, out.ours)*joinOutCost
+		build := in[1].ours * joinBuildCost
+		w.underfill += shortfall(probe/operatorShare, in[0].lanes)
+		// The local build is tied to the scan. The merge of the hash
+		// partitions, like the merge for a grouping, can use all cores.
+		w.underfill += 0.38 * shortfall(build/operatorShare, in[1].lanes)
+	case (strings.HasSuffix(name, "GROUP_BY") || name == "UNGROUPED_AGGREGATE") && len(in) == 1:
+		local := in[0].ours * aggregateInCost / operatorShare
+		w.underfill += 0.38 * shortfall(local, in[0].lanes)
+	}
 }
 
 // notDistinct is how many of conds compare columns IS NOT DISTINCT FROM, as a
@@ -705,13 +948,20 @@ type column struct {
 	table string
 	// span is how many values its bounds allow it, zero if not known.
 	span float64
+	// domain is the unfiltered distinct count. limitedSpan is the part
+	// of the original bounds still possible after a range filter.
+	domain, limitedSpan float64
+	source              int // one-based index in scans, to distinguish a self-join
 }
 
 // estimate is an operator's rows: as DuckDB estimates them, and as the
 // distinct counts of its join keys correct that (see walk); kept is the
 // share of the rows of its tables its filters keep, 1 where none do or
 // it is not known.
-type rowsEstimate struct{ duck, ours, kept float64 }
+type rowsEstimate struct {
+	duck, ours, kept float64
+	lanes            float64 // parallel readers feeding this pipeline, zero if unknown
+}
 
 // scaled is DuckDB's estimate of rows d corrected as an operator's input,
 // in, was: by the ratio of ours to DuckDB's.
@@ -720,6 +970,95 @@ func (in rowsEstimate) scaled(d float64) float64 {
 		return d
 	}
 	return d * in.ours / in.duck
+}
+
+// adaptGroups accounts for keys that survive a change in the input row
+// estimate. A common key is likely to remain even after most rows go.
+func adaptGroups(in rowsEstimate, groups []column, card, ndv, base float64) float64 {
+	if len(groups) == 0 || in.duck <= 0 || in.ours <= 0 || card <= 0 ||
+		ndv <= base || base <= 0 || !finite(ndv) || !finite(base) ||
+		in.ours == in.duck || card > in.duck {
+		return base
+	}
+	var named, supported, restricted float64
+	for _, c := range groups {
+		if c.name != "" {
+			named++
+		}
+		if c.distinct > 0 {
+			supported++
+		}
+		if c.limitedSpan > 0 || (c.domain > 0 && c.distinct > 0 &&
+			c.distinct < c.domain && c.distinct < in.ours) {
+			restricted++
+		}
+	}
+	k := float64(len(groups))
+	reliability := math.Sqrt((supported / k) * (named / k))
+	if reliability <= 0 {
+		return base
+	}
+	ratio := in.ours / in.duck
+	density := bounded(card/in.duck, 0, 1)
+	upper := min(ndv, in.ours)
+	if upper <= base {
+		return base
+	}
+	var alternative, trust float64
+	if ratio < 1 {
+		survive := -math.Expm1(math.Log1p(-ratio) / max(density, 1e-15))
+		alternative = min(upper, card*survive)
+		saturation := min(1, card/max(ndv, 1))
+		trust = reliability * (0.42 + 0.43*math.Sqrt(saturation)) *
+			(1 - density) * (0.30 + 0.70*(1-restricted/k))
+	} else {
+		old := groupsOf(ndv, in.duck)
+		if old <= 0 {
+			return base
+		}
+		alternative = min(upper, card*groupsOf(ndv, in.ours)/old)
+		trust = reliability * math.Sqrt(density) * 0.82
+	}
+	if alternative <= base || !finite(alternative) || trust <= 0 {
+		return base
+	}
+	return min(upper, base*math.Exp(bounded(trust, 0, 1)*math.Log(alternative/base)))
+}
+
+// Combining independent dimensions by dampening every secondary key
+// can impose a false upper bound. Use the optimizer as additional
+// evidence, but only when it disagrees with that bound and keys have
+// distinct, known sources.
+func groupDomain(groups []column, damped, proposed, in float64) float64 {
+	if len(groups) < 2 || damped <= 0 || !finite(damped) ||
+		min(proposed, in) <= damped {
+		return damped
+	}
+	byTable := map[string]float64{}
+	for _, c := range groups {
+		if c.table == "" || c.distinct <= 0 {
+			return damped
+		}
+		d := c.distinct
+		if c.limitedSpan > 0 {
+			d = min(d, c.limitedSpan)
+		}
+		byTable[c.table] = max(byTable[c.table], d)
+	}
+	if len(byTable) < 2 {
+		return damped
+	}
+	independent := 1.0
+	for _, k := range slices.Sorted(maps.Keys(byTable)) {
+		independent = min(in, independent*max(1, byTable[k]))
+	}
+	upper := min(independent, proposed, in)
+	if upper <= damped {
+		return damped
+	}
+	density := min(1, proposed/max(in, 1))
+	trust := math.Sqrt(density) * float64(len(byTable)-1) / float64(len(groups)-1)
+	return damped * math.Exp(trust*math.Log(upper/damped))
 }
 
 // walk adds what n and its children hold, and returns n's rows and its
@@ -732,14 +1071,24 @@ func (in rowsEstimate) scaled(d float64) float64 {
 // the larger distinct count of each pair of keys, and the operators above
 // it are corrected by as much.
 func (w *setWalker) walk(n *planNode) (made rowsEstimate, madeCols []column) {
+	if n == nil {
+		w.unknown = "missing operator"
+		w.stage = lifetime{}
+		return rowsEstimate{}, nil
+	}
 	name := strings.ToUpper(n.Name)
+	if w.profile != nil {
+		w.profile.node(n, name)
+	}
 	var rows []rowsEstimate
+	var stages []lifetime
 	var outs [][]column
 	// Where each child's parts and scans begin, and end, the last.
 	parts, scans := []int{len(w.parts)}, []int{len(w.scans)}
 	outer := w.delim
 	for i, c := range n.Children {
 		r, o := w.walk(c)
+		stages = append(stages, w.stage)
 		rows, outs = append(rows, r), append(outs, o)
 		parts, scans = append(parts, len(w.parts)), append(scans, len(w.scans))
 		if name == "CTE" && i == 0 {
@@ -747,15 +1096,32 @@ func (w *setWalker) walk(n *planNode) (made rowsEstimate, madeCols []column) {
 		}
 		if strings.HasSuffix(name, "DELIM_JOIN") && i == 0 {
 			// Its subquery's, after its input (see delimScope).
-			w.delim = delimScope{rows: r.ours, cols: notDistinct(n.strs("Conditions"))}
+			w.delim = delimScope{rows: r.ours, scale: r.scaled(1), cols: notDistinct(n.strs("Conditions"))}
 		}
 	}
 	w.delim = outer
-	defer func() { w.work += operatorWork(n, rows, made, madeCols, w.delim.cols > 0) }()
 	if name == "UNION" && len(rows) > 1 {
 		w.largestBranch(parts)
 	}
 	card, ok := n.cardinality()
+	start := len(w.parts)
+	defer func() {
+		// A profile reports output rows, including any multiplication by
+		// joins or UNNEST. Pass those counts upstream unchanged.
+		if ok && (w.st.observe || w.st.exact) {
+			made.ours, made.duck = card, card
+		}
+		if w.st.observe {
+			return
+		}
+		made.ours = bounded(made.ours, 0, 1e20)
+		w.accountWork(n, rows, made, madeCols, w.delim.cols > 0)
+		var own float64
+		for _, part := range w.parts[start:] {
+			own += part.bytes
+		}
+		w.stage = pipeline(name, stages, own)
+	}()
 	if !ok {
 		for _, r := range rows {
 			card = max(card, r.duck)
@@ -783,11 +1149,18 @@ func (w *setWalker) walk(n *planNode) (made rowsEstimate, madeCols []column) {
 		// A statement's rows are its body's, not those of what it reads.
 		return rows[1], outs[1]
 	case name == "TOP_N":
-		// No more than it keeps, for a client that takes as many.
-		if top, err := strconv.ParseFloat(strings.TrimSpace(strings.Join(n.strs("Top"), "")), 64); err == nil {
+		if top, err := strconv.ParseFloat(strings.TrimSpace(strings.Join(n.strs("Top"), "")), 64); err == nil && top >= 0 && finite(top) {
 			est.ours, est.duck = min(est.ours, top), min(est.duck, top)
+			if !w.st.observe && top > 0 {
+				workers := float64(min(w.st.threads, 8))
+				if in.lanes > 0 {
+					workers = min(workers, in.lanes)
+				}
+				w.hold(name, "sort", min(in.ours, top*workers), width(inCols)+hashEntryBytes)
+			}
 		}
 		return est, inCols
+
 	case name == "UNION" && len(rows) > 1:
 		return unionRows(rows, card, ok), unionColumns(outs)
 	case name == "CTE_SCAN":
@@ -800,80 +1173,45 @@ func (w *setWalker) walk(n *planNode) (made rowsEstimate, madeCols []column) {
 	case strings.Contains(name, "SCAN"), strings.HasPrefix(name, "READ_"):
 		cols := w.columns(n.strs("Projections"), nil)
 		if name == "DELIM_SCAN" && w.delim.rows > 0 {
-			// No more than its delim join's input (see delimScope).
-			est.ours = min(est.ours, w.delim.rows)
+			// The delim scan operates on its parent input. A correction
+			// to that input also changes the number of lists to unnest.
+			est.ours = min(est.ours*w.delim.scale, w.delim.rows)
 		}
-		if len(n.Children) > 0 || name == "DUMMY_SCAN" || strings.HasPrefix(name, "CTE") || strings.HasPrefix(name, "DELIM") {
+		if len(n.Children) > 0 || name == "DUMMY_SCAN" || strings.HasPrefix(name, "CTE") || strings.HasPrefix(name, "DELIM") || name == "COLUMN_DATA_SCAN" || name == "EXPRESSION_SCAN" {
 			return est, limitDistinct(cols, est.ours)
 		}
-		// A scan of a table: no more rows than the table has, which DuckDB
-		// guesses for a table of many small files as a thousand rows a file
-		// (a TPC-H nation of 25 rows in 8 files it took for 8,000), and
-		// estimates not at all for an Iceberg scan.
-		t := w.scanTable(cols, n.strs("Filters"))
-		switch {
-		case t != nil && t.Rows > 0 && len(n.strs("Filters")) > 0 && !w.st.exact && !w.st.observe:
-			// The share of the table its filters keep, by what they compare
-			// (see filtered), not DuckDB's fifth a filter.
-			w.filterIn = cols
-			est.ours = max(w.filtered(n.strs("Filters"), float64(t.Rows), card, ok), 1)
-			w.filterIn = nil
-			if !ok {
-				est.duck = est.ours
-			}
-		case t != nil && t.Rows > 0 && (!ok || card > float64(t.Rows)):
-			est.ours = float64(t.Rows)
-			if !ok {
-				est.duck = est.ours
-			}
-		case !ok:
-			w.unknown = name
-		}
-		// What scans of the table with the same filters kept before (see
-		// learned).
-		if key := scanKey(t, n.strs("Filters")); key != "" && t.Rows > 0 {
-			if w.st.observe && ok {
-				w.st.learned.observeScan(key, card/float64(t.Rows))
-			} else if share, known := w.st.learned.scanFor(key); known {
-				est.ours = max(share*float64(t.Rows), 1)
-			}
-		}
-		switch {
-		case t != nil && t.Rows > 0:
-			w.scanned += float64(t.Rows)
-		case ok:
-			w.scanned += card
-		}
-		if t != nil {
-			w.scanHeld = max(w.scanHeld, scanBytes(t, cols, w.st.threads))
-			read := columnSet{}
-			for _, c := range cols {
-				read[c.name] = true
-			}
-			w.scans = append(w.scans, scanRead{t: t, cols: read, selective: filtersByValue(n.strs("Filters"))})
-			if t.Rows > 0 {
-				est.kept = min(1, est.ours/float64(t.Rows))
-			}
-		}
-		return est, limitDistinct(fixValues(cols, n.strs("Filters")), est.ours)
-	case name == "FILTER" && len(rows) == 1 && len(n.strs("Expression")) > 0 && !w.st.exact && !w.st.observe:
-		// What its expression keeps of its input (see filtered), where
-		// DuckDB takes a fifth of it for each filter it cannot estimate: a
-		// common table expression of every person filtered by when each was
-		// last seen, which kept 9.3 million of 10, was taken for 400,000.
+		return w.scan(n, cols, est, ok)
+	case name == "FILTER" && len(rows) == 1 && len(n.strs("Expression")) > 0:
+		est.lanes = in.lanes
 		w.filterIn = inCols
-		est.ours = max(w.filtered(n.strs("Expression"), in.ours, in.scaled(card), ok), min(in.ours, 1))
+		f := w.conjunction(filterTerms(n.strs("Expression")))
 		w.filterIn = nil
+		if !w.st.exact && !w.st.observe {
+			est.ours = max(f.rows(in.ours, in.scaled(card), ok), min(in.ours, 1))
+		}
 		if in.ours > 0 {
 			est.kept = in.kept * min(est.ours/in.ours, 1)
 		}
-		kept := fixValues(inCols, n.strs("Expression"))
+		kept := w.restrictColumns(inCols, f)
 		if p := n.strs("Projections"); len(p) > 0 {
-			return est, limitDistinct(w.columns(p, kept), est.ours)
+			kept = w.columns(p, kept)
 		}
 		return est, limitDistinct(kept, est.ours)
 	case name == "PROJECTION" || name == "FILTER" && len(n.strs("Projections")) > 0:
-		return est, limitDistinct(w.columns(n.strs("Projections"), inCols), est.ours)
+		est.lanes = in.lanes
+		if name == "PROJECTION" && len(rows) == 1 {
+			est.ours = in.ours
+		}
+		exprs := n.strs("Projections")
+		cols := w.columns(exprs, inCols)
+		// For a single column projected under a new name DuckDB lists
+		// just the alias. Carry the bounds through to a DISTINCT above.
+		if len(cols) == 1 && len(inCols) == 1 && cols[0].name == "" && inCols[0].span > 0 {
+			if alias := bareName(exprs[0]); alias != "" && identifier.FindString(alias) == alias {
+				cols[0] = inCols[0]
+			}
+		}
+		return est, limitDistinct(cols, est.ours)
 	case strings.HasSuffix(name, "DELIM_JOIN") && len(rows) == 3:
 		// A correlated subquery's join, or a LATERAL one's, as UNNEST over a
 		// row's own values makes: its first child's rows are materialized
@@ -903,74 +1241,58 @@ func (w *setWalker) walk(n *planNode) (made rowsEstimate, madeCols []column) {
 		// list: at most maxBuildWidth of them.
 		build, buildCols := child(len(rows) - 1)
 		entry := min(width(buildCols), maxBuildWidth) + joinEntryBytes
-		w.hold(name, "join", build.ours, entry)
+		w.holdBuild(name, build, entry)
+		if w.profile != nil {
+			w.profile.build += build.ours
+		}
+		if name == "HASH_JOIN" {
+			w.hashJoins++
+		}
 		var all []column
 		for _, o := range outs {
 			all = append(all, o...)
 		}
 		est.ours, est.kept = w.joinRows(n, rows, outs, card, scans)
+		typ := strings.ToUpper(strings.Join(n.strs("Join Type"), ""))
+		if name == "HASH_JOIN" && len(rows) == 2 {
+			switch typ {
+			case "INNER", "LEFT", "SEMI", "ANTI", "MARK":
+				if est.ours <= in.ours {
+					est.lanes = in.lanes
+				}
+			}
+		}
 		all = joinedDistinct(n, all)
+		if len(outs) == 2 {
+			switch typ {
+			case "SEMI", "ANTI":
+				all = outs[0]
+			case "RIGHT_SEMI", "RIGHT_ANTI":
+				all = outs[1]
+			case "MARK":
+				all = append(slices.Clone(outs[0]), column{width: 4, distinct: 2})
+			}
+		}
 		return est, limitDistinct(all, est.ours)
 	case strings.HasSuffix(name, "GROUP_BY"):
-		groups := w.columns(n.strs("Groups"), inCols)
-		// Fewer groups where the input has fewer rows than DuckDB took, but
-		// not more where it has more: joins and unnesting that multiply rows
-		// seldom multiply the keys (a report's groups of what an unnest
-		// made, taken for 945 million where its input was, made thousands).
-		if in.duck > 0 && len(rows) > 0 {
-			est.ours = card * min(1, in.ours/in.duck)
-		}
-		key := groupingKey(groups)
-		if w.st.observe && len(rows) > 0 && ok {
-			w.st.learned.observeGroups(key, card, in.duck)
-		}
-		learnedGroups, known := w.st.learned.groupsFor(key, in.ours)
-		if known && !w.st.observe {
-			est.ours = learnedGroups
-		}
-		ndv := w.distinctCount(groups)
-		if ndv > 0 {
-			est.ours = min(est.ours, ndv)
-		} else if len(groups) > 0 && !known {
-			// One group by DuckDB's estimate, of keys nothing knows, is no
-			// one row to join to (see joinRows): it took a report's two
-			// cohorts' sizes for one, and the report's scans below that join
-			// for a filter's hundredth of what they read.
-			est.ours = max(est.ours, 2)
-		}
-		est.ours = min(est.ours, max(in.ours, 1))
-		// Each thread aggregates its share of the rows apart, all the
-		// groups it meets, before they are merged.
-		entries := groupEntries(in.ours, est.ours, float64(w.st.threads))
-		if ndv <= 0 && !known {
-			// How many groups only by DuckDB's estimate, often far too many:
-			// what the steps say of them is no better than a thread's count.
-			entries = min(entries, est.ours*float64(w.st.threads))
-		}
-		if len(rows) == 0 {
-			entries = est.ours
-		}
-		aggs := n.strs("Aggregates")
-		entry := width(groups) + float64(len(aggs))*planExprWidth + hashEntryBytes
-		w.hold(name, "group", entries, entry)
-		w.distinct(name, aggs, inCols, groups, in.ours)
-		w.lists(name, aggs, inCols, in.ours)
-		if computedKeys(groups) {
-			// Keys it computes, as a report's dimensions and their values:
-			// rows above it are few, whatever it holds on its way to them
-			// (see aggregateKeeps).
-			est.ours = max(min(est.ours, aggregateKeeps*in.ours), min(est.ours, 2))
-		}
-		return est, append(groups, make([]column, len(aggs))...)
+		return w.groupBy(n, in, inCols, est, ok)
 	case name == "UNGROUPED_AGGREGATE":
 		w.distinct(name, n.strs("Aggregates"), inCols, nil, in.ours)
+		w.lists(name, n.strs("Aggregates"), inCols, in.ours)
 		return rowsEstimate{duck: 1, ours: 1, kept: 1}, make([]column, len(n.strs("Aggregates")))
 	case name == "UNNEST", name == "INOUT_FUNCTION" && unnestFunction(n):
 		// As many rows as its lists have values (see listValues).
+		if len(rows) == 1 && est.ours == 0 && in.ours > 0 {
+			est.ours = in.ours
+		}
 		est.ours *= listValues(n, w.delim.cols)
 		return est, limitDistinct(inCols, est.ours)
 	case name == "ORDER_BY" || name == "WINDOW":
 		est = in
+		est.lanes = 0
+		if w.profile != nil {
+			w.profile.ordered += in.ours
+		}
 		if name == "WINDOW" {
 			kind := "window"
 			if constantWindow(n.strs("Projections")) {
@@ -981,12 +1303,226 @@ func (w *setWalker) walk(n *planNode) (made rowsEstimate, madeCols []column) {
 				entry = width(inCols)
 			}
 			w.hold(name, kind, in.ours, entry)
-			return est, append(inCols, column{width: planExprWidth})
+			out := slices.Clone(inCols)
+			for range max(1, len(n.strs("Projections"))) {
+				out = append(out, column{width: planExprWidth})
+			}
+			return est, out
 		}
 		w.hold(name, "sort", in.ours, width(inCols)+hashEntryBytes)
 		return est, inCols
 	}
+	if name == "FILTER" || name == "STREAMING_LIMIT" {
+		est.lanes = in.lanes
+	}
 	return est, inCols
+}
+
+// groupBy estimates both the number of groups made and the entries kept
+// before the threads merge their hash tables.
+func (w *setWalker) groupBy(n *planNode, in rowsEstimate, inCols []column, est rowsEstimate, ok bool) (rowsEstimate, []column) {
+	name := strings.ToUpper(n.Name)
+	card := est.duck
+	groups := w.columns(n.strs("Groups"), inCols)
+	// Fewer groups where the input has fewer rows than DuckDB took, but
+	// not more where it has more: joins and unnesting that multiply rows
+	// seldom multiply the keys (a report's groups of what an unnest
+	// made, taken for 945 million where its input was, made thousands).
+	if in.duck > 0 && len(n.Children) > 0 {
+		est.ours = card * min(1, in.ours/in.duck)
+	}
+	key := groupingKey(groups)
+	if w.st.observe {
+		if len(n.Children) > 0 && ok {
+			w.st.learned.observeGroups(key, card, in.duck)
+		}
+		return est, append(limitDistinct(groups, card), make([]column, len(n.strs("Aggregates")))...)
+	}
+	learnedGroups, known := w.st.learned.groupsFor(key, in.ours)
+	if known {
+		est.ours = learnedGroups
+	}
+	ndv := w.distinctCount(groups)
+	if w.st.exact {
+		est.ours = card
+	} else if ndv > 0 {
+		if !known && ok {
+			ndv = groupDomain(groups, ndv, est.ours, in.ours)
+		}
+		est.ours = min(est.ours, ndv)
+		if !known && ok {
+			est.ours = adaptGroups(in, groups, card, ndv, est.ours)
+		}
+		// A nearly unique key continues to make groups as its input grows.
+		if !known && len(groups) == 1 && groups[0].source > 0 && in.ours > 3*max(in.duck, 1) {
+			g := groups[0]
+			if t := w.scans[g.source-1].t; t.Rows > 0 && g.domain >= 0.9*float64(t.Rows) {
+				est.ours = max(est.ours, 0.78*min(ndv, in.ours))
+			}
+		}
+	} else if len(groups) > 0 && !known {
+		// One group by DuckDB's estimate, of keys nothing knows, is no
+		// one row to join to (see joinRows): it took a report's two
+		// cohorts' sizes for one, and the report's scans below that join
+		// for a filter's hundredth of what they read.
+		est.ours = max(est.ours, 2)
+	}
+	est.ours = min(est.ours, max(in.ours, 1))
+	// If all keys come from one scan, a join can repeat its values
+	// but cannot make more combinations than that scan had rows.
+	if len(groups) > 0 && groups[0].source > 0 && !w.st.exact {
+		src := groups[0].source
+		if !slices.ContainsFunc(groups, func(c column) bool { return c.source != src }) {
+			if maximum := max(1, w.scans[src-1].rows); maximum < est.ours {
+				est.ours, ndv = maximum, maximum
+			}
+		}
+	}
+	if ndv <= 0 && !known && !w.st.exact {
+		est.ours = w.encodedGroups(groups, est.ours)
+	}
+	// Each thread aggregates its share of the rows apart, all the
+	// groups it meets, before they are merged.
+	threads := float64(w.st.threads)
+	if in.lanes > 0 && in.lanes < w.cores() && est.ours < groupsInTable {
+		threads = min(threads, max(1, math.Sqrt(threads*in.lanes)))
+	}
+	entries := groupEntries(in.ours, est.ours, threads)
+	if ndv <= 0 && !known && !w.st.exact {
+		// How many groups only by DuckDB's estimate, often far too many:
+		// what the steps say of them is no better than a thread's count.
+		entries = min(entries, est.ours*threads)
+	}
+	if len(n.Children) == 0 {
+		entries = est.ours
+	}
+	aggs := n.strs("Aggregates")
+	// A set of keys drawn from a filtered table can still cover
+	// most of its domain. A subsequent join sees that key coverage.
+	if len(aggs) == 0 && len(groups) == 1 && ndv > 0 && finite(ndv) && in.kept < 1 {
+		domain := max(ndv, groups[0].domain, groups[0].span)
+		est.kept = max(in.kept, min(est.ours, groupsOf(ndv, in.ours))/domain)
+	}
+	entry := width(groups) + float64(len(aggs))*planExprWidth + hashEntryBytes
+	w.hold(name, "group", entries, entry)
+	w.distinct(name, aggs, inCols, groups, in.ours)
+	w.lists(name, aggs, inCols, in.ours)
+	if computedKeys(groups) && ndv <= 0 {
+		// Keys it computes, as a report's dimensions and their values:
+		// rows above it are few, whatever it holds on its way to them
+		// (see aggregateKeeps).
+		est.ours = max(min(est.ours, aggregateKeeps*in.ours), min(est.ours, 2))
+	}
+	if w.profile != nil {
+		w.profile.groups += est.ours
+	}
+	return est, append(limitDistinct(groups, est.ours), make([]column, len(aggs))...)
+}
+
+// scan binds projected columns to their source and applies the predicates
+// once, both to estimate rows and to narrow the possible grouping keys.
+func (w *setWalker) scan(n *planNode, cols []column, est rowsEstimate, ok bool) (rowsEstimate, []column) {
+	filters := n.strs("Filters")
+	t := w.scanTable(n, cols, filters)
+	w.physicalScans++
+	if t != nil {
+		w.bindColumns(t, cols)
+	}
+	w.filterIn, w.filterTable = cols, t
+	f := w.conjunction(filterTerms(filters))
+	if t != nil && t.Rows > 0 {
+		base := float64(t.Rows)
+		w.scanned += base
+		est.lanes = scanLanes(t, w.cores())
+		if len(filters) > 0 && !w.st.exact {
+			if !w.st.observe {
+				est.ours = max(f.rows(base, est.duck, ok), 1)
+			}
+			if w.st.learned != nil {
+				key := scanKey(t, filters)
+				exact, prior := filterHash(filters), f.prior()
+				if w.st.observe && ok {
+					w.st.learned.observeRange(key, exact, prior, est.duck/base)
+				} else if share, known := w.st.learned.rangeFor(key, exact, prior); known {
+					est.ours = max(share*base, 1)
+				}
+			}
+		} else if !ok || est.duck > base {
+			est.ours = base
+		}
+		if !ok {
+			est.duck = est.ours
+		}
+		est.kept = min(1, est.ours/base)
+	} else if ok {
+		w.scanned += est.duck
+	} else {
+		w.unknown = n.Name
+	}
+	if w.profile != nil {
+		w.profile.source(t, cols, est.ours)
+	}
+	if t != nil && !w.st.observe {
+		readCols := w.readColumns(t, cols, filters)
+		held, scratch := scanBytes(t, cols, w.st.threads)
+		if len(readCols) > len(cols) {
+			full, fullScratch := scanBytes(t, readCols, w.st.threads)
+			if len(cols) == 0 {
+				held, scratch = full, fullScratch
+			} else {
+				// A predicate-only column feeds a selection vector. Only
+				// a fraction of its decoded buffers coexist with output.
+				overlap := 0.4 * math.Sqrt(est.kept)
+				held += overlap * max(0, full-held)
+				scratch += overlap * max(0, fullScratch-scratch)
+			}
+		}
+		if held > w.scanHeld {
+			w.scanHeld, w.scanScratch = held, min(held, scratch)
+		}
+		read := columnSet{}
+		if len(t.ColumnBytes) == 0 && len(cols) != 0 {
+			readCols = cols
+		}
+		for _, c := range readCols {
+			read[c.name] = true
+		}
+		selective := filtersByValue(filters)
+		w.scans = append(w.scans, scanRead{
+			t: t, cols: read, selective: selective, share: est.kept, rows: est.ours,
+		})
+		for i := range cols {
+			if cols[i].name != "" {
+				cols[i].source = len(w.scans)
+			}
+		}
+		if selective && t.Rows > 0 && est.kept < 0.12 {
+			w.work += max(0, float64(t.Rows)*0.12-est.ours) * 8e-9 / operatorShare
+		}
+	}
+	cols = w.restrictColumns(cols, f)
+	w.filterIn, w.filterTable = nil, nil
+	return est, limitDistinct(cols, est.ours)
+}
+
+// A hash build needs a block for each reader and smaller buffers for the
+// partitions, even when the rows themselves would fit in less.
+func (w *setWalker) holdBuild(name string, build rowsEstimate, entry float64) {
+	if w.st.observe || build.ours <= 0 {
+		return
+	}
+	payload := build.ours * entry * heldFactors["join"]
+	held := payload
+	if name == "HASH_JOIN" && build.lanes > 0 {
+		workers := max(1, min(build.lanes, math.Ceil(build.ours/vectorRows)))
+		localRows := build.ours / workers
+		partitions := min(16.0, math.Ceil(localRows/float64(vectorRows/8)))
+		scratch := workers * (bufferBlock + partitions*(bufferBlock/4))
+		held = max(payload, scratch)
+	}
+	w.parts = append(w.parts, heldPart{
+		op: name, rows: build.ours, bytes: held, scratch: max(0, held-payload),
+	})
 }
 
 // unionRows is a UNION's rows, of its branches' rows: DuckDB's estimate of
@@ -1010,19 +1546,23 @@ func unionRows(rows []rowsEstimate, card float64, ok bool) rowsEstimate {
 // each of as many distinct values as its branches' come to, if all know
 // theirs.
 func unionColumns(branches [][]column) []column {
+	if len(branches) == 0 {
+		return nil
+	}
 	out := slices.Clone(branches[0])
 	for _, b := range branches[1:] {
 		for i := range out {
 			switch {
 			case i >= len(b) || b[i].distinct <= 0:
 				out[i].distinct = 0
-			default:
+			case out[i].distinct > 0:
 				out[i].distinct += b[i].distinct
 			}
+			out[i].source, out[i].limitedSpan = 0, 0
 			if i < len(b) {
 				out[i].width = max(out[i].width, b[i].width)
 				if b[i].table != out[i].table || b[i].name != out[i].name {
-					out[i].table = ""
+					out[i].table, out[i].domain = "", 0
 				}
 			}
 		}
@@ -1037,7 +1577,61 @@ func computedKeys(groups []column) bool {
 }
 
 // equality matches a join condition of equal columns.
-var equality = regexp.MustCompile(`^\s*(\S+)\s*=\s*(\S+)\s*$`)
+var (
+	equality   = regexp.MustCompile(`^\s*([^\s=<>!]+)\s*=\s*([^\s=<>!]+)\s*$`)
+	inequality = regexp.MustCompile(`^\s*([^\s=<>!]+)\s*(<=|>=|<|>)\s*([^\s=<>!]+)\s*$`)
+)
+
+// Residual predicates do not participate in the equality hash lookup.
+// Estimate the number of candidate comparisons separately from output
+// cardinality, so a selective residual does not erase the probe cost.
+func (w *setWalker) mixedJoin(conds []string, rows []rowsEstimate, outs [][]column, base float64) float64 {
+	var eq []string
+	residual := 0
+	for _, c := range conds {
+		if equality.MatchString(c) {
+			eq = append(eq, c)
+		} else if inequality.MatchString(c) {
+			residual++
+		} else {
+			return base
+		}
+	}
+	if residual == 0 || len(eq) == 0 {
+		return base
+	}
+	pairs := joinPairs(eq, outs)
+	if len(pairs) == 0 {
+		return base
+	}
+	candidates, supported := w.distinctJoin(pairs, rows)
+	if !supported {
+		span := joinSpan(pairs)
+		if span <= 0 || !finite(span) {
+			return base
+		}
+		candidates = rows[0].ours * rows[1].ours / span
+	}
+	largest := max(rows[0].ours, rows[1].ours, 1)
+	if candidates <= max(base, largest) || !finite(candidates) {
+		return base
+	}
+	// Duplicated keys on both sides provide evidence for a genuine
+	// many-to-many join. Back off smoothly for uncertain key coverage.
+	fan := candidates / largest
+	trust := 1 - 1/math.Sqrt(fan)
+	if !supported {
+		trust *= 0.65
+	}
+	excess := candidates - max(base, largest)
+	w.work += trust * excess * (filterInCost + 0.35*joinProbeCost) / operatorShare
+	alternative := candidates * math.Pow(0.5, float64(residual))
+	if alternative <= base {
+		return base
+	}
+	anchor := max(base, 1)
+	return anchor * math.Exp(trust*0.72*math.Log(alternative/anchor))
+}
 
 // joinRows is a join's rows, and the share of its tables' rows its filters
 // keep, by its inputs' (kept): for an inner join on equal columns whose
@@ -1075,9 +1669,13 @@ func (w *setWalker) joinRows(n *planNode, rows []rowsEstimate, outs [][]column, 
 		equal = equal && equality.MatchString(c)
 	}
 	small := func(i int) bool { return rows[i].ours <= smallSource && scans[i] == scans[i+1] }
-	if equal && typ == "INNER" {
+	var pairs [][2]column
+	if equal {
+		pairs = joinPairs(conds, outs)
+	}
+	if equal && typ == "INNER" && w.st.learned != nil {
 		// What a join by the same columns made before (see learned).
-		if key := joinKeyOf(joinPairs(conds, outs)); key != "" {
+		if key := joinKeyOf(pairs); key != "" {
 			if w.st.observe {
 				w.st.learned.observeJoin(key, l.duck, r.duck, card)
 			} else if out, ok := w.st.learned.joinFor(key, l.ours, r.ours); ok {
@@ -1097,7 +1695,7 @@ func (w *setWalker) joinRows(n *planNode, rows []rowsEstimate, outs [][]column, 
 		}
 		share := filterSelectivity
 		if c, found := w.joinKey(conds[0], outs[side]); found {
-			share = 1 / c.distinct
+			share = 1 / max(1, c.distinct)
 		}
 		latest, latestShare, isLatest := w.latestRows(n.Children[1-side], conds[0], scans[side], scans[side+1])
 		for i := scans[side]; i < scans[side+1]; i++ {
@@ -1107,18 +1705,27 @@ func (w *setWalker) joinRows(n *planNode, rows []rowsEstimate, outs [][]column, 
 				// them, of which the latest version is most of a large one.
 				share = 1
 			}
+		}
+		for i := scans[side]; i < scans[side+1]; i++ {
+			if !w.scans[i].selective {
+				w.scans[i].share = share
+			}
 			w.scans[i].selective = true
 		}
+		out := max(other.ours*share, 1)
 		if isLatest {
 			// No more than the rows of the files that hold the latest value.
-			return max(min(other.ours*share, latest), 1), other.kept * min(share, latestShare)
+			out, share = max(min(out, latest), 1), min(share, latestShare)
 		}
-		return max(other.ours*share, 1), other.kept * share
+		if typ == "SEMI" {
+			out = min(out, l.ours)
+		}
+		return out, other.kept * share
 	case (equal || strings.Contains(name, "HASH")) && typ == "INNER":
 		// A hash join compares at least one pair of columns for equality,
 		// whatever else its conditions compare (a report's join of a year's
 		// sales to the next year's by item and store, syear = syear + 1).
-		if exact, found := w.distinctJoin(conds, rows, outs); found {
+		if exact, found := w.distinctJoin(pairs, rows); found {
 			return exact, kept
 		}
 		fact, dim, side := l, r, 0
@@ -1131,7 +1738,6 @@ func (w *setWalker) joinRows(n *planNode, rows []rowsEstimate, outs [][]column, 
 		// them, not a two-hundredth. So the share they keep is taken of the
 		// keys' bounds the side with more has, where both sides' are known.
 		dimKept := dim.kept
-		pairs := joinPairs(conds, outs)
 		for _, p := range pairs {
 			if f, d := p[side], p[1-side]; f.span > 0 && d.span > f.span {
 				dimKept *= d.span / f.span
@@ -1145,6 +1751,9 @@ func (w *setWalker) joinRows(n *planNode, rows []rowsEstimate, outs [][]column, 
 		if span := joinSpan(pairs); span > 0 {
 			capped = max(capped, l.ours*r.ours/span)
 		}
+		if !equal && len(conds) > 1 && !w.st.observe {
+			capped = w.mixedJoin(conds, rows, outs, capped)
+		}
 		return capped, kept
 	case equal && typ == "SEMI":
 		// Each key of the other side keeps a row at least, where its rows are
@@ -1152,6 +1761,14 @@ func (w *setWalker) joinRows(n *planNode, rows []rowsEstimate, outs [][]column, 
 		return min(max(scaled, r.ours), l.ours), kept
 	case typ == "LEFT":
 		return max(min(scaled, max(l.ours, r.ours)), l.ours), l.kept
+	case typ == "RIGHT":
+		return max(min(scaled, max(l.ours, r.ours)), r.ours), r.kept
+	case typ == "MARK":
+		return l.ours, l.kept
+	case typ == "ANTI":
+		return min(scaled, l.ours), l.kept
+	case typ == "RIGHT_SEMI", typ == "RIGHT_ANTI":
+		return min(scaled, r.ours), r.kept
 	}
 	return scaled, kept
 }
@@ -1165,6 +1782,11 @@ func joinPairs(conds []string, outs [][]column) [][2]column {
 	}
 	find := func(name string, side []column) (column, bool) {
 		name = bareName(name)
+		if strings.HasPrefix(name, "#") {
+			if i, err := strconv.Atoi(name[1:]); err == nil && i >= 0 && i < len(side) {
+				return side[i], true
+			}
+		}
 		for _, c := range side {
 			if c.name == name {
 				return c, true
@@ -1314,8 +1936,7 @@ func isMost(n *planNode) bool {
 // distinctJoin is the rows of an inner join on equal columns whose
 // distinct counts are all known: the product of its inputs' rows over the
 // larger distinct count of each pair; found is false where one is not.
-func (w *setWalker) distinctJoin(conds []string, rows []rowsEstimate, outs [][]column) (float64, bool) {
-	pairs := joinPairs(conds, outs)
+func (w *setWalker) distinctJoin(pairs [][2]column, rows []rowsEstimate) (float64, bool) {
 	if len(pairs) == 0 {
 		return 0, false
 	}
@@ -1327,7 +1948,30 @@ func (w *setWalker) distinctJoin(conds []string, rows []rowsEstimate, outs [][]c
 		if p[0].distinct <= 0 || p[1].distinct <= 0 {
 			return 0, false
 		}
-		out /= max(p[0].distinct, p[1].distinct, 1)
+		// Two filtered subsets need not cover the same keys. Use some
+		// of the original domain when the overlap is uncertain.
+		denom := max(p[0].distinct, p[1].distinct, 1)
+		if len(pairs) == 1 && p[0].domain > 0 && p[1].domain > 0 &&
+			rows[0].kept < 0.8 && rows[1].kept < 0.8 &&
+			p[0].distinct > 1 && p[1].distinct > 1 {
+			domain := max(p[0].domain, p[1].domain)
+			if domain > 2*denom {
+				denom *= min(4, math.Sqrt(domain/denom))
+			}
+		}
+		if len(pairs) == 1 {
+			for i := 0; i < 2; i++ {
+				f, d := p[i], p[1-i]
+				if f.domain >= 16 && f.span > 2.5*f.domain &&
+					d.domain > 0 && d.span >= f.span && d.domain >= 0.85*d.span &&
+					d.distinct >= 4 && d.distinct < 0.35*f.span &&
+					rows[i].kept > 0.65 && rows[1-i].kept < 0.35 &&
+					f.span < 1e8 && d.span < 1e9 {
+					denom = max(denom, min(f.span, f.domain*math.Sqrt(f.span/f.domain)))
+				}
+			}
+		}
+		out /= denom
 		dupL, dupR = min(dupL, w.dup(p[0])), min(dupR, w.dup(p[1]))
 	}
 	out = min(out, rows[1].ours*dupL, rows[0].ours*dupR)
@@ -1341,7 +1985,7 @@ func (w *setWalker) dup(c column) float64 {
 		return math.Inf(1)
 	}
 	for _, t := range w.st.tables {
-		if t.Rows > 0 && strings.EqualFold(t.Schema+"."+t.Name, c.table) {
+		if t.Rows > 0 && t.key() == c.table {
 			return max(float64(t.Rows)/c.distinct, 1)
 		}
 	}
@@ -1395,9 +2039,9 @@ func constantWindow(projections []string) bool {
 	return len(projections) > 0
 }
 
-// What a filter keeps of its input: the product of what each of its
-// conjuncts keeps. DuckDB takes each filter it has no statistics for to keep
-// a fifth, and its products ran far short: filters that a column is set, or
+// Start with the most selective predicate and halve the weight of
+// each successive predicate to allow for correlation. DuckDB takes each
+// filter it has no statistics for to keep a fifth. Filters that a column is set, or
 // not empty, or not one value keep nearly every row, and the scans of a
 // dashboard burst's audiences and attributes, filtered so, were taken for a
 // twentieth of what they read. So a conjunct keeps:
@@ -1425,73 +2069,101 @@ const (
 	unknownShare = 0.5
 )
 
-// filtered is the rows a filter of exprs, its conjuncts or lists of them,
-// keeps of in rows, of which DuckDB estimated it keeps duck, if ok: a
-// fifth, for all of its conjuncts but equalities, and the rest for its
-// equalities. What DuckDB estimates stands for the conjuncts this does not.
-func (w *setWalker) filtered(exprs []string, in, duck float64, ok bool) float64 {
+func filterTerms(exprs []string) []string {
 	var conj []string
 	for _, e := range exprs {
 		if !strings.HasPrefix(e, "optional: ") {
 			conj = append(conj, filterConjuncts(e)...)
 		}
 	}
-	f := w.conjunction(conj)
+	return conj
+}
+
+// A filter's prior is its expected selectivity from column statistics.
+// A missing estimate leaves the learned share unscaled.
+func (f filter) prior() float64 {
+	// A deferred equality can coexist with a known range. Its unknown
+	// multiplier cancels when comparing ranges of the same scan.
+	if f.deferred && len(f.ranges) == 0 || !finite(f.share) {
+		return 0
+	}
+	return f.share
+}
+
+// rows uses DuckDB's estimate for terms without column statistics.
+func (f filter) rows(in, duck float64, ok bool) float64 {
 	switch {
 	case !f.deferred:
 		return in * f.share
 	case !ok:
 		return in * f.share * equalShare
 	case f.others && !f.deferredOther:
-		// DuckDB's fifth is for the conjuncts estimated here.
 		duck /= equalShare
 	}
 	return min(duck, in) * f.share
 }
 
-// filter is what conjuncts keep together (see filtered): share, of the
-// conjuncts estimated here; deferred says one is left to DuckDB's estimate,
-// and deferredOther that one of those is not an equality; others that one
-// estimated here is not an equality.
+// filter keeps both the expected share of rows and the remaining domain
+// of each constrained column, for joins and groupings above it.
 type filter struct {
 	share                           float64
 	deferred, deferredOther, others bool
+	ranges                          map[string][2]float64
+	terms                           []string
 }
 
-// conjunction is what conjuncts keep together.
 func (w *setWalker) conjunction(conj []string) filter {
-	f := filter{share: 1}
-	ranges := map[string][2]float64{}
+	f := filter{share: 1, terms: conj}
+	var factors []float64
 	for _, c := range conj {
 		if col, side, v, ok := w.rangeOf(c); ok {
-			r, seen := ranges[col]
+			if f.ranges == nil {
+				f.ranges = make(map[string][2]float64)
+			}
+			r, seen := f.ranges[col]
 			if !seen {
-				r = w.st.bounds[col]
+				r, _ = w.boundsOf(col)
 			}
 			if side == 0 {
 				r[0] = max(r[0], v)
 			} else {
 				r[1] = min(r[1], v)
 			}
-			ranges[col], f.others = r, true
+			f.ranges[col], f.others = r, true
 			continue
 		}
 		share, equal, known := w.conjunctShare(c)
-		switch {
-		case !known:
+		if !known {
 			f.deferred = true
 			f.deferredOther = f.deferredOther || !equal
-		case equal:
-			f.share *= share
-		default:
-			f.share, f.others = f.share*share, true
+			continue
+		}
+		factors = append(factors, share)
+		f.others = f.others || !equal
+	}
+	for col, r := range f.ranges {
+		b, _ := w.boundsOf(col)
+		full := w.spanOf(col, b)
+		if full > 0 {
+			factors = append(factors, bounded(w.spanOf(col, r)/full, 0, 1))
 		}
 	}
-	for col, r := range ranges {
-		b := w.st.bounds[col]
-		f.share *= min(max(w.spanOf(col, r)/w.spanOf(col, b), 0), 1)
+	slices.Sort(factors)
+	power := 1.0
+	for _, x := range factors {
+		f.share *= math.Pow(x, power)
+		power *= 0.5
 	}
 	return f
+}
+
+func (w *setWalker) boundsOf(col string) ([2]float64, bool) {
+	if w.filterTable != nil && w.st.owner[col] == "" {
+		b, ok := w.filterTable.Bounds[col]
+		return b, ok && b[1] >= b[0] && finite(b[1]-b[0])
+	}
+	b, ok := w.st.bounds[col]
+	return b, ok
 }
 
 // rangeOf is a conjunct comparing a column with bounds to a constant: the
@@ -1502,8 +2174,8 @@ func (w *setWalker) rangeOf(c string) (col string, side int, v float64, ok bool)
 	if m == nil {
 		return "", 0, 0, false
 	}
-	col = strings.ToLower(m[1])
-	if b, known := w.st.bounds[col]; !known || b[1] <= b[0] {
+	col = bareName(m[1])
+	if b, known := w.boundsOf(col); !known || b[1] <= b[0] {
 		return "", 0, 0, false
 	}
 	v, ok = w.constant(col, strings.TrimSpace(m[3]))
@@ -1528,7 +2200,7 @@ func (w *setWalker) rangeOf(c string) (col string, side int, v float64, ok bool)
 // discrete says column col's values are whole steps of its bounds: an
 // integer's or a date's, not a timestamp's or a fraction's.
 func (w *setWalker) discrete(col string) bool {
-	b := w.st.bounds[col]
+	b, _ := w.boundsOf(col)
 	return !w.st.timestamp[col] && b[0] == math.Trunc(b[0]) && b[1] == math.Trunc(b[1])
 }
 
@@ -1541,24 +2213,39 @@ func (w *setWalker) spanOf(col string, r [2]float64) float64 {
 	return r[1] - r[0]
 }
 
-// fixValues is cols with the distinct counts of those that conjuncts of
-// exprs, a filter's, hold to constants no more than those constants.
-func fixValues(cols []column, exprs []string) []column {
+// restrictColumns carries fixed values and range limits through projections.
+// A time bucket uses the restricted span, while a join still needs the
+// original span to compare the two sides' coverage.
+func (w *setWalker) restrictColumns(cols []column, f filter) []column {
+	if len(cols) == 0 || len(f.terms) == 0 {
+		return cols
+	}
 	out := slices.Clone(cols)
-	for _, e := range exprs {
-		if strings.HasPrefix(e, "optional: ") {
+	for _, term := range f.terms {
+		col, k, ok := fixedValues(term)
+		if !ok {
 			continue
 		}
-		for _, c := range filterConjuncts(e) {
-			col, k, ok := fixedValues(c)
-			if !ok {
-				continue
+		for i := range out {
+			c := &out[i]
+			if c.name == col && (c.distinct <= 0 || c.distinct > k) {
+				c.distinct = k
 			}
-			for i := range out {
-				if out[i].name == col && (out[i].distinct <= 0 || out[i].distinct > k) {
-					out[i].distinct = k
-				}
-			}
+		}
+	}
+	for i := range out {
+		c := &out[i]
+		r, ok := f.ranges[c.name]
+		if !ok || !w.st.integral[c.name] && !w.st.timestamp[c.name] {
+			continue
+		}
+		if w.filterTable == nil && w.st.owner[c.name] == "" {
+			continue
+		}
+		b, _ := w.boundsOf(c.name)
+		span := max(1, math.Ceil(w.spanOf(c.name, r)))
+		if span < w.spanOf(c.name, b) && (c.limitedSpan <= 0 || c.limitedSpan > span) {
+			c.limitedSpan = span
 		}
 	}
 	return out
@@ -1579,19 +2266,20 @@ func fixedValues(c string) (col string, k float64, ok bool) {
 		return col, k, true
 	}
 	if m := inList.FindStringSubmatch(c); m != nil {
-		return strings.ToLower(m[1]), float64(len(splitTop(m[2], ", "))), true
+		return bareName(m[1]), float64(len(splitTop(m[2], ","))), true
 	}
 	if m := equalCompare.FindStringSubmatch(c); m != nil && !strings.ContainsAny(m[2], "(") {
-		return strings.ToLower(m[1]), 1, true
+		return bareName(m[1]), 1, true
 	}
 	return "", 0, false
 }
 
-// filterConjuncts splits e at its top-level ANDs, outer parentheses removed.
+// Split only on top-level ANDs that are not part of a BETWEEN.
 func filterConjuncts(e string) []string {
 	e = unwrap(strings.TrimSpace(e))
 	var out []string
 	depth, start, quote := 0, 0, false
+	between := false
 	for i := 0; i < len(e); i++ {
 		switch c := e[i]; {
 		case c == '\'':
@@ -1601,19 +2289,41 @@ func filterConjuncts(e string) []string {
 			depth++
 		case c == ')':
 			depth--
+		case depth == 0 && strings.HasPrefix(e[i:], " BETWEEN "):
+			between = true
 		case depth == 0 && strings.HasPrefix(e[i:], " AND "):
+			if between {
+				between = false
+				continue
+			}
 			out = append(out, unwrap(strings.TrimSpace(e[start:i])))
 			start = i + len(" AND ")
+			i = start - 1
 		}
 	}
-	return append(out, unwrap(strings.TrimSpace(e[start:])))
+	out = append(out, unwrap(strings.TrimSpace(e[start:])))
+	var expanded []string
+	for _, c := range out {
+		if m := betweenCompare.FindStringSubmatch(c); m != nil {
+			expanded = append(expanded, m[1]+">="+strings.TrimSpace(m[2]), m[1]+"<="+strings.TrimSpace(m[3]))
+		} else {
+			expanded = append(expanded, c)
+		}
+	}
+	return expanded
 }
 
 // unwrap removes parentheses around the whole of e.
 func unwrap(e string) string {
 	for len(e) > 1 && e[0] == '(' && e[len(e)-1] == ')' {
-		depth, whole := 0, true
+		depth, whole, quote := 0, true, false
 		for i := 0; i < len(e)-1; i++ {
+			if e[i] == '\'' {
+				quote = !quote
+			}
+			if quote {
+				continue
+			}
 			if e[i] == '(' {
 				depth++
 			} else if e[i] == ')' {
@@ -1632,11 +2342,14 @@ func unwrap(e string) string {
 	return e
 }
 
+const filterColumn = `((?:"?[A-Za-z_][A-Za-z0-9_]*"?\.)*"?[A-Za-z_][A-Za-z0-9_]*"?)`
+
 var (
-	rangeCompare = regexp.MustCompile(`^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*(>=|<=|>|<)\s*(.+)$`)
-	equalCompare = regexp.MustCompile(`^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*=\s*(.+)$`)
-	inList       = regexp.MustCompile(`(?i)^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+IN\s*\((.*)\)$`)
-	dateLiteral  = regexp.MustCompile(`^'(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?))?'(?:::\w+(?: WITH TIME ZONE)?)?$`)
+	rangeCompare   = regexp.MustCompile(`^` + filterColumn + `\s*(>=|<=|>|<)\s*(.+)$`)
+	equalCompare   = regexp.MustCompile(`^` + filterColumn + `\s*=\s*(.+)$`)
+	betweenCompare = regexp.MustCompile(`(?i)^` + filterColumn + `\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$`)
+	inList         = regexp.MustCompile(`(?i)^` + filterColumn + `\s+IN\s*\((.*)\)$`)
+	dateLiteral    = regexp.MustCompile(`(?i)^(?:(?:DATE|TIMESTAMP)\s+)?'(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?))?'(?:::\w+(?: WITH TIME ZONE)?)?$`)
 )
 
 // conjunctShare is what one conjunct of a filter keeps (see filtered);
@@ -1670,11 +2383,11 @@ func (w *setWalker) conjunctShare(c string) (share float64, equal, known bool) {
 		return 0, false, false
 	}
 	if m := inList.FindStringSubmatch(c); m != nil {
-		share, known := w.valuesShare(strings.ToLower(m[1]), float64(len(splitTop(m[2], ", "))))
+		share, known := w.valuesShare(bareName(m[1]), float64(len(splitTop(m[2], ","))))
 		return share, true, known
 	}
 	if m := equalCompare.FindStringSubmatch(c); m != nil && !strings.ContainsAny(m[2], "(") {
-		share, known := w.valuesShare(strings.ToLower(m[1]), 1)
+		share, known := w.valuesShare(bareName(m[1]), 1)
 		return share, true, known
 	}
 	return unknownShare, false, true
@@ -1693,10 +2406,14 @@ func (w *setWalker) valuesShare(col string, k float64) (float64, bool) {
 			return min(k/c.distinct, 1), true
 		}
 	}
-	if d := w.st.distinct[col]; d > 0 {
+	d := w.st.distinct[col]
+	if w.filterTable != nil && w.st.owner[col] == "" {
+		d = float64(w.filterTable.Distinct[col])
+	}
+	if d > 0 {
 		return min(k/d, 1), true
 	}
-	if b, ok := w.st.bounds[col]; ok && b[1] > b[0] && w.discrete(col) {
+	if b, ok := w.boundsOf(col); ok && b[1] > b[0] && w.discrete(col) {
 		return min(k/w.spanOf(col, b), 1), true
 	}
 	return 0, false
@@ -1706,7 +2423,7 @@ func (w *setWalker) valuesShare(col string, k float64) (float64, bool) {
 // bounds: a number as it is, a date as days since 1970, a timestamp as
 // microseconds.
 func (w *setWalker) constant(col, value string) (float64, bool) {
-	if f, err := strconv.ParseFloat(strings.Trim(value, "'"), 64); err == nil {
+	if f, err := strconv.ParseFloat(strings.Trim(value, "'"), 64); err == nil && finite(f) {
 		return f, true
 	}
 	m := dateLiteral.FindStringSubmatch(value)
@@ -1868,7 +2585,7 @@ func joinedDistinct(n *planNode, cols []column) []column {
 
 // bareName is a column's name without quotes or qualifier, in lower case.
 func bareName(name string) string {
-	name = strings.ToLower(strings.Trim(name, `"`))
+	name = strings.ToLower(strings.Trim(strings.TrimSpace(name), `"`))
 	if k := strings.LastIndexByte(name, '.'); k >= 0 {
 		name = strings.Trim(name[k+1:], `"`)
 	}
@@ -1893,7 +2610,7 @@ func limitDistinct(cols []column, rows float64) []column {
 // hold records that operator op, of kind (see heldFactors), holds rows of
 // width bytes.
 func (w *setWalker) hold(op, kind string, rows, width float64) {
-	if rows > 0 {
+	if rows > 0 && width > 0 && !w.st.observe {
 		w.parts = append(w.parts, heldPart{op: op, rows: rows, bytes: rows * width * heldFactors[kind]})
 	}
 }
@@ -1935,21 +2652,88 @@ var identifier = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 // its filters compare: a dashboard's campaigns and impressions both have
 // campaign_id, which is all a scan of either for a join may project, and
 // only the campaigns' scan filters by advertiser.
-func (w *setWalker) scanTable(cols []column, filters []string) *Table {
-	found := w.tablesOf(cols)
-	if len(found) <= 1 {
-		return w.tableOf(cols)
+func (w *setWalker) scanTable(n *planNode, cols []column, filters []string) *Table {
+	for _, key := range []string{"Table", "Table Name"} {
+		name := strings.ToLower(strings.Join(n.strs(key), ""))
+		if name == "" {
+			continue
+		}
+		var found *Table
+		matches := 0
+		for _, t := range w.st.tables {
+			if t.key() == name {
+				return t
+			}
+			if bareName(name) == strings.ToLower(t.Name) {
+				found, matches = t, matches+1
+			}
+		}
+		if matches == 1 {
+			return found
+		}
 	}
-	all := slices.Clone(cols)
-	for _, f := range filters {
-		f = literal.ReplaceAllString(f, "")
-		for _, name := range identifier.FindAllString(f, -1) {
-			if _, ok := w.st.width[strings.ToLower(name)]; ok {
-				all = append(all, column{name: strings.ToLower(name)})
+	if t := w.tableOf(cols); t != nil {
+		return t
+	}
+	if len(w.st.tables) == 1 && physicalScan(strings.ToUpper(n.Name)) && len(cols) == 0 {
+		return w.st.tables[0]
+	}
+	return w.tableOf(w.readColumns(nil, cols, filters))
+}
+
+// bindColumns resolves names shared by several tables against the table
+// actually being read, including its own bounds and distinct counts.
+func (w *setWalker) bindColumns(t *Table, cols []column) {
+	for i := range cols {
+		c := &cols[i]
+		if c.name == "" || w.st.owner[c.name] != "" {
+			continue
+		}
+		for _, src := range t.Columns {
+			if strings.EqualFold(c.name, src.Name) {
+				c.table, c.width = t.key(), memoryBytes(src.Type)
+				c.distinct = float64(t.Distinct[c.name])
+				c.domain, c.span = c.distinct, 0
+				if b, ok := t.Bounds[c.name]; ok && b[1] >= b[0] && finite(b[1]-b[0]) {
+					c.span = b[1] - b[0] + 1
+				}
+				break
 			}
 		}
 	}
-	return w.tableOf(all)
+}
+
+// readColumns includes columns read only to evaluate pushed-down filters.
+// With no table yet identified, their names help identify the source.
+func (w *setWalker) readColumns(t *Table, cols []column, filters []string) []column {
+	if len(filters) == 0 {
+		return cols
+	}
+	seen := columnSet{}
+	for _, c := range cols {
+		seen[c.name] = true
+	}
+	out := slices.Clone(cols)
+	for _, f := range filters {
+		for _, id := range identifier.FindAllString(literal.ReplaceAllString(f, ""), -1) {
+			name := strings.ToLower(id)
+			if seen[name] || w.st.width[name] == 0 {
+				continue
+			}
+			seen[name] = true
+			if t == nil {
+				out = append(out, column{name: name})
+				continue
+			}
+			for _, c := range t.Columns {
+				if strings.EqualFold(c.Name, name) {
+					out = append(out, column{name: name, width: memoryBytes(c.Type)})
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // distinctArg matches an aggregate over DISTINCT values of a column.
@@ -1998,15 +2782,45 @@ func (w *setWalker) lists(op string, aggs []string, in []column, inRows float64)
 	}
 }
 
-// distinctCount is how many distinct combinations of values cols have, at
-// most: the product of their distinct counts, as statistics or groupings by
-// each before (see learned) give them, or what their bounds allow; zero if
-// one's is not known.
+// encodedGroups is a fallback when neither statistics nor past runs
+// tell us the number of groups. A dictionary with d values needs about
+// log2(d) bits per row for its indices. Runs of equal values or skew
+// can compress further, so blend that hint with the plan in log space
+// instead of treating it as a bound or using it to estimate joins.
+func (w *setWalker) encodedGroups(keys []column, estimate float64) float64 {
+	if len(keys) == 0 || estimate <= 1 {
+		return estimate
+	}
+	var bits float64
+	for _, c := range keys {
+		if c.distinct > 0 {
+			bits += math.Log2(max(1, c.distinct))
+			continue
+		}
+		if c.source == 0 {
+			return estimate
+		}
+		t := w.scans[c.source-1].t
+		size := t.ColumnBytes[c.name]
+		if t.Rows <= 0 || size <= 0 {
+			return estimate
+		}
+		bits += 8 * float64(size) / float64(t.Rows)
+	}
+	if bits >= math.Log2(estimate) {
+		return estimate
+	}
+	return math.Sqrt(estimate * math.Exp2(bits))
+}
+
+// distinctCount gives the largest key its full weight and uses the square
+// root of the remaining counts. Related columns such as city and state
+// rarely produce the full Cartesian product.
 func (w *setWalker) distinctCount(cols []column) float64 {
 	if len(cols) == 0 {
 		return 0
 	}
-	p := 1.0
+	p, largest := 1.0, 1.0
 	for _, c := range cols {
 		d := c.distinct
 		if d <= 0 {
@@ -2015,16 +2829,28 @@ func (w *setWalker) distinctCount(cols []column) float64 {
 		if d <= 0 || math.IsInf(d, 1) {
 			d = c.span
 		}
+		if c.limitedSpan > 0 && w.st.integral[c.name] {
+			if d <= 0 || d > c.limitedSpan {
+				d = c.limitedSpan
+			}
+		}
 		if d <= 0 {
 			return 0
 		}
-		p *= d
+		// Keep the largest count intact. Even a tiny rounding error at
+		// a groupEntries threshold can change the assumed hash layout.
+		if d > largest {
+			d, largest = largest, d
+		}
+		p *= math.Sqrt(d)
 		if p > 1e18 {
 			return math.Inf(1)
 		}
 	}
-	return p
+	return p * largest
 }
+
+var internalEncoding = regexp.MustCompile(`(?i)^__internal_(?:de)?compress_(?:integral|string)(?:_[a-z0-9_]+)?\(\s*(#[0-9]+|"?[a-z_][a-z_0-9]*"?)\s*(?:,.*)?\)$`)
 
 // columns resolves the expressions an operator lists: #i is the ith of its
 // child's columns, a name a table's column, anything else an expression of
@@ -2033,21 +2859,40 @@ func (w *setWalker) columns(exprs []string, in []column) []column {
 	out := make([]column, len(exprs))
 	for i, e := range exprs {
 		e = strings.TrimSpace(e)
+		if len(in) > 0 && strings.HasPrefix(e, "__internal_") {
+			if m := internalEncoding.FindStringSubmatch(e); m != nil {
+				e = m[1]
+			}
+		}
 		if strings.HasPrefix(e, "#") {
-			if j, err := strconv.Atoi(e[1:]); err == nil && j < len(in) {
+			if j, err := strconv.Atoi(e[1:]); err == nil && j >= 0 && j < len(in) {
 				out[i] = in[j]
 				continue
 			}
 		}
-		name := strings.ToLower(strings.Trim(e, `"`))
-		if k := strings.LastIndexByte(name, '.'); k >= 0 {
-			name = name[k+1:]
-		}
+		name := bareName(e)
 		if wd, ok := w.st.width[name]; ok {
-			out[i] = column{name: name, width: wd, distinct: w.st.distinct[name], table: w.st.owner[name], span: w.st.span[name]}
+			match := -1
+			for j, c := range in {
+				if c.name == name {
+					if match >= 0 {
+						match = -2
+						break
+					}
+					match = j
+				}
+			}
+			if match >= 0 {
+				out[i] = in[match]
+				continue
+			}
+			out[i] = column{
+				name: name, width: wd, distinct: w.st.distinct[name],
+				table: w.st.owner[name], span: w.st.span[name], domain: w.st.distinct[name],
+			}
 			continue
 		}
-		out[i] = column{width: planExprWidth, span: w.timeSpan(e)}
+		out[i] = column{width: planExprWidth, span: w.timeSpan(e, in)}
 	}
 	return out
 }
@@ -2060,36 +2905,82 @@ func width(cols []column) float64 {
 	return w
 }
 
-// timeUnits are how many microseconds a date_trunc part spans, and
-// timeField matches date_trunc of a column, and a cast of one to a date.
+// Time units in microseconds, as for timestamp bounds.
 var (
-	timeUnits = map[string]float64{"second": 1e6, "minute": 60e6, "hour": 3600e6, "day": 86400e6, "week": 7 * 86400e6,
-		"month": 28 * 86400e6, "quarter": 90 * 86400e6, "year": 365 * 86400e6}
-	timeTrunc = regexp.MustCompile(`(?i)^date_trunc\('(\w+)',\s*"?(\w+)"?\)$`)
-	timeDate  = regexp.MustCompile(`(?i)^CAST\("?(\w+)"? AS DATE\)$`)
-	timePart  = regexp.MustCompile(`(?i)^(hour|dayofweek|isodow|dayofmonth|day|month|quarter)\("?(\w+)"?\)$`)
+	timeUnits = map[string]float64{
+		"second": 1e6, "minute": 60e6, "hour": 3600e6, "day": 86400e6,
+		"week": 7 * 86400e6, "month": 28 * 86400e6,
+		"quarter": 90 * 86400e6, "year": 365 * 86400e6,
+	}
+	timeTrunc  = regexp.MustCompile(`(?i)^date_trunc\('(\w+)',\s*"?(\w+|#[0-9]+)"?\)$`)
+	timeDate   = regexp.MustCompile(`(?i)^CAST\("?(\w+|#[0-9]+)"? AS DATE\)$`)
+	timePart   = regexp.MustCompile(`(?i)^(hour|dayofweek|isodow|dayofmonth|day|month|quarter)\("?(\w+|#[0-9]+)"?\)$`)
+	timeBucket = regexp.MustCompile(`(?i)^time_bucket\(\s*(?:INTERVAL\s*)?'([0-9]+)\s+([a-z]+)'(?:::INTERVAL)?\s*,\s*"?(\w+|#[0-9]+)"?\s*\)$`)
 )
 
-// timeSpan is how many values an expression that truncates or takes a part
-// of a timestamp column with bounds has, as a dashboard groups its
-// impressions by day: zero if e is not one or the bounds are not known.
-func (w *setWalker) timeSpan(e string) float64 {
-	parts := map[string]float64{"hour": 24, "dayofweek": 7, "isodow": 7, "dayofmonth": 31, "day": 31, "month": 12, "quarter": 4}
+// timeSpan estimates the number of time buckets surviving the filters on
+// the source column. DuckDB may name the column by its input position.
+func (w *setWalker) timeSpan(e string, in []column) float64 {
 	if m := timePart.FindStringSubmatch(e); m != nil {
-		return parts[strings.ToLower(m[1])]
+		switch strings.ToLower(m[1]) {
+		case "hour":
+			return 24
+		case "dayofweek", "isodow":
+			return 7
+		case "dayofmonth", "day":
+			return 31
+		case "month":
+			return 12
+		case "quarter":
+			return 4
+		}
 	}
 	unit, col := 0.0, ""
 	if m := timeTrunc.FindStringSubmatch(e); m != nil {
 		unit, col = timeUnits[strings.ToLower(m[1])], strings.ToLower(m[2])
 	} else if m := timeDate.FindStringSubmatch(e); m != nil {
 		unit, col = timeUnits["day"], strings.ToLower(m[1])
+	} else if m := timeBucket.FindStringSubmatch(e); m != nil {
+		n, err := strconv.ParseFloat(m[1], 64)
+		if err == nil && n > 0 {
+			unit = n * timeUnits[strings.TrimSuffix(strings.ToLower(m[2]), "s")]
+			col = strings.ToLower(m[3])
+		}
+	}
+	if unit <= 0 || col == "" {
+		return 0
+	}
+	var source column
+	if strings.HasPrefix(col, "#") {
+		if i, err := strconv.Atoi(col[1:]); err == nil && i >= 0 && i < len(in) {
+			source = in[i]
+			col = source.name
+		}
+	} else {
+		for _, c := range in {
+			if c.name == col {
+				if source.name != "" {
+					source = column{}
+					break
+				}
+				source = c
+			}
+		}
+	}
+	if col == "" {
+		return 0
 	}
 	span := w.st.span[col]
-	if unit <= 0 || span <= 0 {
+	if source.span > 0 {
+		span = source.span
+	}
+	if source.limitedSpan > 0 {
+		span = source.limitedSpan
+	}
+	if span <= 0 {
 		return 0
 	}
 	if !w.st.timestamp[col] {
-		// A date's bounds are days.
 		unit /= 86400e6
 	}
 	return math.Ceil(span/max(unit, 1)) + 1
@@ -2116,9 +3007,13 @@ func product(cols []column) float64 {
 
 // cardinality is the rows DuckDB estimates the operator outputs.
 func (n *planNode) cardinality() (float64, bool) {
-	s := strings.TrimLeft(strings.Join(n.strs("Estimated Cardinality"), ""), "~")
-	f, err := strconv.ParseFloat(s, 64)
-	return f, err == nil && f >= 0
+	s := strings.TrimLeft(strings.TrimSpace(strings.Join(n.strs("Estimated Cardinality"), "")), "~")
+	s = strings.ReplaceAll(s, ",", "")
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || !finite(f) || f < 0 {
+		return 0, false
+	}
+	return f, true
 }
 
 // strs reads an extra_info value: a list of strings, or a string of lines.

@@ -37,9 +37,9 @@ type step struct {
 	st       *SeriesState
 	k        int
 	forecast float64
-	sigma    float64
+	sigma    float64 // naive and older shared-model artifacts
+	widths   [4]float64
 	y        float64
-	hasY     bool
 }
 
 // future lays the query's rows out on the series' grids from their
@@ -78,6 +78,7 @@ func (f *Forecaster) future(q ForecastQuery, withTarget bool) (map[*SeriesState]
 		if q.SeriesValue != nil && key != *q.SeriesValue {
 			continue
 		}
+		g.history = st.N
 		s, err := g.layout(key, groups[key], f.Freq, st.Start, f.AggTarget, f.ExogAgg)
 		if err != nil {
 			return nil, nil, err
@@ -102,6 +103,13 @@ func (f *Forecaster) forecastSteps(st *SeriesState, want []int, ex exogAt) []ste
 	}
 	last := want[len(want)-1]
 	out := make([]step, 0, len(want))
+	if st.Engine != nil {
+		predictions := f.predictions(st, last, ex)
+		for _, k := range want {
+			out = append(out, f.combine(st, k, predictions[k-st.N]))
+		}
+		return out
+	}
 	if st.Naive || (f.Model == nil && f.Linear == nil) {
 		for _, k := range want {
 			h := k - st.N + 1
@@ -109,7 +117,7 @@ func (f *Forecaster) forecastSteps(st *SeriesState, want []int, ex exogAt) []ste
 		}
 		return out
 	}
-	path := f.path(f.current(), st, st.History, st.N, st.N, last, ex)
+	path := f.path(st, last, ex)
 	for _, k := range want {
 		h := k - st.N + 1
 		out = append(out, step{st: st, k: k, forecast: f.level(st, k, path[k-st.N]), sigma: f.sigma(h) * st.Scale})
@@ -129,6 +137,60 @@ func (f *Forecaster) clamp(v float64) float64 {
 
 func noExog(int, int) (float64, string, bool) { return math.NaN(), "", false }
 
+// Interpolate in normal-quantile space so every requested interval
+// nests inside wider ones. The inverse gives DETECT_ANOMALIES a signed
+// distance on the very same scale as the reported bounds.
+func tailWidth(z, inner, outer float64) float64 {
+	if z <= z80 {
+		return inner * z / z80
+	}
+	slope := (outer - inner) / (z95 - z80)
+	if z <= z95 {
+		return inner + (z-z80)*slope
+	}
+	return outer + (z-z95)*max(slope, outer/z95)
+}
+
+func (s step) bounds(interval float64) (float64, float64) {
+	z := ml.NormalQuantile(.5 + interval/2)
+	if s.st.Engine == nil {
+		return s.forecast - z*s.sigma, s.forecast + z*s.sigma
+	}
+	lo := s.forecast - tailWidth(z, s.widths[1], s.widths[0])
+	if s.st.Engine.Positive {
+		lo = max(0., lo)
+	}
+	return lo, s.forecast + tailWidth(z, s.widths[2], s.widths[3])
+}
+
+func (s step) distance() (float64, bool) {
+	d := s.y - s.forecast
+	if d == 0 {
+		return 0, true
+	}
+	if s.st.Engine == nil {
+		if s.sigma == 0 {
+			return 0, false
+		}
+		return d / s.sigma, true
+	}
+	inner, outer := s.widths[2], s.widths[3]
+	if d < 0 {
+		inner, outer = s.widths[1], s.widths[0]
+	}
+	v := math.Abs(d)
+	switch {
+	case v <= inner:
+		return d * z80 / inner, true
+	case v <= outer:
+		return math.Copysign(z80+(v-inner)*(z95-z80)/(outer-inner), d), true
+	case outer > 0:
+		slope := max((outer-inner)/(z95-z80), outer/z95)
+		return math.Copysign(z95+(v-outer)/slope, d), true
+	}
+	return 0, false
+}
+
 // Forecast carries out the FORECAST method.
 func (f *Forecaster) Forecast(q ForecastQuery) (*Result, error) {
 	if f.Foundation != nil {
@@ -136,12 +198,11 @@ func (f *Forecaster) Forecast(q ForecastQuery) (*Result, error) {
 	}
 	cols, _ := MethodColumns(ClassForecast, "FORECAST")
 	res := &Result{Columns: cols}
-	z := ml.NormalQuantile(0.5 + q.Interval/2)
 	emit := func(steps []step) {
 		for _, s := range steps {
-			w := z * s.sigma
+			lo, hi := s.bounds(q.Interval)
 			res.Rows = append(res.Rows, []any{fmtSeries(s.st.Key, f.single()), time.UnixMicro(f.Freq.at(s.st.Start, s.k)).UTC(),
-				s.forecast, f.clamp(s.forecast - w), f.clamp(s.forecast + w)})
+				s.forecast, f.clamp(lo), f.clamp(hi)})
 		}
 	}
 	if q.Input == nil {
@@ -224,7 +285,7 @@ func (f *Forecaster) checked(q ForecastQuery) ([]step, error) {
 		}
 		steps := f.forecastSteps(st, want, seriesExog(s))
 		for i := range steps {
-			steps[i].y, steps[i].hasY = s.y[steps[i].k], true
+			steps[i].y = s.y[steps[i].k]
 		}
 		out = append(out, steps...)
 	}
@@ -243,17 +304,11 @@ func (f *Forecaster) Detect(q ForecastQuery) (*Result, error) {
 	}
 	cols, _ := MethodColumns(ClassAnomaly, "DETECT_ANOMALIES")
 	res := &Result{Columns: cols}
-	z := ml.NormalQuantile(0.5 + q.Interval/2)
 	for _, s := range steps {
-		w := z * s.sigma
-		lo, hi := s.forecast-w, s.forecast+w
+		lo, hi := s.bounds(q.Interval)
 		var distance, percentile any
-		switch {
-		case s.sigma > 0:
-			d := (s.y - s.forecast) / s.sigma
+		if d, ok := s.distance(); ok {
 			distance, percentile = d, ml.NormalCDF(d)
-		case s.y == s.forecast:
-			distance, percentile = 0.0, 0.5
 		}
 		res.Rows = append(res.Rows, []any{fmtSeries(s.st.Key, f.single()), time.UnixMicro(f.Freq.at(s.st.Start, s.k)).UTC(),
 			s.y, s.forecast, lo, hi, s.y < lo || s.y > hi, percentile, distance})
@@ -276,22 +331,15 @@ func (f *Forecaster) EvaluateOn(q ForecastQuery) (*Result, error) {
 	for _, s := range steps {
 		r := bySeries[s.st]
 		if r == nil {
-			r = &cvRun{prev: s.st.Last, scale: s.st.Scale}
+			r = &cvRun{prev: s.st.Last}
 			bySeries[s.st] = r
 			order = append(order, s.st)
 		}
-		r.ys, r.fs, r.hs = append(r.ys, s.y), append(r.fs, s.forecast), append(r.hs, s.k-s.st.N+1)
+		r.add(f, s, s.y, q.Interval)
 	}
 	var metrics []SeriesMetrics
 	for _, st := range order {
-		r := bySeries[st]
-		sigma := f.Sigma
-		if st.Naive {
-			// Naive forecasts' spread is the series' own.
-			r.scale = 1
-			sigma = []float64{st.NaiveSigma}
-		}
-		metrics = append(metrics, seriesMetrics(st.Key, []*cvRun{r}, sigma, q.Interval))
+		metrics = append(metrics, seriesMetrics(st.Key, []*cvRun{bySeries[st]}, q.Interval))
 	}
 	return f.metricsResult(metrics, q.Interval), nil
 }
@@ -301,11 +349,14 @@ func (f *Forecaster) metricsResult(metrics []SeriesMetrics, interval float64) *R
 	res := &Result{Columns: cols}
 	for _, m := range metrics {
 		for _, name := range metricNames(interval) {
-			var sd any
+			var value, sd any
+			if v, ok := m.Values[name]; ok {
+				value = v
+			}
 			if v, ok := m.StdDev[name]; ok {
 				sd = v
 			}
-			res.Rows = append(res.Rows, []any{fmtSeries(m.Key, f.single()), name, m.Values[name], sd, nil})
+			res.Rows = append(res.Rows, []any{fmtSeries(m.Key, f.single()), name, value, sd, nil})
 		}
 	}
 	return res

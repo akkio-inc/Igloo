@@ -59,7 +59,7 @@ func (c fixtureCase) series() []float32 {
 	return out
 }
 
-func testModel(t *testing.T, dir, arch string) *modelpack.Model {
+func testModel(t testing.TB, dir, arch string) *modelpack.Model {
 	t.Helper()
 	return &modelpack.Model{Manifest: modelpack.Manifest{Name: "tiny-" + arch, Architecture: arch, Kind: modelpack.KindForecast}, Dir: dir}
 }

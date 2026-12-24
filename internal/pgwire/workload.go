@@ -234,18 +234,36 @@ func (sess *session) admit(ctx context.Context, query string) (release, leave fu
 		var light bool
 		l.Expect, light = controller.Cost(sess.wl.exact, sess.wl.shape)
 		switch {
-		case light, controller.RunsOnWorkers(sess.wl.exact, sess.wl.shape):
+		case controller.RunsOnWorkers(sess.wl.exact, sess.wl.shape):
 			l.Counted = false
 		case l.Memory == 0:
 			// What statements like it held, when its role reserves nothing.
 			var seen bool
 			l.Memory, seen = controller.Reserve(sess.wl.exact, sess.wl.shape)
 			l.Estimated, l.Unseen = true, !seen
+			// A short run can still have a substantial reservation,
+			// particularly after a previous run ran out of memory.
+			if light && l.Memory == 0 {
+				l.Counted, l.Unseen = false, false
+			}
+		case light:
+			l.Counted = false
 		}
 	}
-	done, waited, err := sess.wl.controller.AdmitPlanned(ctx, l, sess.wl.planned)
+	reserved := l.Memory
+	var estimate func(context.Context) (int64, bool)
+	if l.Unseen && sess.wl.planned != nil {
+		// Keep retries and memory diagnostics in step with admission. The
+		// controller only asks for the plan if the statement would wait.
+		estimate = func(ctx context.Context) (int64, bool) {
+			memory, ok := sess.wl.planned(ctx)
+			reserved, _ = sess.wl.controller.PlanReservation(memory, ok)
+			return memory, ok
+		}
+	}
+	done, waited, err := sess.wl.controller.AdmitPlanned(ctx, l, estimate)
 	sess.wl.queued = waited
-	sess.wl.peak, sess.wl.sampled, sess.wl.reserved = 0, false, l.Memory
+	sess.wl.peak, sess.wl.sampled, sess.wl.reserved = 0, false, reserved
 	if err == nil {
 		sess.wl.elsewhere, sess.wl.admitted = elsewhere, func() { done() }
 		return func() {
@@ -268,7 +286,7 @@ func (sess *session) admit(ctx context.Context, query string) (release, leave fu
 		}
 		behind = append(behind, fmt.Sprintf("the limit of %d %s at once for %s", l.Slots.Max, unit, l.Slots.Key))
 	}
-	if l.Memory > 0 {
+	if reserved > 0 || l.Unseen {
 		behind = append(behind, "the memory other statements reserved")
 	}
 	why := "user request"

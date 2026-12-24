@@ -423,6 +423,74 @@ func TestUnseenSlightStartsAtOnce(t *testing.T) {
 	}
 }
 
+func TestUnseenWithBesidePlannedQuery(t *testing.T) {
+	vc := newViewCatalog(t)
+	cat, err := catalog.Open(t.Context(), vc.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner, err := distributed.NewScanner(distributed.NewIceberg(cat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scanner.Close() })
+	ctl := workload.NewController(64 << 20)
+	ctl.LimitReplica(4)
+	r := vc.replica(t, func(o *Options) { o.Scanner, o.Workload = scanner, ctl })
+	admin := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "CREATE SCHEMA IF NOT EXISTS lake.public")
+	mustExec(t, admin, "CREATE TABLE lake.public.labels AS SELECT md5(i::VARCHAR) AS label FROM range(5000) r(i)")
+	mustExec(t, admin, "SET statement_queued_timeout = '1s'")
+	unseen := workload.Limits{Unseen: true, Counted: true}
+	heavy, _, err := ctl.Admit(t.Context(), unseen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heavy()
+	tile, _, err := ctl.AdmitPlanned(t.Context(), unseen, func(context.Context) (int64, bool) { return 256 << 10, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tile()
+	expectRows(t, admin, "WITH tile AS (SELECT label FROM lake.public.labels) SELECT count(DISTINCT label) FROM tile", "5000")
+}
+
+func TestAdmissionLightRunAfterMemoryFailure(t *testing.T) {
+	const gib = 1 << 30
+	ctl := workload.NewController(16 * gib)
+	ctl.EstimateFromHistory(1)
+	ctl.WeighCosts(4, workload.LightCPU)
+	ctl.ObserveUnfinished("report", 12*gib)
+	ctl.Observe("report", 1<<20)
+	ctl.ObserveCost("report", time.Millisecond)
+	sess := &session{wl: workloadState{controller: ctl, counted: true, shape: "report"}}
+	done, _, err := sess.admit(t.Context(), "SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if got := ctl.Memory().Reserved; got != 9*gib {
+		t.Errorf("a fast completion left %d bytes reserved, want 9 GiB", got)
+	}
+}
+
+func TestAdmissionPlannedReservationForRetry(t *testing.T) {
+	const gib = 1 << 30
+	ctl := workload.NewController(16 * gib)
+	first, _, _ := ctl.Admit(t.Context(), workload.Limits{Unseen: true})
+	defer first()
+	sess := &session{wl: workloadState{controller: ctl, counted: true, shape: "tile",
+		planned: func(context.Context) (int64, bool) { return 64 << 20, true }}}
+	done, _, err := sess.admit(t.Context(), "SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if got := sess.wl.reserved; got != gib || got != ctl.Memory().Reserved {
+		t.Errorf("session reserved %d bytes, controller reserved %d", got, ctl.Memory().Reserved)
+	}
+}
+
 // TestWorkloadKeysAcrossFlattenForms runs a statement in Snowflake's dialect whose
 // FLATTEN takes one form, then the other (see flattenForm), and checks that its runs
 // share one shape and one exact key, as the same statement from the client does: by

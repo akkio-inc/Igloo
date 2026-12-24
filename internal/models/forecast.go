@@ -12,23 +12,12 @@ import (
 	"github.com/akkio-inc/igloo/internal/ml"
 )
 
-// FORECAST and ANOMALY_DETECTION, by Snowflake's "fast" method: one
-// gradient-boosted model of every series, on lags and rolling means of the
-// target, calendar features of the timestamp, the other columns (exogenous
-// variables) and the series, forecasting a step at a time. Each series is
-// scaled by its mean absolute value and, when it trends, has its linear
-// trend taken out first, so the trees model what repeats and the trend
-// carries on. Series of 2 to 11 points get a naive forecast, their last
-// value; fewer than 60 training rows in all train a linear model rather
-// than trees, as Snowflake's do.
+// FORECAST and ANOMALY_DETECTION share a model of the panel's detrended
+// targets. Each series also has its own statistical forecasts. Predictions
+// of held-out steps set their weights and the prediction intervals.
 //
-// Prediction intervals come from cross-validation: the model trained on
-// each series but its last steps forecasts them, and the spread of its
-// errors, by how far ahead, sets the intervals. A point outside its
-// interval is an anomaly.
-
-// minPoints is the fewest points a series needs for a model rather than a
-// naive forecast, and minTreeRows the fewest training rows for trees.
+// minPoints is the minimum number of observations for a series to enter
+// the shared model. Below minTreeRows it is a linear regression.
 const (
 	minPoints   = 12
 	minTreeRows = 60
@@ -110,14 +99,22 @@ type SeriesState struct {
 	// Start is the timestamp of step 0, N the steps of training.
 	Start int64 `json:"start"`
 	N     int   `json:"n"`
+	// Only a validation window can start partway along the original grid.
+	calendarOffset int
 	// History holds the last steps' detrended, scaled values, the last
 	// one step N-1's.
 	History []float64 `json:"history"`
+	// Low and High are the range of the detrended, scaled values. Older
+	// artifacts have neither.
+	Low  float64 `json:"low,omitempty"`
+	High float64 `json:"high,omitempty"`
 	// Naive series forecast their Last value, with NaiveSigma's spread.
 	Naive      bool    `json:"naive,omitempty"`
 	Last       float64 `json:"last"`
 	NaiveSigma float64 `json:"naive_sigma,omitempty"`
 	Points     int     `json:"points"`
+	// Older artifacts have only the shared model and its pooled Sigma.
+	Engine *forecastEngine `json:"engine,omitempty"`
 }
 
 // SeriesMetrics are a series' cross-validated errors.
@@ -199,6 +196,7 @@ type gridInput struct {
 	t                          *Table
 	ts, target, seriesC, label *TableCol
 	exog                       []*TableCol
+	history                    int // steps already trained, excluded from the query sparsity check
 }
 
 func newGridInput(t *Table, timeCol, targetCol, seriesCol, labelCol string, exogNames []string) (*gridInput, error) {
@@ -289,7 +287,7 @@ func (g *gridInput) layout(key string, rows []int, freq Frequency, start int64, 
 		return s, nil
 	}
 	n := freq.index(start, g.ts.Micros[rows[len(rows)-1]]) + 1
-	if n > 20*len(rows)+1000 {
+	if n > g.history+20*len(rows)+1000 {
 		return nil, inputErr("the timestamps of series %s are too sparse for a step of %s; set the frequency in CONFIG_OBJECT", key, freq.Name)
 	}
 	if n <= 0 {
@@ -315,13 +313,13 @@ func (g *gridInput) layout(key string, rows []int, freq Frequency, start int64, 
 			s.cat[j], s.catOK[j] = make([]string, n), make([]bool, n)
 		}
 	}
-	for k := range n {
+	for k := g.history; k < n; k++ {
 		rs := byStep[k]
 		s.y[k] = math.NaN()
 		if g.target != nil {
 			var vals []float64
 			for _, i := range rs {
-				if g.label != nil && !g.label.Null[i] && g.label.Str[i] == "true" {
+				if g.target.Null[i] || g.label != nil && !g.label.Null[i] && g.label.Str[i] == "true" {
 					continue // a known anomaly does not train
 				}
 				vals = append(vals, g.target.Num[i])
@@ -463,30 +461,16 @@ func TrainForecaster(t *Table, timeCol, targetCol, seriesCol, labelCol string, c
 	if len(all) == 0 {
 		return nil, inputErr("no series has two points to train on")
 	}
-	f.chooseFeatures(all)
-	for _, s := range all {
-		f.normalize(s)
-	}
-	if err := f.fit(all, cfg); err != nil {
-		return nil, err
-	}
-	if cfg.Anomaly {
-		// Anomalies in the training data are not the series: points far
-		// from the first fit are left out of a second.
-		if f.dropOutliers(all) {
-			for _, s := range all {
-				f.normalize(s)
-			}
-			if err := f.fit(all, cfg); err != nil {
-				return nil, err
-			}
-		}
-	}
 	if err := f.crossValidate(all, cfg); err != nil {
 		return nil, err
 	}
+	if err := f.trainPanel(all, cfg); err != nil {
+		return nil, err
+	}
 	for _, s := range all {
-		f.finish(s)
+		if s.st.Naive && s.st.Points < minPoints {
+			f.Logs = append(f.Logs, SeriesLog{Key: s.st.Key, Message: []string{"fewer than 12 points: a naive forecast, its last value"}})
+		}
 		f.Series = append(f.Series, s.st)
 	}
 	f.importance(all)
@@ -496,16 +480,14 @@ func TrainForecaster(t *Table, timeCol, targetCol, seriesCol, labelCol string, c
 // chooseFeatures picks lags, rolling windows and calendar features for the
 // series' frequency and lengths.
 func (f *Forecaster) chooseFeatures(all []*series) {
-	shortest := math.MaxInt
+	// Missing lags have their own tree bin. A short series need not
+	// restrict which seasons the rest of the panel can learn.
+	limit := 1
 	for _, s := range all {
-		if s.st.Points >= minPoints {
-			shortest = min(shortest, len(s.y))
+		if !s.st.Naive && s.st.Points >= minPoints {
+			limit = max(limit, len(s.y)/3)
 		}
 	}
-	if shortest == math.MaxInt {
-		shortest = 0
-	}
-	limit := max(shortest/3, 1)
 	add := func(l int) {
 		if l >= 1 && l <= limit && !slices.Contains(f.Lags, l) {
 			f.Lags = append(f.Lags, l)
@@ -520,17 +502,19 @@ func (f *Forecaster) chooseFeatures(all []*series) {
 		add(m + 1)
 		add(2 * m)
 	}
-	if len(f.Lags) == 0 {
-		f.Lags = []int{1}
-	}
+	add(f.Freq.secondSeason())
 	slices.Sort(f.Lags)
-	for _, w := range []int{3, f.Freq.season()} {
+	// A window's mean is summed at every step: a day of minutes takes part of one.
+	for _, w := range []int{3, min(f.Freq.season(), maxWindow)} {
 		if w >= 2 && w <= limit && !slices.Contains(f.Windows, w) {
 			f.Windows = append(f.Windows, w)
 		}
 	}
 	f.Calendar = f.Freq.calendarFeatures()
 }
+
+// maxWindow is the most steps a feature takes the mean of.
+const maxWindow = 288
 
 // normalize scales a series, takes out its trend if it has one, and
 // fills in the steps it lacks.
@@ -560,7 +544,9 @@ func (f *Forecaster) normalize(s *series) {
 	if st.Scale < 1e-12 {
 		st.Scale = 1
 	}
-	st.Naive = len(obs) < minPoints
+	// An exactly constant series must keep its exact value. Floating
+	// point rounding in a weighted mean can otherwise flag it as anomalous.
+	st.Naive = len(obs) < minPoints || !slices.ContainsFunc(obs, func(v float64) bool { return v != st.Last })
 	if st.Naive {
 		var diffs []float64
 		for i := 1; i < len(obs); i++ {
@@ -623,6 +609,7 @@ func (f *Forecaster) normalize(s *series) {
 	for m := last + 1; m < n; m++ {
 		s.r[m] = s.r[last]
 	}
+	st.Low, st.High = slices.Min(s.r), slices.Max(s.r)
 }
 
 // featureNames are the model's features, in order.
@@ -651,27 +638,15 @@ func (f *Forecaster) featureNames() ([]string, []ml.Kind) {
 	return names, kinds
 }
 
-// row holds one step's features: numbers, or categories (ok false where
-// missing).
-type row struct {
-	num []float64
-	cat []string
-	ok  []bool
-}
-
-func newRow(n int) *row {
-	return &row{num: make([]float64, n), cat: make([]string, n), ok: make([]bool, n)}
-}
-
 // exogAt gives a step's exogenous values.
 type exogAt func(j, k int) (float64, string, bool)
 
 // fill writes step k's features; rAt gives the detrended target at a step
 // (NaN before the first).
-func (f *Forecaster) fill(r *row, key string, start int64, k int, rAt func(int) float64, exog exogAt) {
+func (f *Forecaster) fill(r *ml.RowValues, st *SeriesState, k int, rAt func(int) float64, exog exogAt) {
 	j := 0
 	for _, l := range f.Lags {
-		r.num[j] = rAt(k - l)
+		r.Num[j] = rAt(k - l)
 		j++
 	}
 	for _, w := range f.Windows {
@@ -683,24 +658,24 @@ func (f *Forecaster) fill(r *row, key string, start int64, k int, rAt func(int) 
 				n++
 			}
 		}
-		r.num[j] = math.NaN()
+		r.Num[j] = math.NaN()
 		if n > 0 {
-			r.num[j] = sum / float64(n)
+			r.Num[j] = sum / float64(n)
 		}
 		j++
 	}
-	ts := f.Freq.at(start, k)
+	ts := f.Freq.at(st.Start, st.calendarOffset+k)
 	for _, c := range f.Calendar {
-		r.num[j] = calendarValue(c, ts)
+		r.Num[j] = calendarValue(c, ts)
 		j++
 	}
 	for e := range f.Exog {
 		num, cat, ok := exog(e, k)
-		r.num[j], r.cat[j], r.ok[j] = num, cat, ok
+		r.Num[j], r.Str[j], r.Missing[j] = num, cat, !ok
 		j++
 	}
 	if !f.single() {
-		r.cat[j], r.ok[j] = key, true
+		r.Str[j], r.Missing[j] = st.Key, false
 	}
 }
 
@@ -725,183 +700,203 @@ func rFrom(r []float64) func(int) float64 {
 	}
 }
 
-// trainingFrame builds the training rows of the series' steps in
-// [from(s), to(s)) that have a target.
-func (f *Forecaster) trainingFrame(all []*series, from, to func(*series) int) (*ml.Frame, []float64, []int) {
+// trainingFrame builds rows with a known target, optionally limited to
+// the last tail steps of each series for feature importance.
+func (f *Forecaster) trainingFrame(all []*series, tail int) (*ml.Frame, []float64) {
 	names, kinds := f.featureNames()
 	builders := make([]*ml.Builder, len(names))
 	for j := range names {
 		builders[j] = ml.NewBuilder(names[j], kinds[j])
 	}
 	var y []float64
-	var owner []int
-	r := newRow(len(names))
-	for si, s := range all {
-		if s.st.Naive {
+	var r ml.RowValues
+	r.Size(len(names))
+	for _, s := range all {
+		if s.st.Naive || s.st.Points < minPoints {
 			continue
 		}
 		rAt := rFrom(s.r)
 		ex := seriesExog(s)
-		for k := max(from(s), 1); k < to(s); k++ {
+		start := 1
+		if tail > 0 {
+			start = max(start, len(s.y)-tail)
+		}
+		for k := start; k < len(s.y); k++ {
 			if !s.known[k] {
 				continue
 			}
-			f.fill(r, s.st.Key, s.start, k, rAt, ex)
+			f.fill(&r, s.st, k, rAt, ex)
 			for j, b := range builders {
 				if kinds[j] == ml.Numeric {
-					b.AddNum(r.num[j])
-				} else if r.ok[j] {
-					b.AddString(r.cat[j])
+					b.AddNum(r.Num[j])
+				} else if !r.Missing[j] {
+					b.AddString(r.Str[j])
 				} else {
 					b.AddMissing()
 				}
 			}
 			y = append(y, s.r[k])
-			owner = append(owner, si)
 		}
 	}
 	fr := &ml.Frame{N: len(y)}
 	for _, b := range builders {
 		fr.Cols = append(fr.Cols, b.Column())
 	}
-	return fr, y, owner
+	return fr, y
 }
 
-// model is a trained model of the detrended target: trees or linear.
-type model struct {
-	gbm    *ml.GBM
-	linear *ml.Linear
-}
-
-// train fits a model on frame rows, trees when there are enough of them.
-func (f *Forecaster) train(fr *ml.Frame, y []float64, owner []int, all []*series, seed uint64) (model, error) {
-	if fr.N < minTreeRows {
-		l, err := ml.FitLinear(fr, y, false, 0)
-		return model{linear: l}, err
+// fitSignal jointly estimates trend, Fourier terms and known covariates.
+// The design uses column numbers so user column names can't shadow a wave.
+// Only coefficients and missing-value means are needed at prediction time.
+func fitSignal(s *series, periods []int) (forecastSignal, error) {
+	var signal forecastSignal
+	var steps []int
+	var y []float64
+	for k := range s.y {
+		if s.known[k] {
+			steps = append(steps, k)
+			y = append(y, s.y[k]/s.st.Scale)
+		}
 	}
-	// Early stopping on each series' last tenth.
-	count := map[int]int{}
-	for _, o := range owner {
-		count[o]++
+	fr := &ml.Frame{N: len(y)}
+	numeric := func(fn func(int) float64) {
+		col := make([]float64, len(y))
+		for i, k := range steps {
+			col[i] = fn(k)
+		}
+		fr.Cols = append(fr.Cols, ml.NumericColumn(strconv.Itoa(len(fr.Cols)), col))
 	}
-	var keep, held []int
-	seen := map[int]int{}
-	for i, o := range owner {
-		seen[o]++
-		if count[o] >= 20 && seen[o] > count[o]-max(count[o]/10, 1) {
-			held = append(held, i)
+	numeric(func(k int) float64 { return float64(k - s.st.N + 1) })
+	for _, p := range periods {
+		// Keep degrees of freedom for noise, even on a partial cycle.
+		if p < 2 || len(y) < max(8, p) {
+			continue
+		}
+		for order := 1; order <= min(5, p/2, len(y)/6); order++ {
+			rate := 2 * math.Pi * float64(order) / float64(p)
+			if slices.ContainsFunc(signal.Waves, func(w forecastWave) bool { return math.Abs(w.Rate-rate) < 1e-9 }) {
+				continue
+			}
+			signal.Waves = append(signal.Waves, forecastWave{Rate: rate})
+			numeric(func(k int) float64 { return math.Cos(rate * float64(k)) })
+			numeric(func(k int) float64 {
+				if order*2 == p {
+					return 0
+				}
+				return math.Sin(rate * float64(k))
+			})
+		}
+	}
+	start := len(fr.Cols)
+	drivers := s.signalDrivers(steps)
+	for _, j := range drivers {
+		if s.num[j] != nil {
+			numeric(func(k int) float64 { return s.num[j][k] })
 		} else {
-			keep = append(keep, i)
+			b := ml.NewBuilder(strconv.Itoa(len(fr.Cols)), ml.Categorical)
+			for _, k := range steps {
+				if s.catOK[j][k] {
+					b.AddString(s.cat[j][k])
+				} else {
+					b.AddMissing()
+				}
+			}
+			fr.Cols = append(fr.Cols, b.Column())
 		}
 	}
-	p := ml.Params{Objective: ml.Regression, Rounds: 500, LearningRate: 0.05, NumLeaves: 31, Seed: seed,
-		Interrupt: f.interrupt}
-	if len(held) >= 10 {
-		p.EarlyStopping = 30
-		tf, ty := subset(fr, y, keep)
-		vf, vy := subset(fr, y, held)
-		_, info, err := ml.TrainGBM(tf, ty, vf, vy, p)
-		if err != nil {
-			return model{}, err
-		}
-		p.Rounds, p.EarlyStopping = max(info.Rounds, 10), 0
-	} else {
-		p.Rounds = 200
+	fit, err := ml.FitLinearLevels(fr, y, false, 0, 8)
+	if err != nil {
+		return signal, err
 	}
-	m, _, err := ml.TrainGBM(fr, y, nil, nil, p)
-	return model{gbm: m}, err
+	signal.Level = fit.Intercept * s.st.Scale
+	for i, t := range fit.Terms {
+		j, _ := strconv.Atoi(t.Feature)
+		v := fit.Coef[i] * s.st.Scale
+		switch {
+		case j == 0:
+			signal.Slope = v
+		case j < start:
+			w := &signal.Waves[(j-1)/2]
+			if (j-1)%2 == 0 {
+				w.Cos = v
+			} else {
+				w.Sin = v
+			}
+		default:
+			signal.Drivers = append(signal.Drivers, forecastDriver{Column: drivers[j-start], Mean: t.Mean, Weight: v, Category: t.Cat, Level: t.Level})
+		}
+	}
+	return signal, nil
 }
 
-// fit trains the model on every series' steps.
+// fit trains one small residual model for the panel. Fixed rounds avoid
+// a second, nested holdout for early stopping at every rolling origin.
 func (f *Forecaster) fit(all []*series, cfg ForecastConfig) error {
-	fr, y, owner := f.trainingFrame(all, func(*series) int { return 0 }, func(s *series) int { return len(s.y) })
+	fr, y := f.trainingFrame(all, 0)
 	if fr.N == 0 {
-		f.Model, f.Linear = nil, nil
 		return nil
 	}
-	m, err := f.train(fr, y, owner, all, cfg.Seed)
-	if err != nil {
+	var err error
+	if fr.N < minTreeRows {
+		f.Linear, err = ml.FitLinear(fr, y, false, 0)
 		return err
 	}
-	f.Model, f.Linear = m.gbm, m.linear
-	return nil
+	p := ml.Params{Objective: ml.Regression, Rounds: 32, NumLeaves: 8, LearningRate: .13,
+		MinDataInLeaf: min(14, max(2, fr.N/12)), Seed: cfg.Seed, Interrupt: f.interrupt}
+	f.Model, _, err = ml.TrainGBM(fr, y, nil, nil, p)
+	return err
 }
 
-// predict returns the model's detrended forecast for a row of features.
-func (m model) predict(f *Forecaster, r *row) float64 {
-	switch {
-	case m.gbm != nil:
-		bins := make([]uint8, len(m.gbm.Features))
-		for j, b := range m.gbm.Features {
-			if b.Kind == ml.Numeric {
-				bins[j] = b.NumBin(r.num[j])
-			} else if r.ok[j] {
-				bins[j] = b.CatBin(r.cat[j])
-			} else {
-				bins[j] = ml.MissingBin
-			}
-		}
-		out := make([]float64, 1)
-		m.gbm.RawRow(bins, out)
-		return out[0]
-	case m.linear != nil:
-		names, kinds := f.featureNames()
-		fr := &ml.Frame{N: 1}
-		for j, name := range names {
-			if kinds[j] == ml.Numeric {
-				fr.Cols = append(fr.Cols, ml.NumericColumn(name, []float64{r.num[j]}))
-			} else {
-				fr.Cols = append(fr.Cols, ml.CategoricalColumn(name, []string{r.cat[j]}, []bool{!r.ok[j]}))
-			}
-		}
-		return m.linear.Predict(fr)[0]
+// path forecasts residuals recursively. The feature row and scoring
+// buffers belong to the query and are reused at each step.
+func (f *Forecaster) path(st *SeriesState, last int, ex exogAt) []float64 {
+	names, _ := f.featureNames()
+	var r ml.RowValues
+	r.Size(len(names))
+	var bins []uint8
+	var pos []int
+	var out []float64
+	if f.Model != nil {
+		bins = make([]uint8, len(names))
+		out = make([]float64, 1)
+	} else {
+		pos = f.Linear.Positions(names)
+		out = make([]float64, len(pos)+1)
 	}
-	return 0
-}
-
-func (f *Forecaster) current() model { return model{gbm: f.Model, linear: f.Linear} }
-
-// path forecasts a series' detrended target from step from (its history
-// up to there being hist) through step to, and returns the forecasts of
-// steps from..to.
-func (f *Forecaster) path(m model, st *SeriesState, hist []float64, histEnd, from, to int, ex exogAt) []float64 {
-	r := newRow(len(f.featureNamesCache()))
-	known := slices.Clone(hist)
-	base := histEnd - len(hist) // the step of known[0]
+	base := st.N - len(st.History)
+	known := make([]float64, last-base+1)
+	copy(known, st.History)
 	rAt := func(i int) float64 {
-		if i < base || i-base >= len(known) {
+		if i < base {
 			return math.NaN()
 		}
 		return known[i-base]
 	}
-	out := make([]float64, 0, to-from+1)
-	for k := histEnd; k <= to; k++ {
-		f.fill(r, st.Key, st.Start, k, rAt, ex)
-		v := m.predict(f, r)
-		known = append(known, v)
-		if k >= from {
-			out = append(out, v)
+	for k := st.N; k <= last; k++ {
+		f.fill(&r, st, k, rAt, ex)
+		var v float64
+		if f.Model != nil {
+			f.Model.BinRow(&r, bins)
+			f.Model.RawRow(bins, out)
+			v = out[0]
+		} else {
+			v = f.Linear.RowContributions(&r, pos, out)
+			// Fitted to few rows, the regression can amplify its own
+			// forecasts at every step, without end. Hold it to the values
+			// the series has had, as a tree's leaves are.
+			if st.Low < st.High {
+				v = max(st.Low, min(st.High, v))
+			}
 		}
+		known[k-base] = finiteOr(v, 0)
 	}
-	return out
-}
-
-func (f *Forecaster) featureNamesCache() []string {
-	names, _ := f.featureNames()
-	return names
+	return known[len(st.History):]
 }
 
 // level turns a detrended forecast of step k into the target's units,
 // within the bounds.
 func (f *Forecaster) level(st *SeriesState, k int, r float64) float64 {
-	v := st.Scale * (st.A + st.B*float64(k) + r)
-	if f.Lower != nil && v < *f.Lower {
-		v = *f.Lower
-	}
-	if f.Upper != nil && v > *f.Upper {
-		v = *f.Upper
-	}
-	return v
+	return f.clamp(st.Scale * (st.A + st.B*float64(k) + r))
 }
 
 // horizonBucket groups forecasts by how far ahead: 1, 2-3, 4-7, ...
@@ -933,206 +928,114 @@ func sigmaAt(sigma []float64, h int) float64 {
 	return sigma[last] * math.Sqrt(float64(h)/float64(int(1)<<last))
 }
 
-// dropOutliers marks the steps far from the model's in-sample fit as not
-// training, and reports whether it marked any.
-func (f *Forecaster) dropOutliers(all []*series) bool {
-	m := f.current()
-	if m.gbm == nil && m.linear == nil {
-		return false
-	}
-	type miss struct {
-		s *series
-		k int
-		e float64
-	}
-	var errs []miss
-	var res []float64
-	r := newRow(len(f.featureNamesCache()))
-	for _, s := range all {
-		if s.st.Naive {
-			continue
-		}
-		rAt := rFrom(s.r)
-		for k := 1; k < len(s.y); k++ {
-			if !s.known[k] {
-				continue
-			}
-			f.fill(r, s.st.Key, s.start, k, rAt, seriesExog(s))
-			e := s.r[k] - m.predict(f, r)
-			errs = append(errs, miss{s, k, e})
-			res = append(res, e)
-		}
-	}
-	sd := robustSigma(res)
-	if sd == 0 {
-		return false
-	}
-	known := make(map[*series]int, len(all))
-	for _, s := range all {
-		for _, ok := range s.known {
-			if ok {
-				known[s]++
+// window gives the fold its own mask, time origin and fitted state.
+// The calendar alone keeps the original anchor (e.g. January 31 even
+// when a capped training window starts at the end of February).
+func (s *series) window(from, end int) *series {
+	w := *s
+	w.y, w.known, w.r = s.y[from:end], slices.Clone(s.known[from:end]), nil
+	w.st = &SeriesState{Key: s.st.Key, Start: s.start, N: end - from, calendarOffset: s.st.calendarOffset + from}
+	if from > 0 {
+		w.num, w.cat, w.catOK = slices.Clone(s.num), slices.Clone(s.cat), slices.Clone(s.catOK)
+		for j := range w.num {
+			if s.num[j] != nil {
+				w.num[j] = s.num[j][from:]
+			} else {
+				w.cat[j], w.catOK[j] = s.cat[j][from:], s.catOK[j][from:]
 			}
 		}
 	}
-	var cands []miss
-	for _, e := range errs {
-		if math.Abs(e.e) > 5*sd {
-			cands = append(cands, e)
-		}
-	}
-	// Drop the largest residuals first while keeping at least two known
-	// observations per series so normalize never sees an empty slice.
-	slices.SortStableFunc(cands, func(a, b miss) int {
-		switch {
-		case math.Abs(a.e) > math.Abs(b.e):
-			return -1
-		case math.Abs(a.e) < math.Abs(b.e):
-			return 1
-		}
-		return 0
-	})
-	dropped := false
-	for _, e := range cands {
-		if known[e.s] <= 2 {
-			continue
-		}
-		e.s.known[e.k] = false
-		known[e.s]--
-		dropped = true
-	}
-	return dropped
+	return &w
 }
 
-// crossValidate measures the model on each series' last steps, as
-// scikit-learn's TimeSeriesSplit splits them, training a model on what
-// comes before each split, and sets the intervals from its errors; the
-// metrics are kept when evaluating.
+// panelModel shares only the input schema and bounds with a new fold.
+func (f *Forecaster) panelModel() *Forecaster {
+	return &Forecaster{Freq: f.Freq, SeriesCol: f.SeriesCol, Exog: f.Exog, Lower: f.Lower, Upper: f.Upper, interrupt: f.interrupt}
+}
+
+// crossValidate evaluates exactly the requested splits. Even the interval
+// calibration and anomaly mask are fitted inside each training window.
 func (f *Forecaster) crossValidate(all []*series, cfg ForecastConfig) error {
-	splits := max(cfg.NSplits, 1)
 	interval := cfg.PredictionInterval
 	if interval <= 0 || interval >= 1 {
-		interval = 0.95
+		interval = .95
 	}
 	f.MetricsInterval = interval
-	type fold struct{ cut, end int }
-	// folds[s][i] is series s's split i, or cut 0 when it is too short.
-	folds := map[*series][]fold{}
-	for _, s := range all {
-		if s.st.Naive {
-			continue
-		}
-		n := len(s.y)
-		test := cfg.TestSize
-		if test <= 0 {
-			test = n / (splits + 1)
-		}
-		fs := make([]fold, splits)
-		for i := range splits {
-			cut := n - (splits-i)*test
-			if test > 0 && cut-cfg.Gap >= max(f.maxLag()+2, minPoints/2) {
-				fs[i] = fold{cut: cut, end: min(cut+test, n)}
-			}
-		}
-		folds[s] = fs
-	}
-	errsByBucket := map[int][]float64{}
-	runs := map[*series][]*cvRun{}
-	for i := range splits {
-		from := func(s *series) int {
-			if fd := folds[s]; fd != nil && fd[i].cut > 0 && cfg.MaxTrainSize > 0 {
-				return max(0, fd[i].cut-cfg.Gap-cfg.MaxTrainSize)
-			}
-			return 0
-		}
-		to := func(s *series) int {
-			if fd := folds[s]; fd != nil && fd[i].cut > 0 {
-				return fd[i].cut - cfg.Gap
-			}
-			return 0
-		}
-		fr, y, owner := f.trainingFrame(all, from, to)
-		if fr.N < 2 {
-			continue
-		}
-		m, err := f.train(fr, y, owner, all, cfg.Seed+uint64(i)+1)
-		if err != nil {
-			return err
-		}
-		for _, s := range all {
-			fd := folds[s]
-			if fd == nil || fd[i].cut == 0 {
-				continue
-			}
-			cut, end := fd[i].cut, fd[i].end
-			histEnd := cut - cfg.Gap
-			pred := f.path(m, s.st, s.r[:histEnd], histEnd, cut, end-1, seriesExog(s))
-			run := &cvRun{prev: math.NaN(), scale: s.st.Scale}
-			for k := cut - 1; k >= 0; k-- {
-				if s.known[k] {
-					run.prev = s.y[k]
-					break
-				}
-			}
-			for h, k := 1+cfg.Gap, cut; k < end; h, k = h+1, k+1 {
-				if !s.known[k] {
-					continue
-				}
-				b := horizonBucket(h)
-				errsByBucket[b] = append(errsByBucket[b], s.r[k]-pred[k-cut])
-				run.ys = append(run.ys, s.y[k])
-				run.fs = append(run.fs, f.level(s.st, k, pred[k-cut]))
-				run.hs = append(run.hs, h)
-			}
-			if len(run.ys) > 0 {
-				runs[s] = append(runs[s], run)
-			}
-		}
-	}
-	// Spreads by how far ahead, never narrower further ahead.
-	maxBucket := -1
-	for b := range errsByBucket {
-		maxBucket = max(maxBucket, b)
-	}
-	f.Sigma = nil
-	var pooled []float64
-	for b := 0; b <= maxBucket; b++ {
-		pooled = append(pooled, errsByBucket[b]...)
-		sd := robustSigma(errsByBucket[b])
-		if len(errsByBucket[b]) < 10 {
-			sd = robustSigma(pooled)
-		}
-		if b > 0 && sd < f.Sigma[b-1] {
-			sd = f.Sigma[b-1]
-		}
-		f.Sigma = append(f.Sigma, sd)
-	}
-	if len(f.Sigma) == 0 {
-		f.Sigma = []float64{1.5 * f.inSampleSigma(all)}
-	}
-	for _, s := range all {
-		if s.st.Naive {
-			f.Logs = append(f.Logs, SeriesLog{Key: s.st.Key, Message: []string{"fewer than 12 points: a naive forecast, its last value"}})
-		}
-	}
 	if !cfg.Evaluate {
 		return nil
 	}
+	splits := max(cfg.NSplits, 1)
+	runs := make(map[string][]*cvRun)
+	for i := range splits {
+		var train, source []*series
+		var ends []int
+		for _, s := range all {
+			n, test := len(s.y), cfg.TestSize
+			if test <= 0 {
+				test = n / (splits + 1)
+			}
+			cut := n - (splits-i)*test
+			end := cut - cfg.Gap
+			if test <= 0 || end < 2 || end > n {
+				continue
+			}
+			from := 0
+			if cfg.MaxTrainSize > 0 {
+				from = max(0, end-cfg.MaxTrainSize)
+			}
+			if from > 0 {
+				s = s.window(from, n)
+				cut, end = cut-from, end-from
+			}
+			w := s.window(0, end)
+			if first := slices.Index(w.known, true); first < 0 || !slices.Contains(w.known[first+1:], true) {
+				continue
+			}
+			train, source, ends = append(train, w), append(source, s), append(ends, cut+test)
+		}
+		if len(train) == 0 {
+			continue
+		}
+		fold := f.panelModel()
+		if err := fold.trainPanel(train, cfg); err != nil {
+			return err
+		}
+		for j, w := range train {
+			s := source[j]
+			var want []int
+			for k := w.st.N + cfg.Gap; k < ends[j]; k++ {
+				if s.known[k] {
+					want = append(want, k)
+				}
+			}
+			if len(want) == 0 {
+				continue
+			}
+			r := &cvRun{prev: w.st.Last}
+			for _, p := range fold.forecastSteps(w.st, want, seriesExog(s)) {
+				r.add(fold, p, s.y[p.k], interval)
+			}
+			runs[s.st.Key] = append(runs[s.st.Key], r)
+		}
+	}
 	for _, s := range all {
-		if rs := runs[s]; len(rs) > 0 {
-			f.Metrics = append(f.Metrics, seriesMetrics(s.st.Key, rs, f.Sigma, interval))
+		if rs := runs[s.st.Key]; len(rs) > 0 {
+			f.Metrics = append(f.Metrics, seriesMetrics(s.st.Key, rs, interval))
 		}
 	}
 	return nil
 }
 
-// cvRun is a series' forecasts of one split: actual values, forecasts and
-// how far ahead each was, and the value before the split.
+// cvRun keeps the actual bounds issued for the split, in target units.
 type cvRun struct {
-	ys, fs []float64
-	hs     []int
-	prev   float64
-	scale  float64
+	ys, fs, lo, hi []float64
+	prev           float64
+}
+
+func (r *cvRun) add(f *Forecaster, p step, y, interval float64) {
+	lo, hi := p.bounds(interval)
+	r.ys, r.fs = append(r.ys, y), append(r.fs, p.forecast)
+	r.lo, r.hi = append(r.lo, f.clamp(lo)), append(r.hi, f.clamp(hi))
 }
 
 // metricNames are the metrics SHOW_EVALUATION_METRICS lists, in order;
@@ -1145,30 +1048,28 @@ func metricNames(interval float64) []string {
 
 func round6(v float64) float64 { return math.Round(v*1e6) / 1e6 }
 
-// runMetrics computes a run's metrics, with intervals at interval using sigma.
-func runMetrics(r *cvRun, sigma []float64, interval float64) []float64 {
-	z := ml.NormalQuantile(0.5 + interval/2)
-	lo, hi := make([]float64, len(r.ys)), make([]float64, len(r.ys))
-	for i := range r.ys {
-		w := z * sigmaAt(sigma, r.hs[i]) * r.scale
-		lo[i], hi[i] = r.fs[i]-w, r.fs[i]+w
-	}
+func runMetrics(r *cvRun, interval float64) []float64 {
 	return []float64{ml.MAE(r.ys, r.fs), ml.MAPE(r.ys, r.fs), ml.MDA(r.prev, r.ys, r.fs), ml.MSE(r.ys, r.fs), ml.SMAPE(r.ys, r.fs),
-		ml.Winkler(r.ys, lo, hi, 1-interval), ml.Coverage(r.ys, lo, hi)}
+		ml.Winkler(r.ys, r.lo, r.hi, 1-interval), ml.Coverage(r.ys, r.lo, r.hi)}
 }
 
 // seriesMetrics averages a series' runs, with their standard deviation
 // over the runs when there are several.
-func seriesMetrics(key string, runs []*cvRun, sigma []float64, interval float64) SeriesMetrics {
+func seriesMetrics(key string, runs []*cvRun, interval float64) SeriesMetrics {
 	names := metricNames(interval)
 	m := SeriesMetrics{Key: key, Values: map[string]float64{}, StdDev: map[string]float64{}}
 	vals := make([][]float64, len(names))
 	for _, r := range runs {
-		for i, v := range runMetrics(r, sigma, interval) {
-			vals[i] = append(vals[i], v)
+		for i, v := range runMetrics(r, interval) {
+			if !math.IsNaN(v) {
+				vals[i] = append(vals[i], v)
+			}
 		}
 	}
 	for i, name := range names {
+		if len(vals[i]) == 0 {
+			continue
+		}
 		m.Values[name] = mean(vals[i])
 		if len(vals[i]) > 1 {
 			mu := mean(vals[i])
@@ -1180,25 +1081,6 @@ func seriesMetrics(key string, runs []*cvRun, sigma []float64, interval float64)
 		}
 	}
 	return m
-}
-
-// inSampleSigma is the spread of the model's in-sample errors.
-func (f *Forecaster) inSampleSigma(all []*series) float64 {
-	m := f.current()
-	var res []float64
-	r := newRow(len(f.featureNamesCache()))
-	for _, s := range all {
-		if s.st.Naive {
-			continue
-		}
-		for k := 1; k < len(s.y); k++ {
-			if s.known[k] {
-				f.fill(r, s.st.Key, s.start, k, rFrom(s.r), seriesExog(s))
-				res = append(res, s.r[k]-m.predict(f, r))
-			}
-		}
-	}
-	return robustSigma(res)
 }
 
 // finish keeps what forecasting a series needs: its last steps.
@@ -1226,10 +1108,10 @@ func (f *Forecaster) importance(all []*series) {
 		return "", ""
 	}
 	for _, s := range all {
-		if s.st.Naive {
+		if s.st.Naive || s.st.Points < minPoints {
 			continue
 		}
-		fr, _, _ := f.trainingFrame([]*series{s}, func(s *series) int { return max(len(s.y)-200, 0) }, func(s *series) int { return len(s.y) })
+		fr, _ := f.trainingFrame([]*series{s}, 200)
 		if fr.N == 0 {
 			continue
 		}

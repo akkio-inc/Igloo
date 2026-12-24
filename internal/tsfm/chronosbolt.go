@@ -185,66 +185,35 @@ func (b *chronosBolt) Forecast(series []float32, horizon int, opts Options) (For
 	if opts.Context > 0 && opts.Context < ctxLen {
 		ctxLen = opts.Context
 	}
-	ctx := slices.Clone(lastPoints(series, ctxLen))
+	ctx := lastPoints(series, ctxLen)
 	nq, pl := b.numQuantiles(), b.predictionLen()
-	first := b.forward(ctx) // nq × pl
-	preds := [][]float32{first}
-	remaining := horizon - pl
-	if remaining > 0 {
-		// Each quantile's path, appended to the context, forecasts the
-		// next steps; their nq×nq paths reduce to nq quantiles.
-		paths := make([][]float32, nq)
-		for q := range paths {
-			paths[q] = slices.Clone(ctx)
-		}
-		prev := first
-		for remaining > 0 {
-			samples := make([][]float32, 0, nq*nq)
+	f := newForecast(b.Levels(), horizon)
+	s := workspaces.Get().(*scratch)
+	defer s.release()
+	f.writeChunk(0, pl, b.forward(s, [][]float32{ctx}))
+	if pl < horizon {
+		s.used = 0
+		paths := s.paths(ctx, nq, b.cfg.Chronos.ContextLength, horizon)
+		column := make([]float64, nq*nq)
+		mark := s.used
+		for at := pl; at < horizon; at += pl {
 			for q := range paths {
-				paths[q] = append(paths[q], prev[q*pl:(q+1)*pl]...)
-				if len(paths[q]) > b.cfg.Chronos.ContextLength {
-					paths[q] = paths[q][len(paths[q])-b.cfg.Chronos.ContextLength:]
-				}
-				out := b.forward(paths[q])
-				for r := 0; r < nq; r++ {
-					samples = append(samples, out[r*pl:(r+1)*pl])
-				}
+				paths[q] = advance(paths[q], f.Quantiles[q][at-pl:at])
 			}
-			next := make([]float32, nq*pl)
-			col := make([]float64, len(samples))
-			for t := 0; t < pl; t++ {
-				for s, row := range samples {
-					col[s] = float64(row[t])
+			s.used = mark
+			samples := b.forward(s, paths)
+			for t := range min(pl, horizon-at) {
+				for i := range column {
+					column[i] = float64(samples[i*pl+t])
 				}
-				slices.Sort(col)
-				for q, level := range b.cfg.Chronos.Quantiles {
-					next[q*pl+t] = float32(linearQuantile(col, level))
-				}
-			}
-			preds = append(preds, next)
-			prev = next
-			remaining -= pl
-		}
-	}
-	f := Forecast{Levels: b.Levels(), Quantiles: make([][]float64, nq), Point: make([]float64, horizon)}
-	for q := range nq {
-		f.Quantiles[q] = make([]float64, 0, horizon)
-		for _, p := range preds {
-			for _, v := range p[q*pl : (q+1)*pl] {
-				if len(f.Quantiles[q]) < horizon {
-					f.Quantiles[q] = append(f.Quantiles[q], float64(v))
+				slices.Sort(column)
+				for q, level := range f.Levels {
+					f.Quantiles[q][at+t] = float64(float32(linearQuantile(column, level)))
 				}
 			}
 		}
 	}
-	median := slices.Index(b.cfg.Chronos.Quantiles, 0.5)
-	for t := range horizon {
-		if median >= 0 {
-			f.Point[t] = f.Quantiles[median][t]
-		} else {
-			f.Point[t] = f.QuantileAt(0.5, t)
-		}
-	}
+	f.setMedian()
 	return f, nil
 }
 
@@ -287,41 +256,22 @@ func instanceNorm(x []float32) (float32, float32) {
 	return loc, scale
 }
 
-// forward runs the model on a context, and returns its quantiles' next
-// prediction_length steps, quantile by quantile.
-func (b *chronosBolt) forward(context []float32) []float32 {
+// forward returns the next prediction_length steps in path, quantile,
+// time order. The caller consumes the result before reusing the scratch.
+func (b *chronosBolt) forward(s *scratch, paths [][]float32) []float32 {
 	cfg := b.cfg
-	ps := cfg.Chronos.PatchSize
-	d := cfg.DModel
-	loc, scale := instanceNorm(context)
-	// Left-pad to whole patches; padding is missing.
-	pad := (ps - len(context)%ps) % ps
-	n := (len(context) + pad) / ps
-	feats := make([]float32, n*2*ps)
-	observed := make([]bool, n, n+1)
-	for p := 0; p < n; p++ {
-		row := feats[p*2*ps : (p+1)*2*ps]
-		for i := 0; i < ps; i++ {
-			j := p*ps + i - pad
-			if j < 0 || isNaN32(context[j]) {
-				continue
-			}
-			row[i] = (context[j] - loc) / scale
-			row[ps+i] = 1
-			observed[p] = true
+	c := cfg.Chronos
+	batch := newChronosBatch(s, paths, c.PatchSize, 0, cfg.NumHeads, cfg.DKV, c.UseRegToken)
+	h := batch.embed(paths, b.inEmbed, b.shared, 0, false)
+	b.encode(batch, h)
+	dec := b.decode(batch, h)
+	out := s.block(b.out, dec, len(paths))
+	width := b.out.output.out
+	for i := range paths {
+		row := out[i*width : (i+1)*width]
+		for j, v := range row {
+			row[j] = v*batch.scale[i] + batch.loc[i]
 		}
-	}
-	h := b.inEmbed.apply(feats, n)
-	if cfg.Chronos.UseRegToken {
-		h = append(h, b.shared[d:2*d]...)
-		observed = append(observed, true)
-		n++
-	}
-	enc := b.encode(h, n, observed)
-	dec := b.decode(enc, n, observed)
-	out := b.out.apply(dec, 1)
-	for i, v := range out {
-		out[i] = v*scale + loc
 	}
 	return out
 }
@@ -349,84 +299,55 @@ func t5Bucket(rel int, bidirectional bool, numBuckets, maxDistance int) int {
 	return bucket + min(large, numBuckets-1)
 }
 
-// encode runs the T5 encoder over n tokens.
-func (b *chronosBolt) encode(h []float32, n int, observed []bool) []float32 {
+// encode runs the T5 encoder over each path's n tokens.
+func (b *chronosBolt) encode(batch chronosBatch, h []float32) {
 	cfg := b.cfg
-	d, heads, dkv := cfg.DModel, cfg.NumHeads, cfg.DKV
-	// The position bias of each head and pair of tokens, with the mask.
-	bias := make([]float32, heads*n*n)
-	for i := 0; i < n; i++ {
-		for j := 0; j < n; j++ {
-			bucket := t5Bucket(j-i, true, cfg.RelBuckets, cfg.RelMaxDistance)
-			for hd := 0; hd < heads; hd++ {
-				v := b.relBias[bucket*heads+hd]
-				if !observed[j] {
-					v += minFloat32
-				}
-				bias[hd*n*n+i*n+j] = v
-			}
+	n, d := batch.n, cfg.DModel
+	if n == 0 {
+		return
+	}
+	mark := batch.used
+	// Positions with the same distance use the same bias. Store each
+	// diagonal once, shared by every path and every encoder layer.
+	width := 2*n - 1
+	relative := batch.take(cfg.NumHeads * width)
+	for j := range width {
+		bucket := t5Bucket(j-(n-1), true, cfg.RelBuckets, cfg.RelMaxDistance)
+		for hd := range cfg.NumHeads {
+			relative[hd*width+j] = b.relBias[bucket*cfg.NumHeads+hd]
 		}
 	}
-	x := make([]float32, n*d)
-	scores := make([]float32, n)
+	x := batch.take(len(h))
 	for _, blk := range b.enc {
 		rmsNorm(x, h, d, blk.ln1, cfg.Eps)
-		q, k, v := blk.self.q.apply(x, n), blk.self.k.apply(x, n), blk.self.v.apply(x, n)
-		att := make([]float32, n*heads*dkv)
-		for hd := 0; hd < heads; hd++ {
-			hb := bias[hd*n*n:]
-			attention(att[hd*dkv:], heads*dkv, q[hd*dkv:], heads*dkv, k[hd*dkv:], v[hd*dkv:], heads*dkv, n, n, dkv,
-				func(i, j int) float32 { return hb[i*n+j] }, scores)
-		}
-		addTo(h, blk.self.o.apply(att, n))
+		batch.attend(blk.self, h, x, x, n, nil, relative)
 		rmsNorm(x, h, d, blk.ln2, cfg.Eps)
-		f := blk.wi.apply(x, n)
-		b.act(f)
-		addTo(h, blk.wo.apply(f, n))
+		batch.feedForward(h, x, batch.count*n, blk.wi, blk.wo, b.act)
 	}
-	out := make([]float32, n*d)
-	rmsNorm(out, h, d, b.encLN, cfg.Eps)
-	return out
+	rmsNorm(h, h, d, b.encLN, cfg.Eps)
+	batch.used = mark
 }
 
-// decode runs one step of the T5 decoder from its start token.
-func (b *chronosBolt) decode(enc []float32, n int, observed []bool) []float32 {
+// decode runs one T5 decoder step from the start token for each path.
+func (b *chronosBolt) decode(batch chronosBatch, enc []float32) []float32 {
 	cfg := b.cfg
-	d, heads, dkv := cfg.DModel, cfg.NumHeads, cfg.DKV
-	h := slices.Clone(b.shared[cfg.DecoderStart*d : (cfg.DecoderStart+1)*d])
-	x := make([]float32, d)
-	scores := make([]float32, n)
+	d := cfg.DModel
+	h := batch.take(batch.count * d)
+	start := b.shared[cfg.DecoderStart*d : (cfg.DecoderStart+1)*d]
+	for i := range batch.count {
+		copy(h[i*d:], start)
+	}
+	mark := batch.used
+	x := batch.take(len(h))
 	for _, blk := range b.dec {
-		// Self-attention over the one token is its value.
 		rmsNorm(x, h, d, blk.ln1, cfg.Eps)
-		addTo(h, blk.self.o.apply(blk.self.v.apply(x, 1), 1))
-		// Cross-attention to the encoder's tokens.
+		batch.attendOne(blk.self, h, x, batch.count)
 		rmsNorm(x, h, d, blk.ln2, cfg.Eps)
-		q := blk.cross.q.apply(x, 1)
-		k, v := blk.cross.k.apply(enc, n), blk.cross.v.apply(enc, n)
-		att := make([]float32, heads*dkv)
-		mask := func(_, j int) float32 {
-			if observed[j] {
-				return 0
-			}
-			return minFloat32
-		}
-		for hd := 0; hd < heads; hd++ {
-			attention(att[hd*dkv:], heads*dkv, q[hd*dkv:], heads*dkv, k[hd*dkv:], v[hd*dkv:], heads*dkv, 1, n, dkv, mask, scores)
-		}
-		addTo(h, blk.cross.o.apply(att, 1))
+		batch.attend(blk.cross, h, x, enc, 1, nil, nil)
 		rmsNorm(x, h, d, blk.ln3, cfg.Eps)
-		f := blk.wi.apply(x, 1)
-		b.act(f)
-		addTo(h, blk.wo.apply(f, 1))
+		batch.feedForward(h, x, batch.count, blk.wi, blk.wo, b.act)
 	}
-	out := make([]float32, d)
-	rmsNorm(out, h, d, b.decLN, cfg.Eps)
-	return out
-}
-
-func addTo(dst, src []float32) {
-	for i := range dst {
-		dst[i] += src[i]
-	}
+	rmsNorm(h, h, d, b.decLN, cfg.Eps)
+	batch.used = mark
+	return h
 }

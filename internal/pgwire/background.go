@@ -94,14 +94,12 @@ const (
 	// what is heavy beside it: this afternoon's reports are not heavy by this
 	// morning's dashboards.
 	heavyRecent = 10 * time.Minute
-	// heavyProbeEvery is how often a shape known to be heavy runs in the first
-	// DuckDB again, where it soon moves if it is still heavy, as it has only the
-	// second DuckDB's measures, which count its waiting for the cores.
+	// heavyProbeEvery counts idle opportunities to measure a heavy shape in
+	// the first DuckDB again. Background measures include waiting for cores.
 	heavyProbeEvery = 8
 )
 
-// maxHeavyShapes bounds the shapes remembered; they are forgotten all at
-// once, and learned again.
+// maxHeavyShapes bounds the shapes remembered.
 const maxHeavyShapes = 4096
 
 // heavyMoveWithin is how long a statement that turned out heavy may have run
@@ -183,14 +181,7 @@ func (h *heavyHistory) observe(shape string, cpu time.Duration, inBackground boo
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.shapes) >= maxHeavyShapes {
-		h.shapes = map[string]*shapeRuns{}
-	}
-	r := h.shapes[shape]
-	if r == nil {
-		r = &shapeRuns{}
-		h.shapes[shape] = r
-	}
+	r := h.runs(shape)
 	r.cpu[r.runs%heavyRuns] = cpu
 	r.runs++
 	r.last = h.now()
@@ -209,6 +200,26 @@ func (h *heavyHistory) observe(shape string, cpu time.Duration, inBackground boo
 	}
 }
 
+// runs finds or creates a history, retiring only the oldest shape when
+// the table fills. The caller holds h.mu.
+func (h *heavyHistory) runs(shape string) *shapeRuns {
+	if r := h.shapes[shape]; r != nil {
+		return r
+	}
+	if len(h.shapes) >= maxHeavyShapes {
+		var oldest string
+		for key, r := range h.shapes {
+			if oldest == "" || r.last.Before(h.shapes[oldest].last) {
+				oldest = key
+			}
+		}
+		delete(h.shapes, oldest)
+	}
+	r := &shapeRuns{}
+	h.shapes[shape] = r
+	return r
+}
+
 // known says whether a statement of shape has run.
 func (h *heavyHistory) known(shape string) bool {
 	h.mu.Lock()
@@ -225,27 +236,55 @@ func (h *heavyHistory) heavy(shape string) bool {
 	return r != nil && r.heavy
 }
 
-// place says where a read of shape runs: in the background, or in the first
-// DuckDB, where it may start again in the background if it runs long, unless
-// its shape is known not to.
+// place decides where a read runs when it has the replica to itself.
 func (h *heavyHistory) place(shape string) (background, mayMove bool) {
+	return h.placeAmong(shape, true, nil)
+}
+
+// placeAmong previews the choice at admission and advances the probe
+// counter only at execution. A probe can wait for an idle foreground.
+func (h *heavyHistory) placeAmong(shape string, start bool, beside func() foregroundLoad) (background, mayMove bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	r := h.shapes[shape]
+	load := foregroundIdle
+	if beside != nil && r != nil && (r.heavy || r.moved) {
+		// Looking at other sessions takes their locks and reads this
+		// history. Look up the shape again once we have the lock back.
+		h.mu.Unlock()
+		load = beside()
+		h.mu.Lock()
+		r = h.shapes[shape]
+	}
+	defer h.mu.Unlock()
 	switch {
 	case r == nil:
 		return false, true
 	case r.moved:
-		r.moved = false
-		return true, false
+		if start {
+			r.moved = false
+		}
+		return load != foregroundBatch, load == foregroundBatch
 	case r.heavy:
-		if r.probe--; r.probe > 0 {
+		switch load {
+		case foregroundBatch:
+			return false, true
+		case foregroundBusy:
 			return true, false
 		}
-		r.probe = heavyProbeEvery
-		return false, true
+		probe := r.probe <= 1
+		if start {
+			if probe {
+				r.probe = heavyProbeEvery
+			} else {
+				r.probe--
+			}
+		}
+		return !probe, probe
 	case r.runs == 0:
 		return false, true
+	}
+	if !start {
+		return false, false
 	}
 	runs := r.sorted()
 	return false, runs[len(runs)/2] >= h.line(shape)
@@ -258,10 +297,7 @@ func (h *heavyHistory) moved(shape string) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.shapes[shape] == nil {
-		h.shapes[shape] = &shapeRuns{}
-	}
-	h.shapes[shape].moved = true
+	h.runs(shape).moved = true
 }
 
 // moveAfter is how long a statement not known to be heavy runs before it
@@ -279,6 +315,8 @@ type aStatement struct {
 	// waiting says it waits in line, for what is held: what makes a heavy statement
 	// give way, the cores, is not what it waits for.
 	waiting bool
+	// heavy is stronger evidence than a single high CPU measurement.
+	heavy bool
 }
 
 // mostOfSize says whether most of beside are of some size: waiting in line, or
@@ -292,14 +330,27 @@ type aStatement struct {
 // which kept it in the first with them, where it ran out of memory, and them with it.
 func (h *heavyHistory) mostOfSize(beside []aStatement) bool {
 	long := h.moveAfter(len(beside)) / 2
-	sized := 0
+	sized, predicted := 0, 0
 	for _, b := range beside {
-		if b.waiting || b.ran >= long && (b.expect == 0 || b.expect >= h.after) {
+		if b.heavy || b.waiting || b.ran >= long && (b.expect == 0 || b.expect >= h.after) {
 			sized++
 		}
+		if b.expect >= h.after {
+			predicted++
+		}
 	}
-	return sized*2 > len(beside)
+	// Several long forecasts together identify a batch before the first
+	// statement has run long enough. One high measurement can be noise.
+	return sized*2 > len(beside) || predicted > 1 && predicted == len(beside)
 }
+
+type foregroundLoad uint8
+
+const (
+	foregroundIdle foregroundLoad = iota
+	foregroundBusy
+	foregroundBatch
+)
 
 // besideIsHeavy says whether most of what runs in the first DuckDB beside sess, or
 // waits in line to, is of some size itself, so that a heavy statement would give way
@@ -307,6 +358,10 @@ func (h *heavyHistory) mostOfSize(beside []aStatement) bool {
 // 16 in line, a heavy statement went to the second, where it had none of the first's
 // caches and restarted, and took half as long again, as the others waited for it.
 func (s *Server) besideIsHeavy(sess *session) bool {
+	return s.foreground(sess) == foregroundBatch
+}
+
+func (s *Server) foreground(sess *session) foregroundLoad {
 	r := s.sessions
 	r.mu.Lock()
 	all := make([]*session, 0, len(r.byPID))
@@ -318,15 +373,42 @@ func (s *Server) besideIsHeavy(sess *session) bool {
 	r.mu.Unlock()
 	now := time.Now()
 	beside := make([]aStatement, 0, len(all))
+	background := false
 	for _, other := range all {
 		other.mu.Lock()
-		running, waiting, shape, started := other.statement != "" && !other.inBackground && !other.elsewhere, other.queued, other.runShape, other.started
-		other.mu.Unlock()
-		if running {
-			beside = append(beside, aStatement{expect: s.workload.Expect(shape), ran: now.Sub(started), waiting: waiting})
+		local := other.statement != "" && !other.elsewhere
+		apart, waiting, shape, started := other.inBackground, other.queued, other.runShape, other.started
+		// runCancelable publishes the cost key (often the exact text)
+		// while the statement is running. Heavy history uses the key
+		// with literals masked, which is stable for that same interval.
+		family := shape
+		if shape != "" && other.wl.shape != "" {
+			family = other.wl.shape
 		}
+		other.mu.Unlock()
+		if !local {
+			continue
+		}
+		if apart {
+			background = true
+			continue
+		}
+		expect := s.workload.Expect(shape)
+		// A known short query in the queue is still interactive demand.
+		beside = append(beside, aStatement{
+			expect: expect, ran: now.Sub(started), heavy: s.heavy.heavy(family),
+			waiting: waiting && (expect == 0 || expect >= s.heavy.after),
+		})
 	}
-	return s.heavy.mostOfSize(beside)
+	if len(beside) == 0 && !background {
+		return foregroundIdle
+	}
+	// If the only other work is already in the background, keep the
+	// foreground working too. There are no short statements to protect.
+	if len(beside) == 0 || s.heavy.mostOfSize(beside) {
+		return foregroundBatch
+	}
+	return foregroundBusy
 }
 
 // backgroundLane is the second DuckDB as this server uses it.
@@ -507,7 +589,17 @@ func (s *Server) readInBackground(sess *session, st *statement) bool {
 // runsApart says st is known to be heavy and will run in the second DuckDB (see
 // workload.Limits.Apart).
 func (s *Server) runsApart(sess *session, st *statement) bool {
-	return s.readInBackground(sess, st) && s.heavy.heavy(sess.wl.shape) && !s.besideIsHeavy(sess)
+	if !s.readInBackground(sess, st) {
+		return false
+	}
+	background, _ := s.placeRead(sess, false)
+	return background
+}
+
+// placeRead checks contention only for reads that might start in the
+// background. A session can spend time in the queue between the two calls.
+func (s *Server) placeRead(sess *session, start bool) (background, mayMove bool) {
+	return s.heavy.placeAmong(sess.wl.shape, start, func() foregroundLoad { return s.foreground(sess) })
 }
 
 // sameInBackground looks closer, as only a statement that will run there
@@ -544,10 +636,7 @@ func (s *Server) runPlaced(ctx, outer context.Context, sess *session, st *statem
 		s.foregroundRead(st)
 		return s.runHere(ctx, sess, st, args, tw)
 	}
-	background, mayMove := s.heavy.place(sess.wl.shape)
-	if background && s.besideIsHeavy(sess) {
-		background, mayMove = false, true
-	}
+	background, mayMove := s.placeRead(sess, true)
 	if background {
 		if ran, err := s.runInBackground(ctx, sess, st, args, tw, parts); ran {
 			return err
@@ -599,7 +688,7 @@ func (s *Server) foregroundRead(st *statement) {
 // would write and read the same there.
 func (s *Server) writesInBackground(ctx context.Context, sess *session, st *statement) bool {
 	return s.backgroundFor(sess) && sess.wl.shape != "" && s.heavy.heavy(sess.wl.shape) && !sess.inTx && st.ids == nil && !st.ai &&
-		policyReason(st) == "" && s.sameInBackground(ctx, sess, st)
+		policyReason(st) == "" && !s.besideIsHeavy(sess) && s.sameInBackground(ctx, sess, st)
 }
 
 // runWriteInBackground runs st, if it is a write that belongs there, in the

@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -502,6 +503,13 @@ func TestSigningAlgorithmAgilityAndMixedPQJWKS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A whole key: go-jose 4.1.8 reads these, and refuses the set for one of
+	// the wrong length.
+	pqKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqPub := base64.RawURLEncoding.EncodeToString(pqKey.PublicKey().Bytes())
 	edPub, edKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -559,8 +567,8 @@ func TestSigningAlgorithmAgilityAndMixedPQJWKS(t *testing.T) {
 				t.Fatalf("decode oidctest jwks: %v", err)
 			}
 			pqKeys := []json.RawMessage{
-				json.RawMessage(`{"kty":"AKP","kid":"pq-with-alg","alg":"ML-DSA-65","use":"sig","pub":"AQIDBA"}`),
-				json.RawMessage(`{"kty":"AKP","kid":"pq-no-alg","use":"sig","pub":"BQYHCA"}`),
+				json.RawMessage(`{"kty":"AKP","kid":"pq-with-alg","alg":"ML-DSA-65","use":"sig","pub":"` + pqPub + `"}`),
+				json.RawMessage(`{"kty":"AKP","kid":"pq-no-alg","use":"sig","pub":"` + pqPub + `"}`),
 			}
 			jwks.Keys = append(pqKeys, jwks.Keys...)
 			w.Header().Set("Content-Type", "application/json")
