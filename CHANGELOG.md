@@ -33,6 +33,10 @@ The release workflow publishes the section whose heading matches the tag
 - A first-seen query whose planned memory does not fit beside a long-running
   query starts after a minute, as other first-seen queries do, instead of
   waiting for the long one to end and holding up the others.
+- A statement that reads a table which gets its first rows just as it starts is
+  run again instead of failing with "does not have a reachable state in this
+  transaction". Concurrent inserts into tables that share a new ID domain could
+  fail this way. In a transaction block the error is now SQLSTATE 40001.
 
 ## [1.0.0-rc.21] - 2026-12-12
 

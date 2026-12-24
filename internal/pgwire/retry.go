@@ -45,10 +45,22 @@ func runWithCommitRetry(ctx context.Context, sess *session, st *statement, run f
 // commitConflict reports whether err is an Iceberg commit rejected because
 // the table changed underneath it. Other HTTP 409s from the catalog, such as
 // dropping a schema that still has tables, are not worth retrying.
+//
+// A statement that reads a table which gets its first snapshot after the
+// statement's transaction began loses the same kind of race: the table is no
+// longer empty, but has no state as old as the transaction. The iceberg
+// extension refuses to plan the scan, so nothing was applied, and a new
+// transaction sees the snapshot.
 func commitConflict(err error) bool {
 	var de *duckdb.Error
-	if !errors.As(err, &de) || de.Type != duckdb.ErrorTypeTransaction {
+	if !errors.As(err, &de) {
 		return false
 	}
-	return strings.Contains(de.Msg, "CatalogCommitConflicts")
+	return de.Type == duckdb.ErrorTypeTransaction && strings.Contains(de.Msg, "CatalogCommitConflicts") || firstSnapshotRace(de)
+}
+
+// firstSnapshotRace reports whether de is a scan of a table whose first
+// snapshot is newer than the transaction.
+func firstSnapshotRace(de *duckdb.Error) bool {
+	return de.Type == duckdb.ErrorTypeInvalidConfiguration && strings.Contains(de.Msg, "does not have a reachable state in this transaction")
 }
