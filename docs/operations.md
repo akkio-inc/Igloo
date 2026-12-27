@@ -263,9 +263,14 @@ using all of its cores.
 - **Running out of memory.** DuckDB keeps to its limit only for the memory
   its buffer manager tracks; some of its work does not (a reservoir sample,
   `USING SAMPLE 1000000 ROWS`, of a wide table can take many times the
-  limit). So Igloo watches what it can still allocate, five times a
-  second: what the container's memory limit leaves of its working set, and
-  the machine's available memory. When that falls below an eighth of
+  limit). So Igloo watches what it can still allocate, 50 times a second:
+  what the container's memory limit leaves of what the container holds, and
+  the machine's available memory. Files' pages in memory count as free where
+  the kernel can take them back at once, as it can most of the
+  [read cache](#read-cache)'s: not those still to be written to disk, nor
+  those of running programs. (`docker stats` and Kubernetes count files'
+  pages read more than once as used, so either can show a container as
+  nearly full that has room.) When what is left falls below an eighth of
   Igloo's memory (at least 512 MiB), Igloo first lowers DuckDB's memory
   limit, down to half of `IGLOO_DUCKDB_MEMORY_LIMIT` at most, and on a replica
   below what DuckDB holds where that is less than its limit, so that DuckDB
@@ -283,6 +288,10 @@ using all of its cores.
   `memory is running out; canceled the statement that had run longest`
   with the user and session, and cancels another only if memory has not
   come back within 15 seconds, or keeps running out meanwhile.
+  The kernel can still act first, if a canceled statement takes all that
+  is left before it stops: samples that held 9 GiB of a container of 10 went
+  on for up to 0.3 seconds, and took up to 0.8 GiB more. More memory for the
+  container leaves more for that, too.
   A statement in a step of DuckDB that does not check for interruptions
   goes on after it is canceled, holding and taking memory, and the machine
   can run out of memory so slowly, paging, that the kernel never kills
