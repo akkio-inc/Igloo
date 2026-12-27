@@ -9,6 +9,20 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- Igloo in a container with a memory limit no longer cancels statements for
+  memory it still has. It counted the pages of files read more than once, most
+  of them its own read cache's, as memory in use, though the kernel gives them
+  up as soon as something needs the room: a container of 10 GiB with 4.5 GiB of
+  such pages canceled 13 of 66 queries sent one at a time, some 0.3 s after they
+  started, and lowered DuckDB's memory limit so that others spilled.
+- When memory does run out, Igloo cancels the statement that takes it sooner: it
+  checks what is left every 20 ms rather than every 200, and no longer counts as
+  free the memory its allocator gave back to the kernel and then used again. In
+  a container of 3.4 GB, the kernel had killed Igloo in 6 of 32 large samples
+  that did not fit; now it did in none of 43.
+
 ## [1.0.0-rc.22] - 2026-12-24
 
 ### Changed
