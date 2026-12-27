@@ -49,8 +49,8 @@ void RegisterFlatten(ExtensionLoader &loader);
 //! Has json_extract and json_extract_string of one path parse a document that rows repeat once, with DuckDB's
 //! results (rb_json.cpp).
 void RegisterJSON(ExtensionLoader &loader);
-//! igloo_file_cache_ranges and igloo_file_cache_put, which list DuckDB's external file cache and put ranges back
-//! into it (rb_filecache.cpp).
+//! igloo_file_cache_ranges, igloo_file_cache_put and igloo_file_cache_clear, which list DuckDB's external file cache,
+//! put ranges back into it and empty it (rb_filecache.cpp).
 void RegisterFileCache(ExtensionLoader &loader);
 //! The copies of tables' data files in DuckDB's own format that scans read in their place (rb_decoded.cpp).
 void RegisterDecoded(ExtensionLoader &loader, DBConfig &config);

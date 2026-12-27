@@ -261,7 +261,8 @@ func (e *Engine) OnEmptyCache(purge func()) {
 // cache of file contents in memory; the models, pinned ones too, and
 // methods' results the process holds, which can hold what they learned
 // from rows an erasure request erased (see models.Runtime.Purge); and
-// whatever else OnEmptyCache was given, as kept query results.
+// whatever else OnEmptyCache was given, as kept query results. Statements go
+// on running meanwhile.
 func (e *Engine) EmptyCache(ctx context.Context) error {
 	// What DuckDB held in memory is not restored after a restart either:
 	// the list of it goes, before and again after DuckDB drops it, so that
@@ -292,10 +293,8 @@ func (e *Engine) EmptyCache(ctx context.Context) error {
 			return fmt.Errorf("empty the read cache: %w", err)
 		}
 	}
-	for _, stmt := range []string{"SET GLOBAL enable_external_file_cache = false", "SET GLOBAL enable_external_file_cache = true"} {
-		if _, err := conn.ExecContext(ctx, stmt, nil); err != nil {
-			return err
-		}
+	if err := e.dropFileCache(ctx, conn); err != nil {
+		return fmt.Errorf("empty DuckDB's cache of file contents: %w", err)
 	}
 	if err := e.forgetFileCache(); err != nil {
 		return err
@@ -307,6 +306,25 @@ func (e *Engine) EmptyCache(ctx context.Context) error {
 	e.bgMu.Unlock()
 	if bg != nil {
 		return bg.EmptyCache(ctx)
+	}
+	return nil
+}
+
+// dropFileCache drops DuckDB's cache of file contents in memory while
+// statements go on reading, with the rb extension's igloo_file_cache_clear.
+// A build without the extension, which no image is, turns the cache off and
+// on again: that drops as much, but can fail a statement that is reading,
+// as DuckDB then takes a file it had in the cache to be empty (see
+// extensions/rb/src/rb_filecache.cpp).
+func (e *Engine) dropFileCache(ctx context.Context, conn *duckdb.Conn) error {
+	stmts := []string{"SET GLOBAL enable_external_file_cache = false", "SET GLOBAL enable_external_file_cache = true"}
+	if e.bitmaps {
+		stmts = []string{"SELECT igloo_file_cache_clear()"}
+	}
+	for _, stmt := range stmts {
+		if _, err := conn.ExecContext(ctx, stmt, nil); err != nil {
+			return err
+		}
 	}
 	return nil
 }

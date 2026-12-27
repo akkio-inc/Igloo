@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-// rb: what DuckDB holds of table files in memory, listed and put back.
+// rb: what DuckDB holds of table files in memory, listed, put back and dropped.
 //
 // DuckDB keeps the ranges of files it reads in its external file cache, in
 // buffers of its own memory, so a file's columns are read from storage once
@@ -13,13 +13,15 @@
 // version DuckDB had for the file: none for Iceberg's data files, which
 // DuckDB keeps without checking, and otherwise the ETag or modification time
 // it checks against the file's own when a query opens it (see package
-// engine's filecache.go).
+// engine's filecache.go). And it drops them all when an erasure request has
+// deleted files (igloo_file_cache_clear, see package engine's erasure.go).
 //
 // Only Igloo calls these: SQL from clients may not (see package pgwire's
 // forbidden).
 //===----------------------------------------------------------------------===//
 #include "rb_bitmap.hpp"
 
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -27,6 +29,7 @@
 #include "duckdb/storage/buffer/block_handle.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/external_file_cache.hpp"
+#include "duckdb/storage/object_cache.hpp"
 
 #include <cstring>
 #include <set>
@@ -239,6 +242,48 @@ static void PutFunction(DataChunk &args, ExpressionState &state, Vector &result)
 	}
 }
 
+//===--------------------------------------------------------------------===//
+// igloo_file_cache_clear(): drops every range the cache holds, and Parquet
+// footers DuckDB keeps, while queries go on reading. Returns how many files
+// had ranges.
+//
+// DuckDB's own way, turning enable_external_file_cache off and on, fails
+// queries under way. A query opens a file the cache has ranges of without
+// opening it in storage, and takes the file's size from the cache's entry.
+// The setting starts a new generation of entries, and the query's next look
+// at the file makes a new one, of size 0, which DuckDB fills in only for a
+// query that had the file open in storage (CachingFileHandle::
+// EnsureCachedFileCurrent, as of DuckDB 1.5.6). The query then fails with
+// "Prefetch registered for bytes outside file", "too small to be a Parquet
+// file" and the like.
+//
+// So this takes the entries out of the cache and leaves the generation: a
+// query under way keeps its entry, with the file's size and no ranges, and
+// what it reads from then on goes with the entry when the query closes the
+// file. The entries go before their ranges do, so that a read under way
+// cannot put its range where a later query finds it.
+//===--------------------------------------------------------------------===//
+static void ClearFunction(DataChunk &, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto &cache = ExternalFileCache::Get(context);
+	std::set<string> paths;
+	for (auto &info : cache.GetCachedFileInformation()) {
+		paths.insert(info.path);
+	}
+	vector<shared_ptr<CachedFile>> files;
+	for (auto &path : paths) {
+		files.push_back(cache.GetOrCreateCachedFile(path));
+	}
+	// Every entry, as DuckDB does when it is short of memory: the cache does
+	// not list those without ranges, which a read under way may give one.
+	ObjectCache::GetObjectCache(context).EvictToReduceMemory(NumericLimits<idx_t>::Maximum());
+	for (auto &file : files) {
+		auto guard = file->lock.GetExclusiveLock();
+		file->Ranges(guard).clear();
+	}
+	result.Reference(Value::UBIGINT(files.size()));
+}
+
 void RegisterFileCache(ExtensionLoader &loader) {
 	TableFunction ranges("igloo_file_cache_ranges", {}, RangesFunction, RangesBind, RangesInit);
 	loader.RegisterFunction(ranges);
@@ -248,6 +293,9 @@ void RegisterFileCache(ExtensionLoader &loader) {
 	                   LogicalType::INTEGER, PutFunction);
 	put.SetVolatile();
 	loader.RegisterFunction(put);
+	ScalarFunction clear("igloo_file_cache_clear", {}, LogicalType::UBIGINT, ClearFunction);
+	clear.SetVolatile();
+	loader.RegisterFunction(clear);
 }
 
 } // namespace rb

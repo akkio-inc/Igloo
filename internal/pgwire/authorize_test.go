@@ -140,6 +140,7 @@ func TestForbidden(t *testing.T) {
 		"SELECT * FROM system.main.igloo_file_cache_ranges()",
 		"SELECT * FROM igloo_decoded_cache_clear()",
 		"SELECT * FROM system.main.igloo_decoded_cache_open('/', 1)",
+		"SELECT igloo_file_cache_clear()",
 		`SELECT * FROM "igloo_file_cache_ranges"()`,
 		// query_table with a name built at run time, which could resolve to
 		// a GDAL dataset without a check of the text seeing it.

@@ -281,77 +281,108 @@ func TestExternalFileCacheGivesWay(t *testing.T) {
 	}
 }
 
+// rbStore is a DuckDB with the rb extension and a Parquet file at path in a
+// stand-in for object storage, which answers a request with what serve holds
+// as it arrives, under one ETag, or that there is no such file if that is
+// nil, and a GET once onGet, if set, returns.
+type rbStore struct {
+	eng   *Engine
+	conn  *duckdb.Conn
+	path  string
+	data  []byte
+	serve atomic.Pointer[[]byte]
+	onGet atomic.Pointer[func()]
+}
+
+func newRBStore(t *testing.T) *rbStore {
+	t.Helper()
+	rb := testRB(t)
+	ext := os.Getenv("IGLOO_TEST_EXTENSION_DIR")
+	if ext == "" {
+		t.Skip("IGLOO_TEST_EXTENSION_DIR not set")
+	}
+	connector, err := duckdb.NewConnector(unsignedDSN("", []extensionFile{{name: "rb", path: rb}}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = connector.Close() })
+	s := &rbStore{eng: &Engine{connector: connector, bitmaps: true}, path: "s3://bucket/t/data/t.parquet"}
+	s.conn = s.connect(t)
+
+	local := filepath.Join(t.TempDir(), "t.parquet")
+	s.exec(t, "COPY (SELECT range AS a, range * 2 AS b FROM range(300000)) TO "+literal(local)+" (FORMAT parquet, ROW_GROUP_SIZE 50000)")
+	if s.data, err = os.ReadFile(local); err != nil {
+		t.Fatal(err)
+	}
+	s.serve.Store(&s.data)
+	modified := time.Now().Add(-time.Hour)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data := s.serve.Load()
+		if data == nil {
+			http.NotFound(w, r)
+			return
+		}
+		if f := s.onGet.Load(); f != nil && r.Method == http.MethodGet {
+			(*f)()
+		}
+		w.Header().Set("ETag", `"1234-5678"`)
+		http.ServeContent(w, r, "t.parquet", modified, bytes.NewReader(*data))
+	}))
+	t.Cleanup(srv.Close)
+	for _, q := range []string{
+		"SET extension_directory = " + literal(ext), "LOAD httpfs", "LOAD " + literal(rb),
+		"SET GLOBAL s3_endpoint = " + literal(strings.TrimPrefix(srv.URL, "http://")), "SET GLOBAL s3_use_ssl = false",
+		"SET GLOBAL s3_url_style = 'path'", "SET GLOBAL s3_region = 'us-east-1'", "SET GLOBAL s3_access_key_id = 'x'",
+		"SET GLOBAL s3_secret_access_key = 'y'", "SET GLOBAL enable_external_file_cache = true",
+	} {
+		s.exec(t, q)
+	}
+	return s
+}
+
+func (s *rbStore) connect(t *testing.T) *duckdb.Conn {
+	t.Helper()
+	c, err := s.eng.connector.Connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c.(*duckdb.Conn)
+}
+
+func (s *rbStore) exec(t *testing.T, q string) {
+	t.Helper()
+	if _, err := s.conn.ExecContext(context.Background(), q, nil); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+}
+
+// sum reads the whole file on conn.
+func (s *rbStore) sum(conn *duckdb.Conn) (string, error) {
+	return queryString(context.Background(), conn, "SELECT (sum(a) + sum(b))::VARCHAR FROM read_parquet("+literal(s.path)+")")
+}
+
 // The rb extension lists DuckDB's external file cache and puts ranges back
 // into it, where queries read them: a file in a stand-in for object storage
 // is read, its ranges listed, the cache emptied and the ranges put back, and
 // then the store serves zeros under the same ETag, which DuckDB checks the
 // file by, and the query still sees the rows.
 func TestRBFileCacheRoundTrip(t *testing.T) {
-	rb := testRB(t)
-	ext := os.Getenv("IGLOO_TEST_EXTENSION_DIR")
-	if ext == "" {
-		t.Skip("IGLOO_TEST_EXTENSION_DIR not set")
-	}
 	ctx := context.Background()
-	connector, err := duckdb.NewConnector(unsignedDSN("", []extensionFile{{name: "rb", path: rb}}), nil)
+	s := newRBStore(t)
+	e, conn, data := s.eng, s.conn, s.data
+	want, err := s.sum(conn)
 	if err != nil {
 		t.Fatal(err)
-	}
-	defer connector.Close() //nolint:errcheck
-	c, err := connector.Connect(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close() //nolint:errcheck
-	conn := c.(*duckdb.Conn)
-	exec := func(q string) {
-		t.Helper()
-		if _, err := conn.ExecContext(ctx, q, nil); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
 	}
 
-	local := filepath.Join(t.TempDir(), "t.parquet")
-	exec("COPY (SELECT range AS a, range * 2 AS b FROM range(300000)) TO " + literal(local) + " (FORMAT parquet, ROW_GROUP_SIZE 50000)")
-	data, err := os.ReadFile(local)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var serve atomic.Pointer[[]byte]
-	serve.Store(&data)
-	modified := time.Now().Add(-time.Hour)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("ETag", `"1234-5678"`)
-		http.ServeContent(w, r, "t.parquet", modified, bytes.NewReader(*serve.Load()))
-	}))
-	defer srv.Close()
-	for _, q := range []string{
-		"SET extension_directory = " + literal(ext), "LOAD httpfs", "LOAD " + literal(rb),
-		"SET s3_endpoint = " + literal(strings.TrimPrefix(srv.URL, "http://")), "SET s3_use_ssl = false",
-		"SET s3_url_style = 'path'", "SET s3_region = 'us-east-1'", "SET s3_access_key_id = 'x'",
-		"SET s3_secret_access_key = 'y'", "SET enable_external_file_cache = true",
-	} {
-		exec(q)
-	}
-	path := "s3://bucket/t/data/t.parquet"
-	sum := func() string {
-		t.Helper()
-		v, err := queryString(ctx, conn, "SELECT (sum(a) + sum(b))::VARCHAR FROM read_parquet("+literal(path)+")")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return v
-	}
-	want := sum()
-
-	e := &Engine{connector: connector}
 	ranges, err := e.fileCacheRanges(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var cached int64
 	for _, r := range ranges {
-		if r.file.Path != path || r.file.Size != int64(len(data)) || string(r.file.Version) == "" {
+		if r.file.Path != s.path || r.file.Size != int64(len(data)) || string(r.file.Version) == "" {
 			t.Fatalf("range %+v of a file of %d bytes", r, len(data))
 		}
 		cached += r.length
@@ -360,11 +391,7 @@ func TestRBFileCacheRoundTrip(t *testing.T) {
 		t.Fatalf("the query left %d bytes of %d in DuckDB's cache", cached, len(data))
 	}
 
-	exec("SET enable_external_file_cache = false")
-	exec("SET enable_external_file_cache = true")
-	if left, err := e.fileCacheRanges(ctx); err != nil || len(left) != 0 {
-		t.Fatalf("after emptying the cache: %d ranges, %v", len(left), err)
-	}
+	s.wantEmptied(t)
 	for _, r := range ranges {
 		status, err := putRange(ctx, conn, &r.file, r.offset, data[r.offset:r.offset+r.length])
 		if err != nil || status != putDone {
@@ -386,8 +413,95 @@ func TestRBFileCacheRoundTrip(t *testing.T) {
 	}
 
 	zeros := make([]byte, len(data))
-	serve.Store(&zeros)
-	if got := sum(); got != want {
-		t.Fatalf("read %s from the cache, want %s", got, want)
+	s.serve.Store(&zeros)
+	if got, err := s.sum(conn); err != nil || got != want {
+		t.Fatalf("read %s from the cache, %v, want %s", got, err, want)
+	}
+}
+
+// wantEmptied empties DuckDB's cache of file contents, as EmptyCache does,
+// and checks that it neither lists a range nor holds memory after.
+func (s *rbStore) wantEmptied(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.eng.dropFileCache(ctx, s.conn); err != nil {
+		t.Fatal(err)
+	}
+	s.wantEmpty(t)
+}
+
+func (s *rbStore) wantEmpty(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	if left, err := s.eng.fileCacheRanges(ctx); err != nil || len(left) != 0 {
+		t.Errorf("the emptied cache lists %d ranges, %v", len(left), err)
+	}
+	if n, err := s.eng.fileCacheMemory(ctx); err != nil || n != 0 {
+		t.Errorf("the emptied cache holds %d bytes, %v", n, err)
+	}
+}
+
+// TestDropFileCacheUnderRead empties DuckDB's cache of file contents while a
+// statement waits for a range of a file. The statement still reads its rows,
+// and nothing it waited for or read after is in the cache or in memory once
+// it ends: not with the file deleted meanwhile, as an erasure request does,
+// and not when that range was the file's first, so that the cache had the
+// file but no range of it to list.
+func TestDropFileCacheUnderRead(t *testing.T) {
+	s := newRBStore(t)
+	want, err := s.sum(s.conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := s.connect(t)
+	for _, c := range []struct {
+		name    string
+		read    int64
+		deleted bool
+	}{
+		{"the first range of a file deleted", 1, true},
+		{"a later range of a file deleted", 4, true},
+		{"a later range", 4, false},
+	} {
+		s.serve.Store(&s.data)
+		s.wantEmptied(t)
+		var gets atomic.Int64
+		held, release := make(chan struct{}), make(chan struct{})
+		hold := func() {
+			if gets.Add(1) == c.read {
+				close(held)
+				<-release
+			}
+		}
+		s.onGet.Store(&hold)
+		type result struct {
+			sum string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			sum, err := s.sum(reader)
+			done <- result{sum, err}
+		}()
+		select {
+		case <-held:
+		case r := <-done:
+			t.Fatalf("%s: the statement ended after %d reads: %s, %v", c.name, gets.Load(), r.sum, r.err)
+		}
+		if c.deleted {
+			s.serve.Store(nil)
+		}
+		err := s.eng.dropFileCache(context.Background(), s.conn)
+		close(release)
+		r := <-done
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		// Without its file a statement may fail, but not read other rows.
+		if r.err == nil && r.sum != want || r.err != nil && !c.deleted {
+			t.Errorf("%s: read %s, %v, want %s", c.name, r.sum, r.err, want)
+		}
+		s.onGet.Store(nil)
+		s.wantEmpty(t)
 	}
 }

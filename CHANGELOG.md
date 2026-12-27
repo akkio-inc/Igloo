@@ -9,6 +9,15 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- An erasure request no longer fails queries that are reading when it empties
+  the read caches. They could end with `Prefetch registered for bytes outside
+  file`, `too small to be a Parquet file` or a similar error, though never with
+  wrong rows. With six connections reading without pause, about one read failed
+  for every ten times the caches were emptied, from an S3 server as from local
+  files; now none does.
+
 ## [1.0.0-rc.29] - 2026-12-29
 
 ### Fixed
