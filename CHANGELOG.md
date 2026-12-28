@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.26] - 2026-12-28
+
 ### Fixed
 
 - An answer from the result cache asks the catalog only about the tables its
