@@ -40,6 +40,9 @@ here=$(dirname "$(readlink -f "$0")")
 cache=${POSTGRES_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/igloo/postgres}
 mkdir -p "$cache" "$out"
 out=$(readlink -f "$out")
+# shellcheck source=extensions/jobs.sh
+. "$here/../jobs.sh"
+lock_cache "$cache"
 
 # The trees may belong to another user than the one building (a mounted
 # cache): git describe, which names the versions in the extension's footer,
@@ -109,8 +112,6 @@ export VCPKG_ROOT="$vcpkg"
 export VCPKG_DEFAULT_BINARY_CACHE="$cache/vcpkg-binary"
 export CCACHE_DIR="$cache/ccache"
 # The dependencies' compiles and the extension's, at 2 GiB each.
-# shellcheck source=extensions/jobs.sh
-. "$here/../jobs.sh"
 jobs=$(build_jobs $((2 << 30)))
 export CMAKE_BUILD_PARALLEL_LEVEL=$jobs VCPKG_MAX_CONCURRENCY=$jobs
 echo "postgres: $jobs compiles at once"
