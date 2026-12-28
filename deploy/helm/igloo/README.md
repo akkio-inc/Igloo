@@ -186,7 +186,9 @@ pass for each cloud.
   object storage on `/var/lib/igloo/cache` (`cacheVolume`), so later
   statements, and [prefetch](../../../docs/operations.md#prefetch) reading
   ahead of scans, read local disk ([read
-  cache](../../../docs/operations.md#read-cache)). By default it is an
+  cache](../../../docs/operations.md#read-cache)). [Copies of hot
+  files](../../../docs/operations.md#copies-of-hot-files) in DuckDB's own
+  format share it, within the same limit. By default it is an
   `emptyDir` on the node's disk with a `sizeLimit` of 50Gi
   (`cacheVolume.sizeLimit`), of which the cache takes up to 90%, and never
   more than half of the disk's free space, so a small node disk is not

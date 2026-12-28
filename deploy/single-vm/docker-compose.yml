@@ -50,6 +50,8 @@ services:
       IGLOO_DUCKDB_MEMORY_LIMIT: ${IGLOO_MEMORY_LIMIT:-}
       # Empty sizes the read cache from the free disk space; 0 turns it off.
       IGLOO_CACHE_SIZE: ${IGLOO_CACHE_SIZE:-}
+      # Empty has copies of hot table files take up to half of it; 0 makes none.
+      IGLOO_DECODED_CACHE_SIZE: ${IGLOO_DECODED_CACHE_SIZE:-}
       # Read ahead, into the read cache, what statements are about to read.
       IGLOO_PREFETCH: ${IGLOO_PREFETCH:-true}
       # Empty keeps 256 MiB of query results; 0 turns the result cache off.

@@ -255,6 +255,10 @@ func forbidden(query string) error {
 		// They list and fill DuckDB's cache of file contents, which every
 		// session reads: Igloo's own (see package engine's filecache.go).
 		err = errors.New("permission denied: the igloo_file_cache_ functions are Igloo's own")
+	case mentionsPrefix(query, words, "igloo_decoded_cache_"):
+		// They keep the copies of table files that scans read (see package
+		// engine's decoded.go).
+		err = errors.New("permission denied: the igloo_decoded_cache_ functions are Igloo's own")
 	case mentionsFunction(query, words, remoteSQLFunctions...):
 		err = errors.New("permission denied: the functions that run SQL on other databases (postgres_query, mysql_query and the like) " +
 			"are not available, as Igloo cannot check that SQL against grants; query connections' tables by name instead, " +

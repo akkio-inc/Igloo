@@ -52,6 +52,8 @@ void RegisterJSON(ExtensionLoader &loader);
 //! igloo_file_cache_ranges and igloo_file_cache_put, which list DuckDB's external file cache and put ranges back
 //! into it (rb_filecache.cpp).
 void RegisterFileCache(ExtensionLoader &loader);
+//! The copies of tables' data files in DuckDB's own format that scans read in their place (rb_decoded.cpp).
+void RegisterDecoded(ExtensionLoader &loader, DBConfig &config);
 
 } // namespace rb
 } // namespace duckdb

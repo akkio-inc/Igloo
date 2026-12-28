@@ -77,6 +77,9 @@ type Engine struct {
 	// fileCache keeps what DuckDB holds of table files in memory across
 	// restarts, or is nil (see filecache.go).
 	fileCache *fileCache
+	// decoded makes copies of hot table files in DuckDB's format, or is nil
+	// (see decoded.go).
+	decoded *decodedCache
 	// history supplies the history functions; see SetHistory.
 	history atomic.Pointer[historyConfig]
 	// jobHistory supplies the job history functions; see SetJobHistory.
@@ -191,6 +194,19 @@ func Open(ctx context.Context, cfg config.Config, log *slog.Logger, opts ...Opti
 	}
 	if cfg.Catalog.URI != "" {
 		e.refreshStorageCredentials(cfg.Storage)
+	}
+	if dir := cfg.Cache.Leftover; dir != "" && !e.isBackground {
+		if err := removeCached(dir); err != nil {
+			log.Warn("could not delete what the read cache, now off, had cached", "dir", dir, "err", err)
+		}
+	}
+	if cfg.Cache.Dir != "" && !e.isBackground {
+		if err := e.openDecodedCache(ctx, cfg); err != nil {
+			log.Warn("reading table files without copies in DuckDB's format", "err", err)
+		}
+		if e.decoded != nil {
+			e.startDecodedCache(log)
+		}
 	}
 	if e.cache != nil && !e.isBackground {
 		// The first DuckDB keeps the cache they share to its size.
@@ -723,6 +739,7 @@ func (e *Engine) Close() error {
 		e.bgLowers.Wait()
 		err = bg.Close()
 	}
+	e.stopDecodedCache()
 	e.stopFileCache(e.log)
 	if e.prefetcher != nil {
 		e.prefetcher.Close()
@@ -1317,6 +1334,7 @@ func lockdownStatements(cfg config.Config, cacheDir string, extra ...string) []s
 	}
 	add(cfg.DuckDB.TempDir)
 	add(cacheDir)
+	add(decodedDir(cfg))
 	for _, dir := range extra {
 		add(dir)
 	}

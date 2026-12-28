@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -10,11 +11,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/akkio-inc/igloo/internal/config"
+	"github.com/akkio-inc/igloo/internal/erasure"
+	"github.com/akkio-inc/igloo/internal/prefetch"
 )
 
 const gib = 1 << 30
@@ -46,6 +50,179 @@ func TestCacheLimits(t *testing.T) {
 		if limit != c.wantLimit || reserve != c.wantReserve {
 			t.Errorf("%s: got limit %d GiB, reserve %d GiB; want %d GiB, %d GiB",
 				c.name, limit/gib, reserve/gib, c.wantLimit/gib, c.wantReserve/gib)
+		}
+	}
+}
+
+// TestCopiesShare checks how the read cache and copies of table files divide what
+// they may take: together never more than the read cache alone would.
+func TestCopiesShare(t *testing.T) {
+	cases := []struct {
+		name                          string
+		both, copies, wanted, maxSize uint64
+		wantShare, wantKept           uint64
+	}{
+		{"nothing to copy leaves the read cache all", 90 * gib, 0, 0, 0, 45 * gib, 0},
+		{"copies take their place", 90 * gib, 10 * gib, 0, 0, 45 * gib, 10 * gib},
+		{"and room for those that found none", 90 * gib, 10 * gib, 5 * gib, 0, 45 * gib, 15 * gib},
+		{"up to half", 90 * gib, 40 * gib, 500 * gib, 0, 45 * gib, 45 * gib},
+		{"or IGLOO_DECODED_CACHE_SIZE", 90 * gib, 10 * gib, 500 * gib, 20 * gib, 20 * gib, 20 * gib},
+		{"which is no more than half", 90 * gib, 10 * gib, 500 * gib, 80 * gib, 45 * gib, 45 * gib},
+		{"copies that alone take what both may go", 10 * gib, 12 * gib, 0, 0, 0, 0},
+		{"no room for either", 0, 0, 0, 0, 0, 0},
+	}
+	for _, c := range cases {
+		share, kept := copiesShare(c.both, c.copies, c.wanted, c.maxSize)
+		if share != c.wantShare || kept != c.wantKept {
+			t.Errorf("%s: got share %d GiB, kept %d GiB; want %d GiB, %d GiB", c.name, share/gib, kept/gib, c.wantShare/gib, c.wantKept/gib)
+		}
+	}
+}
+
+// TestBlocksGiveWayToCopies checks that a read cache that is full makes room for
+// files worth copying, of the blocks no query has read for a while, and only then.
+func TestBlocksGiveWayToCopies(t *testing.T) {
+	root := t.TempDir()
+	d := &decodedCache{dir: filepath.Join(root, decodedSubdir)}
+	d.stats.Store(&DecodedStats{})
+	blocks := filepath.Join(root, cacheSubdir)
+	if err := os.MkdirAll(blocks, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const block = 1 << 10
+	for i := range 90 {
+		name := filepath.Join(blocks, prefetch.BlockName(fmt.Sprintf("s3://b/%d.parquet", i%9), int64(i)*block, block))
+		// The earlier written, the later read: the first 60 in the last ten minutes.
+		read := time.Now().Add(-time.Duration(i) * 10 * time.Second)
+		if err := errors.Join(os.WriteFile(name, make([]byte, block), 0o600), os.Chtimes(name, read, read)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writing := filepath.Join(blocks, prefetch.BlockName("s3://b/new.parquet", 0, block)+".tmp")
+	if err := errors.Join(os.WriteFile(writing, nil, 0o600), os.Chtimes(writing, time.Unix(0, 0), time.Unix(0, 0))); err != nil {
+		t.Fatal(err)
+	}
+	give := func(wanted uint64) uint64 {
+		d.stats.Store(&DecodedStats{Wanted: wanted})
+		// 90 blocks of a cache of 100 on a disk of its own.
+		used, unread := fileBytes(blocks, time.Now().Add(-blockUnread))
+		_, _, n := d.divide(1000*block, 910*block, used, unread, 100*block, true)
+		return n
+	}
+	if n := give(0); n != 0 {
+		t.Errorf("with nothing to copy, %d bytes are to go", n)
+	}
+	if n := give(8 * block); n != 0 {
+		t.Errorf("with room for what is wanted, %d bytes are to go", n)
+	}
+	if n := give(1000 * block); n != 30*block {
+		t.Errorf("with much to copy, %d blocks are to go, want the 30 no query has read for ten minutes", n/block)
+	}
+	// The room there is, and that of those 30.
+	if spare := d.spare.Load(); spare != 40*block {
+		t.Errorf("there is room for %d blocks' worth of copies, want 40", spare/block)
+	}
+	if n := dropOldest(blocks, give(30*block)); n != 20*block {
+		t.Errorf("dropped %d blocks, want 20", n/block)
+	}
+	for i := range 90 {
+		_, err := os.Stat(filepath.Join(blocks, prefetch.BlockName(fmt.Sprintf("s3://b/%d.parquet", i%9), int64(i)*block, block)))
+		if gone := errors.Is(err, os.ErrNotExist); gone != (i >= 70) {
+			t.Errorf("block %d, read %d seconds ago: %v", i, 10*i, err)
+		}
+	}
+	if _, err := os.Stat(writing); err != nil {
+		t.Errorf("a block being written: %v", err)
+	}
+	// Copies made while the disk seemed to have room, on a volume of 100: what
+	// is over goes, though nothing more is wanted.
+	d.stats.Store(&DecodedStats{})
+	if err := errors.Join(os.MkdirAll(d.dir, 0o750), os.WriteFile(filepath.Join(d.dir, "1.duckdb"), make([]byte, 45*block), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if limit, _, n := d.divide(1000*block, 885*block, dirBytes(blocks), 0, 100*block, true); n != 15*block || limit != 55*block {
+		t.Errorf("over the limit: blocks may take %d, %d are to go; want 55 and 15", limit/block, n/block)
+	}
+	if limit, _, n := (*decodedCache)(nil).divide(1000*block, 910*block, 90*block, 90*block, 100*block, true); n != 0 || limit != 100*block {
+		t.Errorf("without copies: limit %d, %d to go", limit, n)
+	}
+	if _, _, n := (*decodedCache)(nil).divide(1000*block, 880*block, 120*block, 0, 100*block, true); n != 20*block {
+		t.Errorf("without copies, over the limit: %d blocks to go, want 20", n/block)
+	}
+}
+
+// TestCopiesGoBeforeBlocks checks that when other files fill the disk the
+// copies go and the read cache's blocks keep their room.
+func TestCopiesGoBeforeBlocks(t *testing.T) {
+	d := &decodedCache{dir: t.TempDir()}
+	d.stats.Store(&DecodedStats{Files: 1})
+	const block = 1 << 10
+	if err := os.WriteFile(filepath.Join(d.dir, "1.duckdb"), make([]byte, 25*block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Spill files left 20 of a disk of 100 that has 25 of copies and 3 of blocks.
+	limit, reserve, give := d.divide(100*block, 20*block, 3*block, 0, 0, false)
+	if d.share.Load() != 0 || limit != 24*block || reserve != 24*block || give != 0 {
+		t.Errorf("copies may take %d, blocks %d leaving %d, %d are to go; want 0, 24, 24 and 0",
+			d.share.Load()/block, limit/block, reserve/block, give/block)
+	}
+	// A disk full without the copies too.
+	if limit, _, _ := d.divide(1000*block, 2*block, 3*block, 0, 0, false); limit != 0 {
+		t.Errorf("on a full disk blocks may take %d", limit/block)
+	}
+	// Deleted, with a transaction still reading them: the blocks may not take their room yet.
+	if err := os.Remove(filepath.Join(d.dir, "1.duckdb")); err != nil {
+		t.Fatal(err)
+	}
+	d.stats.Store(&DecodedStats{Bytes: 25 * block})
+	if limit, _, _ := d.divide(1000*block, 900*block, 75*block, 0, 100*block, true); limit != 75*block {
+		t.Errorf("beside copies still open blocks may take %d, want 75", limit/block)
+	}
+}
+
+// TestCacheTurnedOffIsDeleted checks that Open deletes what a cache that is off
+// now had kept, and nothing else.
+func TestCacheTurnedOffIsDeleted(t *testing.T) {
+	dir := t.TempDir()
+	cached := []string{filepath.Join(cacheSubdir, prefetch.BlockName("s3://b/1.parquet", 0, 1)),
+		filepath.Join(decodedSubdir, "1.duckdb"), filepath.Join(decodedSubdir, "2.duckdb.new")}
+	others := []string{filepath.Join(cacheSubdir, "notes"), filepath.Join(decodedSubdir, "notes")}
+	for _, name := range append(slices.Clone(cached), others...) {
+		name = filepath.Join(dir, name)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o750), os.WriteFile(name, []byte("rows"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Config{}
+	cfg.Cache.Leftover, cfg.DuckDB.TempDir = dir, t.TempDir()
+	e, err := Open(t.Context(), cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close() //nolint:errcheck
+	for i, name := range append(slices.Clone(cached), others...) {
+		_, err := os.Stat(filepath.Join(dir, name))
+		if gone := errors.Is(err, os.ErrNotExist); gone != (i < len(cached)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestCopiesHaveAnIdentity checks that a replica whose only cache on disk is its
+// copies tells erasure requests so.
+func TestCopiesHaveAnIdentity(t *testing.T) {
+	for _, c := range []struct {
+		ephemeral bool
+		want      string
+	}{{false, "disk:"}, {true, erasure.PodCache}} {
+		e := &Engine{decoded: &decodedCache{dir: filepath.Join(t.TempDir(), decodedSubdir)}}
+		e.cfg.Cache.Ephemeral = c.ephemeral
+		id, _, save, err := e.CacheIdentity()
+		if err != nil || !strings.HasPrefix(id, c.want) || save == nil {
+			t.Errorf("ephemeral %t: got %q, %v", c.ephemeral, id, err)
+		}
+		if again, _, _, err := e.CacheIdentity(); err != nil || again != id {
+			t.Errorf("then %q, %v", again, err)
 		}
 	}
 }
@@ -342,5 +519,19 @@ func TestCacheIdentity(t *testing.T) {
 	}
 	if again, againToken, _, err := pod.CacheIdentity(); err != nil || again != podID || againToken != podToken {
 		t.Errorf("restarted in its pod: %q %q, want %q %q (%v)", again, againToken, podID, podToken, err)
+	}
+}
+
+// TestMeasureAgain checks that a small cache is measured often and a large one
+// for a hundredth of a core.
+func TestMeasureAgain(t *testing.T) {
+	for took, want := range map[time.Duration]time.Duration{
+		time.Millisecond:       time.Second,
+		400 * time.Millisecond: 40 * time.Second,
+		2 * time.Second:        time.Minute,
+	} {
+		if got := measureAgain(took); got != want {
+			t.Errorf("after %s: %s, want %s", took, got, want)
+		}
 	}
 }
