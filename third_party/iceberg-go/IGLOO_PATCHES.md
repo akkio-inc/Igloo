@@ -225,6 +225,15 @@ compact large tables within `IGLOO_MAINTENANCE_MEMORY`:
   a reintroduced path can be added and compacted. Igloo's maintenance
   and file rewrite tests cover sequence numbers, aliases and peak memory.
 
+- `table/arrow_scanner.go`, `combinePositionalDeletes`: the rows of a batch
+  that position deletes leave are taken by their places in the batch, not in
+  the file, as upstream does since apache/iceberg-go#1183. Reading a file with
+  position deletes failed at its second batch with "index error: N out of
+  bounds", so files of more rows than a batch could not be compacted,
+  clustered or erased from. `createIterator` releases the batches it skips,
+  those left with no rows, as upstream does too, so that a rewrite's budget
+  does not count them. `internal/filerewrite/batches_test.go` checks both.
+
 - `internal/avro_schemas.go`, `manifest.go`, `data_file_codec.go` and
   `literals.go` use the declared precision and scale for every decimal
   partition. Both Avro writers reject overflow and sign-extend the unscaled
