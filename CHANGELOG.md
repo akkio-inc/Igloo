@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.27] - 2026-12-28
+
 ### Fixed
 
 - A query canceled at the moment DuckDB starts it stops. It ran on unseen, on a
