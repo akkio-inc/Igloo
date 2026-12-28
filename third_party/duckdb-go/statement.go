@@ -795,10 +795,8 @@ func (s *Stmt) executeBoundGuarded(ctx context.Context) (*mapping.Result, error)
 	}
 	defer mapping.DestroyPending(&pendingRes)
 
-	// Short-circuit before execution
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	// Igloo patch: no return here when ctx is canceled (see endCanceled).
+	endCanceled(ctx, s.conn)
 
 	// Phase 2: execute pending
 	if failed, msg := runPending(pendingRes); failed {

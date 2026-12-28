@@ -295,13 +295,18 @@ func TestShedMemoryExitsForOrphanedWork(t *testing.T) {
 	notExited("as soon as memory was critical again")
 
 	// Still critical shedStuckAfter later: Igloo exits.
-	critically()
-	select {
-	case code := <-exited:
-		if code != MemoryExitCode {
-			t.Errorf("exit code %d, want %d", code, MemoryExitCode)
+	for deadline := time.Now().Add(time.Minute); ; {
+		srv.ShedMemory(critical)
+		select {
+		case code := <-exited:
+			if code != MemoryExitCode {
+				t.Errorf("exit code %d, want %d", code, MemoryExitCode)
+			}
+			return
+		case <-time.After(5 * time.Millisecond):
 		}
-	case <-time.After(time.Minute):
-		t.Fatal("did not exit")
+		if time.Now().After(deadline) {
+			t.Fatal("did not exit")
+		}
 	}
 }

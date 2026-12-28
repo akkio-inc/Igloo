@@ -1,6 +1,7 @@
 package duckdb
 
 import (
+	"context"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
@@ -39,5 +40,19 @@ func runPending(pending mapping.PendingResult) (failed bool, message string) {
 		default:
 			wait = pendingWaitMin
 		}
+	}
+}
+
+// endCanceled interrupts a statement whose context was canceled before its
+// pending result was made, for runPending to end it at once. DuckDB clears an
+// interrupt as it starts a statement, and the next one from the context comes
+// interruptInterval later. The statement must still go through runPending:
+// making the pending result handed it to DuckDB's threads, destroying that
+// does not take it back, and a statement left there runs on with nothing to
+// interrupt it, while whatever comes next on the connection, its close
+// included, waits for it.
+func endCanceled(ctx context.Context, conn *Conn) {
+	if ctx.Err() != nil {
+		conn.Interrupt()
 	}
 }

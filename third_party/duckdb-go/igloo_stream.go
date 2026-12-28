@@ -91,9 +91,7 @@ func (s *Stmt) executeBoundStreamingGuarded(ctx context.Context) (*mapping.Resul
 		return nil, dbErr
 	}
 	defer mapping.DestroyPending(&pendingRes)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	endCanceled(ctx, s.conn)
 	if failed, msg := runPending(pendingRes); failed {
 		return nil, streamError(ctx, msg)
 	}
