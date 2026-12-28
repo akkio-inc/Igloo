@@ -1961,7 +1961,8 @@ func (co *Coordinator) partials(r *jobResult) (node, error) {
 		for i, f := range r.files {
 			files[i] = quoteLiteral(f)
 		}
-		from = "read_parquet([" + strings.Join(files, ", ") + "])"
+		// A merge's files (see mergeSorted) do not say which columns hold NaN.
+		from = "read_parquet([" + strings.Join(files, ", ") + "], can_have_nan = true)"
 	}
 	n, err := co.parser.parse("SELECT * FROM (SELECT " + strings.Join(cols, ", ") + " FROM " + from + ") AS " + partialsAlias)
 	if err != nil {

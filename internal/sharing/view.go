@@ -249,15 +249,16 @@ func (c *Consumer) view(ctx context.Context, t *external, snap *remoteSnapshot, 
 }
 
 // readParquet is a scan of urls. hiveTypes type the Hive-style
-// directories in them, if any.
+// directories in them, if any. A row group's max, which DuckDB skips it by,
+// may leave NaN out, which is greater: the provider does not say.
 func readParquet(urls, hiveTypes []string) string {
 	quoted := make([]string, len(urls))
 	for i, u := range urls {
 		quoted[i] = quoteLiteral(u)
 	}
-	opts := ", union_by_name = true, hive_partitioning = false"
+	opts := ", can_have_nan = true, union_by_name = true, hive_partitioning = false"
 	if len(hiveTypes) > 0 {
-		opts = ", union_by_name = true, hive_partitioning = true, hive_types = {" + strings.Join(hiveTypes, ", ") + "}"
+		opts = ", can_have_nan = true, union_by_name = true, hive_partitioning = true, hive_types = {" + strings.Join(hiveTypes, ", ") + "}"
 	}
 	return "read_parquet([" + strings.Join(quoted, ", ") + "]" + opts + ")"
 }

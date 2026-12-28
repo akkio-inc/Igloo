@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/duckdb/duckdb-go/v2"
 )
 
@@ -528,6 +534,34 @@ func TestExternalTableDeltaFormat(t *testing.T) {
 	}
 	if n := tbl.scans.Load(); n != 1 {
 		t.Errorf("%d scans, want 1", n)
+	}
+
+	// A file of a writer that leaves NaN, the greatest number, out of a row
+	// group's max.
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}, {Name: "added", Type: arrow.PrimitiveTypes.Float64}}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).AppendValues([]int64{0, 1}, nil)
+	b.Field(1).(*array.Float64Builder).AppendValues([]float64{0.5, math.NaN()}, nil)
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	f, err := os.Create(filepath.Join(p.dir, "p1.parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := pqarrow.NewFileWriter(schema, f, nil, pqarrow.DefaultWriterProps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(w.Write(rec), w.Close()); err != nil {
+		t.Fatal(err)
+	}
+	p.set(false, p.protocol, p.metadata, parquetFile("p1.parquet"))
+	if err := c.refresh(ctx, tbl, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := rows("SELECT id FROM memory.partners.viewing WHERE added > 50"); got != "id\n1" {
+		t.Errorf("NaN above 50: %s", got)
 	}
 }
 
