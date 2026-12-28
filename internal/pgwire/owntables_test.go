@@ -156,3 +156,82 @@ func TestResultCacheOwnTables(t *testing.T) {
 		}
 	}
 }
+
+// TestResultCachePreparedStatement checks that a statement a client prepared
+// once and runs again and again, as drivers do, is not answered with a result
+// from before a change of a table it reads: one made through another replica,
+// one of a table that only a policy replaced since reads, and one of a table
+// its transaction block had already loaded as the statement was prepared.
+func TestResultCachePreparedStatement(t *testing.T) {
+	t.Parallel()
+	vc := newViewCatalog(t)
+	metrics := NewMetrics(prometheus.NewRegistry())
+	r := vc.replica(t, func(o *Options) {
+		o.ResultCacheSize = 64 << 20
+		o.Metrics = metrics
+	})
+	admin := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	elsewhere := vc.replica(t).admin(t, pgx.QueryExecModeSimpleProtocol)
+	for _, sql := range []string{
+		"CREATE SCHEMA IF NOT EXISTS lake.public",
+		"CREATE TABLE lake.public.orders AS SELECT i AS id FROM range(10) r(i)",
+		"CREATE TABLE lake.public.allowed AS SELECT i AS id FROM range(3) r(i)",
+		"CREATE TABLE lake.public.guarded AS SELECT i AS id FROM range(10) r(i)",
+		"CREATE USER rita WITH PASSWORD 'rita-password' ROLE reader",
+		"CREATE ROW ACCESS POLICY some AS (i BIGINT) RETURNS BOOLEAN -> i < 5",
+		"ALTER TABLE lake.public.guarded ADD ROW ACCESS POLICY some ON (id)",
+	} {
+		mustExec(t, admin, sql)
+	}
+	hits := func() float64 { return testutil.ToFloat64(metrics.resultCache.WithLabelValues("hit")) }
+	want := func(conn *pgx.Conn, what, sql string, n int64) {
+		t.Helper()
+		if got := count(t, conn, sql); got != n {
+			t.Errorf("%s: %d, want %d", what, got, n)
+		}
+	}
+	// kept checks that conn's next run of sql is answered from the cache.
+	kept := func(conn *pgx.Conn, what, sql string, n int64) {
+		t.Helper()
+		before := hits()
+		want(conn, what, sql, n)
+		if hits() != before+1 {
+			t.Errorf("%s: not answered from the cache", what)
+		}
+	}
+
+	ann := r.admin(t, pgx.QueryExecModeCacheStatement)
+	const orders = "SELECT count(*) FROM lake.public.orders"
+	want(ann, "the first run", orders, 10)
+	kept(ann, "the second", orders, 10)
+	mustExec(t, elsewhere, "INSERT INTO lake.public.orders VALUES (1)")
+	want(ann, "after a change through another replica", orders, 11)
+	kept(ann, "and again", orders, 11)
+
+	rita := connect(t, r.url("rita", "rita-password"), pgx.QueryExecModeCacheStatement)
+	const guarded = "SELECT count(*) FROM lake.public.guarded"
+	want(rita, "under the first policy", guarded, 5)
+	kept(rita, "and again", guarded, 5)
+	mustExec(t, admin, `CREATE OR REPLACE ROW ACCESS POLICY some AS (i BIGINT) RETURNS BOOLEAN ->
+		EXISTS (SELECT 1 FROM lake.public.allowed a WHERE a.id = i)`)
+	want(rita, "under the second", guarded, 3)
+	kept(rita, "and again", guarded, 3)
+	mustExec(t, admin, "INSERT INTO lake.public.allowed VALUES (8)")
+	want(rita, "after a change of the policy's table", guarded, 4)
+
+	ctx := context.Background()
+	const joined = "SELECT count(*) FROM lake.public.orders JOIN lake.public.allowed USING (id)"
+	tx, err := ann.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want(ann, "in a block, a table", "SELECT count(*) FROM lake.public.allowed", 4)
+	want(ann, "then a statement that joins it", joined, 5)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want(ann, "after the block", joined, 5)
+	want(ann, "and again", joined, 5)
+	mustExec(t, admin, "INSERT INTO lake.public.allowed VALUES (9)")
+	want(ann, "after a change of the block's table", joined, 6)
+}

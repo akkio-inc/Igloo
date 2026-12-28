@@ -384,6 +384,16 @@ func (s *Server) fromCache(ctx context.Context, sess *session, st *statement, ar
 	shape := s.workloadShape(ctx, sess, text)
 	estimate, _ := s.workload.Cost(s.workloadExact(sess, text), shape)
 	q := s.dataStamp(st.loads)
+	if w.extended && c.has(key, q) {
+		// Parsed by a message of its own, perhaps long ago, and perhaps run
+		// many times since: loading its tables again shows a change made
+		// through another replica or engine meanwhile, as in memoStatement.
+		// Without a kept result, running it loads them.
+		if err := s.engine.ReloadTables(ctx, st.loads); err != nil {
+			return false, nil, nil, nil
+		}
+		q = s.dataStamp(st.loads)
+	}
 	q.shape, q.estimate = shape, estimate
 	res, flight, fill := c.lookupQuery(key, q)
 	served, err := s.answer(ctx, res, flight, st.loads, w)
@@ -656,10 +666,11 @@ func (s *Server) finishResult(fill *resultFill, err error) {
 
 // resultCandidate reports whether st is a statement whose result the cache
 // may keep, before anything is looked up: a query run outside a
-// transaction block, sent as rows, not one Igloo runs its own way (bitmaps,
+// transaction block and prepared outside one, so that all its tables are
+// known, sent as rows, not one Igloo runs its own way (bitmaps,
 // bitmap indexes, counts through ids, report calls, catalog listings).
 func resultCandidate(sess *session, st *statement, w *tagWriter) bool {
-	return st.kind == returnsRows && st.stmtType == duckdb.STATEMENT_TYPE_SELECT && !sess.inTx &&
+	return st.kind == returnsRows && st.stmtType == duckdb.STATEMENT_TYPE_SELECT && !sess.inTx && !st.loadsPart &&
 		!st.bitmaps && len(st.indexPins) == 0 && st.idCounts == nil && !st.reportCall && !st.listsCatalog &&
 		arrowWriterOf(w) == nil
 }

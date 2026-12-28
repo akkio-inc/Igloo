@@ -3091,7 +3091,7 @@ func (s *Server) prepareHeld(ctx context.Context, sess *session, user auth.User,
 	sess.aiBound.Store(false)
 	defer func() {
 		if l := loads(); st != nil {
-			st.loads, st.loadsGen = l, loadsGen
+			st.loads, st.loadsGen, st.loadsPart = l, loadsGen, sess.inTx
 			st.ai = sess.aiBound.Load()
 			// DuckDB has read the tables' snapshots for the block.
 			sess.noteTx(st)

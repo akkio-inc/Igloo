@@ -892,7 +892,8 @@ none.
   the history. Queries that call a function whose value changes from one
   run or session to the next (`now()`, `current_date`, `random()`,
   `uuid()`, `current_setting()`, `getvariable()`, or a macro that calls
-  one) are run every time, and so are statements in a transaction block.
+  one) are run every time, and so are statements in a transaction block,
+  or prepared in one.
   The statements of a session that may have temporary tables or views
   share no results with other sessions, since the same name may stand for
   something else there.
@@ -903,7 +904,9 @@ none.
   a table may have changed, through this replica, another replica or
   another engine, no result of a statement that reads it kept before is
   used again, and a result is kept only if none of its tables changed
-  while its statement ran; results of statements that read other tables
+  while its statement ran. A statement that a client prepared before and
+  runs again has its tables loaded again before a kept result is sent.
+  Results of statements that read other tables
   stay, through ELT that makes, replaces, renames or drops other tables,
   makes schemas or refreshes materialized views: a dashboard over tables
   ELT did not write kept 933 of 943 charts in the cache while ELT ran
