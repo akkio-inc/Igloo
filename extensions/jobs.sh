@@ -1,10 +1,31 @@
 # shellcheck shell=bash
-# Sourced by the extensions' build scripts. build_jobs BYTES prints how many
-# compiles to run at once: as many as there is memory for at BYTES each,
-# counting the memory available and any cgroup limit (a container's), at
-# least one and at most one a core. A compiler run out of memory is killed,
-# and the build with it: a VM of 6 GB could not build either extension with
-# a compile a core, or all of rb's at once. A Mac counts all of its memory.
+# Sourced by the extensions' build scripts.
+
+# lock_cache DIR waits until no other build is using the cache folder DIR,
+# then keeps others out until this one has ended. Every checkout, and every
+# Docker build, shares one cache: a build that replaced the sources another
+# was compiling gave that one an extension with the wrong patches, and no
+# error. The kernel holds the lock, on file descriptor 9, which all the
+# script starts inherits: it goes when the last of them ends, however they
+# end, so a killed build leaves nothing to clean up. perl takes it, as macOS
+# has no flock command.
+lock_cache() {
+	exec 9>"$1/lock"
+	perl -e '
+		use Fcntl ":flock";
+		open my $lock, ">&=", 9 or die "file descriptor 9: $!\n";
+		exit if flock $lock, LOCK_EX | LOCK_NB;
+		print STDERR "waiting for another build to finish with $ARGV[0]\n";
+		flock $lock, LOCK_EX or die "$ARGV[0]/lock: $!\n";
+	' "$1"
+}
+
+# build_jobs BYTES prints how many compiles to run at once: as many as there
+# is memory for at BYTES each, counting the memory available and any cgroup
+# limit (a container's), at least one and at most one a core. A compiler run
+# out of memory is killed, and the build with it: a VM of 6 GB could not
+# build either extension with a compile a core, or all of rb's at once. A
+# Mac counts all of its memory.
 build_jobs() {
 	local free room used reclaimable max_mem jobs cores
 	if [ "$(uname -s)" = Darwin ]; then

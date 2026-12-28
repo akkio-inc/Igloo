@@ -11,8 +11,8 @@
 # DuckDB's symbols, and the extension's calls resolve to the very DuckDB that
 # loads it. It is half a megabyte rather than 34 MB, and cannot run a
 # different DuckDB than igloo's; it loads only into such a binary. Needs go,
-# gcc, g++, git and sha256sum, as golang:bookworm has; on macOS, the Xcode
-# command line tools.
+# gcc, g++, git, perl and sha256sum, as golang:bookworm has; on macOS, the
+# Xcode command line tools.
 # DuckDB's headers, its own, its JSON extension's and those of the libraries
 # they include (rb_json.cpp runs the JSON functions' code), are fetched once,
 # checked against the pinned commit, into $RB_CACHE (default ~/.cache/igloo);
@@ -29,6 +29,8 @@ bindings_version=v0.10506.0
 out=${1:?usage: extensions/rb/build.sh OUT_DIR}
 here=$(dirname "$(readlink -f "$0")")
 root=$(readlink -f "$here/../..")
+# shellcheck source=extensions/jobs.sh
+. "$here/../jobs.sh"
 
 arch=$(go env GOARCH)
 case "$arch" in
@@ -69,10 +71,12 @@ header_dirs=(src/include extension/json/include third_party/yyjson/include third
 headers=${DUCKDB_HEADERS:-}
 if [ -z "$headers" ]; then
 	cache=${RB_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/igloo}
+	mkdir -p "$cache"
+	# Held to the end: builds with one OUT_DIR share its object files too.
+	lock_cache "$cache"
 	checkout="$cache/duckdb-$duckdb_commit"
 	headers="$checkout/src/include"
 	if [ ! -f "$headers/duckdb.hpp" ]; then
-		mkdir -p "$cache"
 		tmp=$(mktemp -d "$cache/duckdb-fetch.XXXXXX")
 		tmp_dirs+=("$tmp")
 		git -c advice.detachedHead=false clone --quiet --depth 1 --filter=blob:none --sparse \
@@ -114,8 +118,6 @@ gcc -std=c11 -O3 -fPIC -fvisibility=hidden -I"$croaring" -c "$croaring/roaring.c
 units=(rb_extension rb_aggregate rb_scalar rb_memory rb_rewrite rb_stats rb_fold rb_strings rb_divide rb_flatten rb_filecache rb_decoded rb_json)
 
 # Each unit's compile peaks at 0.8 GB: 1 GiB each.
-# shellcheck source=extensions/jobs.sh
-. "$here/../jobs.sh"
 jobs=$(build_jobs $((1 << 30)))
 printf '%s\n' "${units[@]}" | xargs -P "$jobs" -I{} \
 	g++ -std=c++17 -O2 -fPIC -DNDEBUG -DDUCKDB_BUILD_LOADABLE_EXTENSION -I"$headers" \
