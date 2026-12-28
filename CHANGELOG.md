@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.23] - 2026-12-27
+
 ### Added
 
 - Table files that queries keep reading are copied to local disk in DuckDB's own
