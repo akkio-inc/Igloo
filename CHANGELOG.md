@@ -9,6 +9,14 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- A parameter sent as text may be a date, time, interval or number in any form
+  that works as a literal, as PostgreSQL's may. Igloo took only the form a server
+  prints and refused `2026-12-28T21:15:33Z`, a date alone for a timestamp, a
+  `TIMESTAMPTZ` without an offset (now in the session's time zone), `21:15`,
+  `5 minutes`, `1e3` and `infinity`, and any list with a `NULL` in it.
+
 ## [1.0.0-rc.27] - 2026-12-28
 
 ### Fixed

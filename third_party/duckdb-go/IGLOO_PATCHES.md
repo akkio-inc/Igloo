@@ -129,6 +129,10 @@ were removed; the code is otherwise unchanged except for these patches:
   to a client in the client's encoding, spent most of a large result's time
   on them (see `internal/pgwire/rowchunks.go`).
 
+- `value.go`: a list, struct or map to bind may hold NULL (`nil`).
+  `createValue` panicked on one, and the type inferred for a list from its
+  elements counted NULL as a type unlike the others'.
+
 Drop this copy and the `replace` directive once a duckdb-go release can
 describe and run a prepared statement as Arrow and DuckDB-Iceberg's set of
 tables is safe to bind against, list and change at once.

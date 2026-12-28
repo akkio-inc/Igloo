@@ -2324,7 +2324,7 @@ func (s *Server) preparedQuery(ctx context.Context, sess *session, user auth.Use
 		// first calls or the catalog's lock, ends it too.
 		defer sess.steps()()
 
-		args, err := decodeParams(params, st.params)
+		args, err := decodeParams(ctx, sess.conn, params, st.params)
 		if err != nil {
 			return pgerror.WithCode(err, codes.InvalidTextRepresentation)
 		}
