@@ -1,0 +1,27 @@
+Say which connection loads a table.
+
+Igloo notes the tables a statement reads as the loads its catalog proxy sees
+while DuckDB prepares the statement: it keeps the statement's result only
+while none of them changes, and asks the catalog about each before it answers
+with the result again. Statements are prepared side by side, so it also noted
+the tables other sessions' statements loaded meanwhile, and those of the
+background pass that loads every table's schema once a replica starts: a query
+of 4 tables was kept as one of 52, and each answer to it took 52 requests.
+
+A bind loads its tables for itself, whatever others have loaded (patch 0004),
+so the connection a load is made on tells whose it is. The request now names
+it in a header, which the proxy reads and does not send on.
+
+diff --git a/src/catalog/rest/api/catalog_api.cpp b/src/catalog/rest/api/catalog_api.cpp
+index 56e1fed..22a896c 100644
+--- a/src/catalog/rest/api/catalog_api.cpp
++++ b/src/catalog/rest/api/catalog_api.cpp
+@@ -182,6 +182,8 @@ static unique_ptr<HTTPResponse> GetTableMetadata(ClientContext &context, Iceberg
+ 	if (catalog.attach_options.access_mode == IRCAccessDelegationMode::VENDED_CREDENTIALS) {
+ 		headers.Insert("X-Iceberg-Access-Delegation", "vended-credentials");
+ 	}
++	//! Igloo: which connection loads the table, for its catalog proxy to tell one statement's tables from another's
++	headers.Insert("X-Igloo-Connection", to_string(context.GetConnectionId()));
+ 	return catalog.auth_handler->Request(RequestType::GET_REQUEST, context, url_builder, headers);
+ }
+ 

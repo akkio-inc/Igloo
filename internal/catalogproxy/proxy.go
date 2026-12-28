@@ -334,6 +334,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	conn := takeConn(r)
 	p.notePrefix(rest)
 	p.noteAuth(r.Header)
 	if p.forgotten(w, r, rest) {
@@ -357,10 +358,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method == http.MethodGet {
 			// Before DuckDB has a table it loaded, note whether it asked for
-			// it by another name than the catalog's (see names.go).
+			// it by another name than the catalog's (see names.go), and that
+			// it loaded it: once it has it, the statement it loads it for may
+			// be prepared, and its loads read.
 			sw.before = func(status int) {
-				if status == http.StatusOK {
-					p.checkSpelling(r, rest)
+				if status != http.StatusOK {
+					return
+				}
+				p.checkSpelling(r, rest)
+				if table != "" {
+					p.data.record(conn, Load{path: table, rest: rest, header: r.Header})
 				}
 			}
 		}
@@ -379,7 +386,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				location = ""
 			}
 			p.data.loaded(table, location)
-			p.data.record(Load{path: table, rest: rest, header: r.Header})
 			if sw.body.Len() <= maxCountsBody {
 				p.counts.loaded(countsKey(rest), sw.body.Bytes(), w.Header().Get("Content-Encoding"))
 			}
