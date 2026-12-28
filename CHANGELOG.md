@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.28] - 2026-12-28
+
 ### Fixed
 
 - A parameter sent as text may be a date, time, interval or number in any form
