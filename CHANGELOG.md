@@ -9,6 +9,15 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- `ERASE SUBJECT` completes on tables whose large files have deleted rows. A
+  file is rewritten a batch of rows at a time, 30,720 of them or more for most
+  tables, and where it had position deletes, as `DELETE`, `UPDATE` and `MERGE`
+  leave, the second batch failed with "index error: N out of bounds". The
+  request was then retried without end. Compaction and clustering failed on the
+  same files and left them as they were. No table was written wrongly.
+
 ## [1.0.0-rc.23] - 2026-12-27
 
 ### Added

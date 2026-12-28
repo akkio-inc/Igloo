@@ -173,13 +173,16 @@ func groupPositions(rec arrow.RecordBatch, targets map[string]positionDeletes, r
 
 type set[T comparable] map[T]struct{}
 
+// combinePositionalDeletes lists the rows that survive of a batch holding a
+// file's rows start to end, by their places in the batch, which compute.Take
+// takes them by. deletes has positions in the file.
 func combinePositionalDeletes(mem memory.Allocator, deletes set[int64], start, end int64) arrow.Array {
 	bldr := array.NewInt64Builder(mem)
 	defer bldr.Release()
 
 	for i := start; i < end; i++ {
 		if _, ok := deletes[i]; !ok {
-			bldr.Append(i)
+			bldr.Append(i - start)
 		}
 	}
 
@@ -792,6 +795,8 @@ func createIterator(ctx context.Context, numWorkers uint, records <-chan enumera
 
 				if rec.NumRows() == 0 {
 					// skip empty records
+					rec.Release()
+
 					continue
 				}
 

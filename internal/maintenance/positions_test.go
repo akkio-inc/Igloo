@@ -11,15 +11,24 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/iceberg-go"
 
+	"github.com/akkio-inc/igloo/internal/filerewrite"
 	"github.com/akkio-inc/igloo/internal/memlimit"
 )
 
-// TestCompactionAppliesLargeDeletesAFileAtATime compacts a table whose one
-// position delete file covers half of every file's rows, as an UPDATE of
-// every row leaves one, within a budget that holds one file's deletes but
-// not all of them: the rewrite applies them a file at a time rather than
-// refusing the table.
-func TestCompactionAppliesLargeDeletesAFileAtATime(t *testing.T) {
+// TestCompactionAppliesLargeDeletes compacts a table whose one position
+// delete file covers half of every file's rows, as an UPDATE of every row
+// leaves one. Each file is read in several batches. Within a budget that
+// holds one file's deletes but not all of them, the rewrite applies them a
+// file at a time rather than refusing the table; within the default one,
+// iceberg-go's reader applies them.
+func TestCompactionAppliesLargeDeletes(t *testing.T) {
+	// 600,000 deleted positions take 37 MiB as iceberg-go loads them; one
+	// file's 100,000, under 2.
+	t.Run("a file at a time", func(t *testing.T) { compactLargeDeletes(t, 20<<20) })
+	t.Run("all at once", func(t *testing.T) { compactLargeDeletes(t, filerewrite.DefaultMemory) })
+}
+
+func compactLargeDeletes(t *testing.T, budget int64) {
 	db := openDuckDB(t)
 	// At over 320 bytes per path, 65,536 expanded paths alone exceed 20 MiB,
 	// even on machines where the temporary directory has a short name.
@@ -67,9 +76,6 @@ func TestCompactionAppliesLargeDeletesAFileAtATime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 600,000 deleted positions take 37 MiB as iceberg-go loads them; one
-	// file's 100,000, under 2.
-	const budget = 20 << 20
 	outer := unmetered()
 	m := New(nil, dir+"/", Options{Memory: budget}, quiet)
 	if _, err := m.compact(compute.WithAllocator(ctx, outer), cat.tbl, quiet); err != nil {
