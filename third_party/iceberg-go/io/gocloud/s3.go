@@ -37,6 +37,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go/auth/bearer"
+	"github.com/aws/smithy-go/middleware"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/s3blob"
 )
@@ -185,6 +186,7 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 		if o.RetryMaxAttempts == 0 {
 			o.RetryMaxAttempts = 10
 		}
+		o.APIOptions = append(o.APIOptions, abortPastCancel)
 	})
 
 	// Create a *blob.Bucket.
@@ -194,4 +196,20 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	}
 
 	return bucket, nil
+}
+
+// abortPastCancel sends the request that gives up a multipart upload even though the
+// upload's context is done, which is how a write is given up. Unsent, it left the parts
+// in the bucket, unlisted and paid for, until a lifecycle rule removed them.
+func abortPastCancel(stack *middleware.Stack) error {
+	return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("IglooAbortPastCancel",
+		func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			if _, ok := in.Parameters.(*s3.AbortMultipartUploadInput); ok {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+			}
+
+			return next.HandleInitialize(ctx, in)
+		}), middleware.Before)
 }

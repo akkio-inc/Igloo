@@ -9,6 +9,34 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.24] - 2026-12-28
+
+### Fixed
+
+- Repeated queries of a client that runs `SET` between them, as one that tags
+  each query does, are answered from the result cache again. A result was kept
+  under all of DuckDB's settings, among them the free space the read cache
+  leaves on its disk, which Igloo has adjusted as often as every second since
+  1.0.0-rc.23: each `SET` then hid the results kept before.
+- Statements keep running on the workers while the read cache's disk fills. The
+  same setting, once it had moved since the replica started, counted as one the
+  session had changed, and the replica ran every statement by itself.
+- `ERASE SUBJECT` completes on tables whose large files have deleted rows. A
+  file is rewritten a batch of rows at a time, 30,720 of them or more for most
+  tables, and where it had position deletes, as `DELETE`, `UPDATE` and `MERGE`
+  leave, the second batch failed with "index error: N out of bounds". The
+  request was then retried without end. Compaction and clustering failed on the
+  same files and left them as they were. No table was written wrongly.
+- Delta Sharing no longer serves recipients a data file with rows missing and no
+  error. A file with deleted rows is served as a copy without them, written when
+  a recipient first asks for it. When that stopped partway, because a read failed
+  or the recipient's connection closed, the rows copied so far were kept and
+  served from then on as the whole file. A copy is now kept only once it is
+  whole. Every copy is written again the first time it is asked for after the
+  upgrade, in place of those that may be short, so a recipient's first query of a
+  table with deleted rows takes longer; one that read such a table before should
+  read it again.
+
 ## [1.0.0-rc.23] - 2026-12-27
 
 ### Added

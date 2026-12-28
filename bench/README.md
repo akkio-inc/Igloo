@@ -309,6 +309,10 @@ window cost:
   task, `cpu` only DuckDB's threads, `catalog` also loads a table from the
   catalog and reads its one small file.
 
+A session whose server goes away opens a new connection, trying every
+second until the window ends, so a run can include a restart. Each
+connection lost shows as one error.
+
 ```sh
 python bench/mixed.py setup --rows 2000000                    # synthetic schema "mixed"
 python bench/mixed.py run --duration 120 --warmup 20 --dashboard-users 8 --elt-streams 2 --listing-streams 1 \

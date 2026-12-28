@@ -835,14 +835,23 @@ func (s *Server) registerMerged() bool {
 	return true
 }
 
+// ownSettings are the settings Igloo moves itself as it runs: the read
+// cache's as its disk fills (see engine's readCache), and the memory limit,
+// which its two DuckDBs share, with the one that follows it. None changes what
+// a statement computes, so neither a kept result nor a statement workers could
+// run may depend on them.
+var ownSettings = []string{
+	"cache_httpfs_min_disk_bytes_for_cache", "cache_httpfs_type",
+	"memory_limit", "max_memory", "write_buffer_row_group_memory_limit",
+}
+
 // distributedHarmless are settings a session may change that do not change
 // what a statement computes.
-var distributedHarmless = []string{
+var distributedHarmless = append([]string{
 	"search_path", "schema", "explain_output", "errors_as_json", "enable_progress_bar",
 	"enable_progress_bar_print", "progress_bar_time", "enable_profiling", "profiling_mode",
 	"profiling_output", "profile_output", "custom_profiling_settings", "profiling_coverage",
-	"memory_limit", "max_memory", "write_buffer_row_group_memory_limit",
-}
+}, ownSettings...)
 
 var (
 	baseSettingsMu sync.Mutex

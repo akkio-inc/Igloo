@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
@@ -50,6 +52,11 @@ const (
 	materializedCheck = time.Hour
 	// materializedRowGroup is the row group size of copies, DuckDB's.
 	materializedRowGroup = 122_880
+	// materializedFormat is part of copies' names. A new one has every copy
+	// written again under another name, and collect delete the old ones.
+	// Copies of releases before it may lack rows: one whose writing failed
+	// partway was kept as if it were whole.
+	materializedFormat = "2"
 )
 
 type materialized struct {
@@ -82,7 +89,7 @@ func (m *materializer) copyPath(tableID string, task table.FileScanTask) string 
 		}
 	}
 	slices.Sort(deletes)
-	h := sha256.Sum256([]byte(task.File.FilePath() + "\n" + strings.Join(deletes, "\n")))
+	h := sha256.Sum256([]byte(materializedFormat + "\n" + task.File.FilePath() + "\n" + strings.Join(deletes, "\n")))
 	return m.root + tableID + "/" + hex.EncodeToString(h[:16]) + ".parquet"
 }
 
@@ -176,8 +183,12 @@ func isNotExist(err error) bool {
 	return err != nil && (errors.Is(err, fs.ErrNotExist) || gcerrors.Code(err) == gcerrors.NotFound)
 }
 
+// write writes the copy at path. It is there once it is whole: other
+// requests, and other servers, take any copy they find for one.
 func (m *materializer) write(ctx context.Context, tbl *table.Table, snapID int64, task table.FileScanTask, path string) (materialized, error) {
-	wfs, ok := m.files.(iceio.WriteFileIO)
+	files, ok := m.files.(interface {
+		CreateContext(ctx context.Context, name string) (iceio.FileWriter, error)
+	})
 	if !ok {
 		return materialized{}, errors.New("the warehouse's file system cannot write")
 	}
@@ -185,45 +196,63 @@ func (m *materializer) write(ctx context.Context, tbl *table.Table, snapID int64
 	if err != nil {
 		return materialized{}, err
 	}
-	out, err := wfs.Create(path)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out, err := files.CreateContext(ctx, path)
 	if err != nil {
 		return materialized{}, err
 	}
 	cw := &countWriter{w: out}
+	count, err := writeCopy(cw, schema, batches)
+	if err != nil {
+		// Closing a file saves it, unless its context is done.
+		cancel()
+		_ = out.Close()
+		return materialized{}, err
+	}
+	if err := out.Close(); err != nil {
+		return materialized{}, err
+	}
+	return materialized{size: cw.n, count: count}, nil
+}
+
+// writeCopy writes batches to out as Parquet and returns how many rows they
+// had.
+func writeCopy(out *countWriter, schema *arrow.Schema, batches iter.Seq2[arrow.RecordBatch, error]) (count int64, err error) {
 	props := parquet.NewWriterProperties(
 		parquet.WithCompression(compress.Codecs.Snappy),
 		parquet.WithDictionaryDefault(true),
 		parquet.WithMaxRowGroupLength(materializedRowGroup),
 		parquet.WithStoreDecimalAsInteger(true),
 	)
-	w, err := pqarrow.NewFileWriter(schema, cw, props, pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
+	w, err := pqarrow.NewFileWriter(schema, out, props, pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
 	if err != nil {
-		_ = out.Close()
-		return materialized{}, err
+		return 0, err
 	}
-	var count int64
+	defer func() {
+		if cerr := w.Close(); err == nil {
+			err = cerr
+		}
+	}()
 	for batch, err := range batches {
 		if err != nil {
-			_ = w.Close()
-			return materialized{}, err
+			return 0, err
 		}
 		count += batch.NumRows()
 		err = w.WriteBuffered(batch)
 		batch.Release()
 		if err != nil {
-			_ = w.Close()
-			return materialized{}, err
+			return 0, err
 		}
 	}
-	// Closing the Parquet writer closes the file, which commits it.
-	if err := w.Close(); err != nil {
-		return materialized{}, err
-	}
-	return materialized{size: cw.n, count: count}, nil
+	return count, nil
 }
 
+// countWriter counts what is written to w. It has no Close: a Parquet writer
+// closes what it writes to if it can, with a footer that makes the file
+// readable, whatever went wrong before.
 type countWriter struct {
-	w io.WriteCloser
+	w io.Writer
 	n int64
 }
 
@@ -232,8 +261,6 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	c.n += int64(n)
 	return n, err
 }
-
-func (c *countWriter) Close() error { return c.w.Close() }
 
 // copyStats are a copy's statistics: its own row count, and the original
 // file's bounds, which still hold for fewer rows. Null counts may be lower

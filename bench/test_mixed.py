@@ -57,6 +57,67 @@ class FakeConn:
         return False
 
 
+class RestartedServer:
+    """Goes away `gone` seconds from now and is back at `back`, or never.
+    Statements on the connections it had then fail, and those connections
+    report themselves closed."""
+
+    def __init__(self, gone, back=float("inf")):
+        self.gone, self.back = time.time() + gone, time.time() + back
+        self.log, self.lock = [], threading.Lock()
+        self.conns = []
+
+    def connect(self, cls, timeout=None):
+        if self.gone <= time.time() < self.back:
+            if self.back == float("inf"):
+                time.sleep(timeout)  # no answer at all, as from an address nothing has any more
+            raise RuntimeError("connection refused")
+        conn = ServerConn(self)
+        with self.lock:
+            self.conns.append((cls, conn))
+        return conn
+
+
+class ServerConn(FakeConn):
+    def __init__(self, server):
+        super().__init__(server.log, server.lock, delay=0.01)
+        self.server, self.opened = server, time.time()
+
+    def cursor(self):
+        if self.opened < self.server.gone <= time.time():
+            self.closed = True
+        if self.closed:
+            raise RuntimeError("the connection is closed")
+        return super().cursor()
+
+
+class RestartTest(unittest.TestCase):
+    def run_through(self, server, *flags):
+        args = mixed.parse(["run", "--warmup", "0", "--dashboard-users", "2", "--tile-concurrency", "2", "--think", "0.05",
+                            "--elt-streams", "2", "--elt-every", "0.2", "--heavy-sessions", "2", "--run-id", "r", *flags])
+        res = mixed.run(args, server.connect)
+        self.assertTrue(all(c.closed for _, c in server.conns))
+        # One failure tells a session its connection is closed; it sends
+        # nothing more on it.
+        failed = [r["class"] for r in res["records"] if r["error"]]
+        for cls in {r["class"] for r in res["records"]}:
+            had = sum(1 for k, c in server.conns if k == cls and c.opened < server.gone)
+            self.assertLessEqual(failed.count(cls), had, cls)
+        return res
+
+    def test_sessions_reconnect_when_the_server_is_back(self):
+        server = RestartedServer(gone=0.2, back=0.5)
+        res = self.run_through(server, "--duration", "2.5", "--listing-streams", "1", "--probes")
+        after = {r["class"] for r in res["records"] if r["start"] >= server.back and not r["error"]}
+        self.assertEqual(after, {"dashboard", "elt", "heavy", "listing", "probe"})
+
+    def test_sessions_stop_waiting_when_the_window_ends(self):
+        server = RestartedServer(gone=0.2)
+        res = self.run_through(server, "--duration", "0.6")
+        self.assertTrue(any(r["error"] for r in res["records"]))
+        self.assertLess(res["end"] - res["t1"], 0.3)
+
+
 class PercentileTest(unittest.TestCase):
     def test_interpolates(self):
         self.assertIsNone(mixed.percentile([], 50))
