@@ -88,7 +88,8 @@ autotools, which build libpq (`brew install autoconf automake libtool
 autoconf-archive`). The iceberg build keeps its sources, libraries and
 compiler cache, about 4 GB, in `~/.cache/igloo/iceberg`, the postgres build
 about 1.5 GB in `~/.cache/igloo/postgres`, and XGBoost's about 100 MB in
-`~/.cache/igloo/xgboost`.
+`~/.cache/igloo/xgboost`. All your checkouts share these folders: when
+two build the same extension at once, the second waits for the first.
 
 ### What CI checks
 

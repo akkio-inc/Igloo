@@ -1048,7 +1048,7 @@ static bool Fill(ClientContext &caller, DatabaseInstance &db, DecodedCache &cach
 			places.Flatten(chunk->size());
 			for (idx_t i = 0; i < chunk->size(); i++) {
 				if (FlatVector::GetData<int64_t>(places)[i] != place++) {
-					throw IOException("rows came out of the file's order");
+					throw IOException("rows came out of the file's order: %s", query);
 				}
 			}
 			for (idx_t i = 0; i < types.size(); i++) {
@@ -1111,11 +1111,12 @@ static bool Copy(ClientContext &caller, DatabaseInstance &db, DecodedCache &cach
 	if (found.size() != columns.size()) {
 		return refuse();
 	}
-	string select, names;
+	string select, names, renamed;
 	for (idx_t i = 0; i < columns.size(); i++) {
 		if (found[i] != columns[i].type) {
 			return refuse();
 		}
+		renamed += (i ? ", c" : "c") + to_string(i);
 	}
 	for (auto column : next.columns) {
 		select += "#" + to_string(column + 1) + ", ";
@@ -1154,7 +1155,9 @@ static bool Copy(ClientContext &caller, DatabaseInstance &db, DecodedCache &cach
 	copy->database = "\x80igloo_copy_" + id;
 	copy->path = fs.JoinPath(cache.dir, id + ".duckdb");
 	Unfinished file_made(db, copy->database + "_new", copy->path + ".new");
-	if (!Fill(caller, db, cache, reader, "SELECT " + select + "file_row_number FROM " + file, types, file_made, room)) {
+	// A column of the file's called file_row_number would hide DuckDB's.
+	auto query = "SELECT " + select + "file_row_number FROM " + file + " AS f(" + renamed + ")";
+	if (!Fill(caller, db, cache, reader, query, types, file_made, room)) {
 		// The guess was too low, and the file needs more than the room there was.
 		return no_room(room + need);
 	}

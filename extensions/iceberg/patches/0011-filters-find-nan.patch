@@ -1,0 +1,550 @@
+Find NaN with a filter that it passes.
+
+DuckDB sorts NaN above every other number, so d > 50 and d = 'nan' are true
+of it, but the bounds of a FLOAT or DOUBLE column in a manifest leave it
+out, and a scan skipped files by those bounds alone: it read a file's
+nan_value_counts and a manifest's contains_nan, and used neither. Both now
+count: with NaN, a file is skipped when neither a value within its bounds
+nor NaN passes the filter. A manifest without contains_nan may hold NaN. A
+file without a count may too, and its bounds are not used at all: those that
+earlier releases of Igloo recorded for a file that a worker wrote left out
+the row groups with a NaN, whole. (The lookup by partition field, whose
+value is exact, took a column's position for its field ID; it is gone.)
+
+DuckDB's Parquet reader skips row groups the same way unless its option
+can_have_nan is set, which a table's scan now sets, and takes back for the
+files that hold no NaN in a filtered column. And for DuckDB's own: it writes
+no min and max for a row group with a NaN, so theirs can be trusted.
+
+So that scans still skip the files without, a statement that writes data
+files looks for NaN in what it writes, and records a nan_value_counts of 0
+for each top-level column that got none. The Parquet writer says has_nan,
+but of a file's last row group alone. A column that did get one has no
+count, as before. Partition summaries say contains_nan as it is.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3af8ee9..2a58bf2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -116,6 +116,13 @@ set(EXTENSION_SOURCES
+ 	src/storage/statistics/iceberg_statistics.cpp
+ )
+ 
++# Igloo tells DuckDB's Parquet reader which files can hold NaN, through its headers.
++set(DUCKDB_PARQUET "${CMAKE_SOURCE_DIR}/extension/parquet/include")
++foreach(lib lz4 parquet thrift snappy brotli/include)
++	list(APPEND DUCKDB_PARQUET "${CMAKE_SOURCE_DIR}/third_party/${lib}")
++endforeach()
++set_source_files_properties(src/planning/iceberg_multi_file_reader.cpp PROPERTIES INCLUDE_DIRECTORIES "${DUCKDB_PARQUET}")
++
+ add_subdirectory(src/rest_catalog/objects)
+ 
+ add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES} ${ALL_OBJECT_FILES})
+diff --git a/src/catalog/rest/catalog_entry/table/iceberg_table_entry.cpp b/src/catalog/rest/catalog_entry/table/iceberg_table_entry.cpp
+index d1b567e..0a87aeb 100644
+--- a/src/catalog/rest/catalog_entry/table/iceberg_table_entry.cpp
++++ b/src/catalog/rest/catalog_entry/table/iceberg_table_entry.cpp
+@@ -197,6 +197,8 @@ TableFunction IcebergTableEntry::GetScanFunction(ClientContext &context, unique_
+ 
+ 	iceberg_scan_function.function_info = scan_info;
+ 	named_parameter_map_t param_map;
++	//! Igloo: files may hold NaN, unless IcebergMultiFileReader says of a file that it does not (SetCanHaveNaN)
++	param_map["can_have_nan"] = Value::BOOLEAN(true);
+ 	vector<LogicalType> return_types;
+ 	vector<string> names;
+ 	TableFunctionRef empty_ref;
+diff --git a/src/core/metadata/manifest/iceberg_manifest.cpp b/src/core/metadata/manifest/iceberg_manifest.cpp
+index 2e64070..022eb7b 100644
+--- a/src/core/metadata/manifest/iceberg_manifest.cpp
++++ b/src/core/metadata/manifest/iceberg_manifest.cpp
+@@ -310,6 +310,13 @@ Value IcebergDataFile::ToValue(const IcebergTableMetadata &table_metadata, const
+ 	}
+ 	children.push_back(Value::MAP(LogicalType::STRUCT(null_value_count_types), null_value_counts_values));
+ 
++	// nan_value_counts
++	vector<Value> nan_value_counts_values;
++	for (auto &child : nan_value_counts) {
++		nan_value_counts_values.push_back(Value::STRUCT({{"key", child.first}, {"value", child.second}}));
++	}
++	children.push_back(Value::MAP(LogicalType::STRUCT(null_value_count_types), nan_value_counts_values));
++
+ 	// equality_ids: list<int> (empty for non equality-delete files)
+ 	vector<Value> equality_id_values;
+ 	for (auto &id : equality_ids) {
+@@ -338,6 +345,14 @@ Value IcebergDataFile::ToValue(const IcebergTableMetadata &table_metadata, const
+ 	return Value::STRUCT(type, children);
+ }
+ 
++bool IcebergDataFile::MayHoldNaN(const LogicalType &type, int32_t field_id) const {
++	if (type.id() != LogicalTypeId::FLOAT && type.id() != LogicalTypeId::DOUBLE) {
++		return false;
++	}
++	auto it = nan_value_counts.find(field_id);
++	return it == nan_value_counts.end() || it->second != 0;
++}
++
+ void IcebergManifestEntry::SetSequenceNumber(sequence_number_t value) {
+ 	has_sequence_number = true;
+ 	sequence_number = value;
+@@ -564,6 +579,15 @@ idx_t WriteToFile(const IcebergTableMetadata &table_metadata, const IcebergManif
+ 
+ 	data_file_field_ids.emplace_back("null_value_counts", Value::STRUCT(null_values_counts_record_field_ids));
+ 
++	// nan_value_counts: map<int, long>
++	children.emplace_back("nan_value_counts", LogicalType::MAP(LogicalType::STRUCT(null_value_counts_fields)));
++
++	child_list_t<Value> nan_value_counts_record_field_ids;
++	nan_value_counts_record_field_ids.emplace_back("__duckdb_field_id", Value::INTEGER(NAN_VALUE_COUNTS));
++	nan_value_counts_record_field_ids.emplace_back("key", CreateFieldID(NAN_VALUE_COUNTS_KEY, false));
++	nan_value_counts_record_field_ids.emplace_back("value", CreateFieldID(NAN_VALUE_COUNTS_VALUE, false));
++	data_file_field_ids.emplace_back("nan_value_counts", Value::STRUCT(nan_value_counts_record_field_ids));
++
+ 	// equality_ids: list<int> - the field-ids an equality-delete file applies to
+ 	children.emplace_back("equality_ids", LogicalType::LIST(LogicalType::INTEGER));
+ 
+diff --git a/src/core/metadata/manifest/iceberg_manifest_list.cpp b/src/core/metadata/manifest/iceberg_manifest_list.cpp
+index 3f2f77e..5583443 100644
+--- a/src/core/metadata/manifest/iceberg_manifest_list.cpp
++++ b/src/core/metadata/manifest/iceberg_manifest_list.cpp
+@@ -134,6 +134,9 @@ void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const Iceb
+ 	vector<Value> min_values(num_fields);
+ 	vector<Value> max_values(num_fields);
+ 	vector<bool> initialized(num_fields, false);
++	for (auto &summary : field_summary) {
++		summary.has_contains_nan = true;
++	}
+ 
+ 	for (auto &entry : manifest_entries) {
+ 		auto &data_file = entry.data_file;
+@@ -164,6 +167,11 @@ void ManifestPartitions::Create(const IcebergTableMetadata &metadata, const Iceb
+ 			// Cast the partition value (stored as VARCHAR) to the correct serialized type so we can compare typed
+ 			// values
+ 			auto typed_value = extended_partition_info.value.DefaultCastAs(serialized_type);
++			//! Igloo: says so for other readers. It stays in the bounds too, as the most.
++			if ((serialized_type.id() == LogicalTypeId::FLOAT && Value::IsNan(typed_value.GetValue<float>())) ||
++			    (serialized_type.id() == LogicalTypeId::DOUBLE && Value::IsNan(typed_value.GetValue<double>()))) {
++				field_summary[i].contains_nan = true;
++			}
+ 
+ 			if (!initialized[i]) {
+ 				min_values[i] = typed_value;
+diff --git a/src/execution/operator/copy/iceberg_copy.cpp b/src/execution/operator/copy/iceberg_copy.cpp
+index 6c36b25..d6121b3 100644
+--- a/src/execution/operator/copy/iceberg_copy.cpp
++++ b/src/execution/operator/copy/iceberg_copy.cpp
+@@ -60,7 +60,7 @@ SinkResultType IcebergPhysicalCopy::Sink(ExecutionContext &context, DataChunk &c
+ 	auto &gstate = input.global_state.Cast<IcebergInsertGlobalState>();
+ 	auto &copy_bind_data = bind_data->Cast<CopyIcebergBindData>();
+ 
+-	gstate.AddFiles(chunk, "local_iceberg_table", *copy_bind_data.table_metadata);
++	gstate.AddFiles(chunk, "local_iceberg_table", *copy_bind_data.table_metadata, children[0]);
+ 	return SinkResultType::NEED_MORE_INPUT;
+ }
+ 
+diff --git a/src/execution/operator/iceberg_insert.cpp b/src/execution/operator/iceberg_insert.cpp
+index 9cab6b8..63bc496 100644
+--- a/src/execution/operator/iceberg_insert.cpp
++++ b/src/execution/operator/iceberg_insert.cpp
+@@ -38,6 +38,8 @@
+ #include "catalog/rest/transaction/iceberg_transaction_update.hpp"
+ #include "iceberg_logging.hpp"
+ 
++#include <cmath>
++
+ namespace duckdb {
+ 
+ static bool WriteRowId(IcebergInsertVirtualColumns virtual_columns) {
+@@ -99,6 +101,61 @@ unique_ptr<GlobalSinkState> IcebergInsert::GetGlobalSinkState(ClientContext &con
+ 	return make_uniq<IcebergInsertGlobalState>(context);
+ }
+ 
++//===--------------------------------------------------------------------===//
++// Copy
++//===--------------------------------------------------------------------===//
++IcebergCopyToFile::IcebergCopyToFile(PhysicalPlan &physical_plan, vector<LogicalType> types, CopyFunction function,
++                                     unique_ptr<FunctionData> bind_data, idx_t estimated_cardinality)
++    : PhysicalCopyToFile(physical_plan, std::move(types), std::move(function), std::move(bind_data),
++                         estimated_cardinality) {
++}
++
++unique_ptr<GlobalSinkState> IcebergCopyToFile::GetGlobalSinkState(ClientContext &context) const {
++	wrote_nan.clear();
++	for (idx_t i = 0; i < names.size(); i++) {
++		wrote_nan.push_back(make_uniq<atomic<bool>>(false));
++	}
++	return PhysicalCopyToFile::GetGlobalSinkState(context);
++}
++
++template <class T>
++static bool HoldsNaN(Vector &vector, idx_t count) {
++	UnifiedVectorFormat format;
++	vector.ToUnifiedFormat(count, format);
++	auto data = UnifiedVectorFormat::GetData<T>(format);
++	for (idx_t i = 0; i < count; i++) {
++		auto idx = format.sel->get_index(i);
++		if (std::isnan(data[idx]) && format.validity.RowIsValid(idx)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++SinkResultType IcebergCopyToFile::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
++	for (idx_t i = 0; i < MinValue<idx_t>(chunk.ColumnCount(), wrote_nan.size()); i++) {
++		auto type = chunk.data[i].GetType().id();
++		if ((type != LogicalTypeId::FLOAT && type != LogicalTypeId::DOUBLE) || *wrote_nan[i]) {
++			continue;
++		}
++		if (type == LogicalTypeId::FLOAT ? HoldsNaN<float>(chunk.data[i], chunk.size())
++		                                 : HoldsNaN<double>(chunk.data[i], chunk.size())) {
++			*wrote_nan[i] = true;
++		}
++	}
++	return PhysicalCopyToFile::Sink(context, chunk, input);
++}
++
++bool IcebergCopyToFile::WroteNoNaN(const string &name) const {
++	for (idx_t i = 0; i < wrote_nan.size(); i++) {
++		auto type = expected_types[i].id();
++		if ((type == LogicalTypeId::FLOAT || type == LogicalTypeId::DOUBLE) && StringUtil::CIEquals(names[i], name)) {
++			return !*wrote_nan[i];
++		}
++	}
++	return false;
++}
++
+ //===--------------------------------------------------------------------===//
+ // Sink
+ //===--------------------------------------------------------------------===//
+@@ -185,7 +242,7 @@ static vector<string> ParseQuotedList(const string &input, char list_separator)
+ }
+ 
+ void IcebergInsertGlobalState::AddFiles(DataChunk &chunk, const string &table_name,
+-                                        const IcebergTableMetadata &table_metadata) {
++                                        const IcebergTableMetadata &table_metadata, const PhysicalOperator &copy) {
+ 	// grab lock for written files vector
+ 	lock_guard<mutex> guard(lock);
+ 	for (idx_t r = 0; r < chunk.size(); r++) {
+@@ -361,8 +418,11 @@ void IcebergInsertGlobalState::AddFiles(DataChunk &chunk, const string &table_na
+ 				data_file.null_value_counts[column_info.id] = stats.null_count;
+ 			}
+ 
+-			//! nan_value_counts won't work, we can only indicate if they exist.
+-			//! TODO: revisit when duckdb/duckdb can record nan_value_counts
++			//! Igloo: a count of 0 lets a scan skip the file for d > 50, which NaN passes. Without one the file may
++			//! hold NaN, so a column that got one, whose count is not known, has none.
++			if (column_names.size() == 1 && copy.Cast<IcebergCopyToFile>().WroteNoNaN(column_names[0])) {
++				data_file.nan_value_counts[column_info.id] = 0;
++			}
+ 		}
+ 		DUCKDB_LOG(context, IcebergLogType,
+ 		           "Iceberg INSERT, wrote data_file '%s', record_count=%lld, file_size=%lld bytes", data_file.file_path,
+@@ -397,11 +457,11 @@ void IcebergInsertGlobalState::AddFiles(DataChunk &chunk, const string &table_na
+ }
+ 
+ void IcebergInsert::AddWrittenFiles(IcebergInsertGlobalState &global_state, DataChunk &chunk,
+-                                    optional_ptr<TableCatalogEntry> table) {
++                                    optional_ptr<TableCatalogEntry> table, const PhysicalOperator &copy) {
+ 	D_ASSERT(table);
+ 	auto &ic_table = table->Cast<IcebergTableEntry>();
+ 	auto &table_metadata = ic_table.table_info.table_metadata;
+-	global_state.AddFiles(chunk, ic_table.name, table_metadata);
++	global_state.AddFiles(chunk, ic_table.name, table_metadata, copy);
+ }
+ 
+ optional_ptr<TableCatalogEntry> IcebergInsert::GetEffectiveTable() const {
+@@ -423,7 +483,7 @@ SinkResultType IcebergInsert::Sink(ExecutionContext &context, DataChunk &chunk,
+ 	// By the time Sink runs that upstream operator has already populated
+ 	// `create_state->table_entry`, so resolve the effective table here.
+ 	auto effective_table = GetEffectiveTable();
+-	AddWrittenFiles(global_state, chunk, effective_table);
++	AddWrittenFiles(global_state, chunk, effective_table, children[0]);
+ 
+ 	return SinkResultType::NEED_MORE_INPUT;
+ }
+@@ -958,8 +1018,8 @@ PhysicalOperator &IcebergInsert::PlanCopyForInsert(ClientContext &context, Physi
+ 
+ 	auto copy_return_types = GetCopyFunctionReturnLogicalTypes(CopyFunctionReturnType::WRITTEN_FILE_STATISTICS);
+ 	auto &physical_copy = planner
+-	                          .Make<PhysicalCopyToFile>(copy_return_types, std::move(copy_options.copy_function),
+-	                                                    std::move(copy_options.bind_data), 1)
++	                          .Make<IcebergCopyToFile>(copy_return_types, std::move(copy_options.copy_function),
++	                                                   std::move(copy_options.bind_data), 1)
+ 	                          .Cast<PhysicalCopyToFile>();
+ 
+ 	physical_copy.file_path = std::move(copy_options.file_path);
+diff --git a/src/include/core/expression/iceberg_predicate_stats.hpp b/src/include/core/expression/iceberg_predicate_stats.hpp
+index f76e427..912fb25 100644
+--- a/src/include/core/expression/iceberg_predicate_stats.hpp
++++ b/src/include/core/expression/iceberg_predicate_stats.hpp
+@@ -27,6 +27,7 @@ public:
+ 	Value upper_bound;
+ 	bool has_null = false;
+ 	bool has_not_null = false;
++	//! Igloo: whether there may be NaN, which the bounds leave out
+ 	bool has_nan = false;
+ 	//! For GEOMETRY columns: a GEOMETRY_STATS BaseStatistics carrying the file's
+ 	//! bounding-box extent, used to delegate spatial predicate pruning to
+diff --git a/src/include/core/metadata/manifest/iceberg_manifest.hpp b/src/include/core/metadata/manifest/iceberg_manifest.hpp
+index 9d346ff..ff42d6b 100644
+--- a/src/include/core/metadata/manifest/iceberg_manifest.hpp
++++ b/src/include/core/metadata/manifest/iceberg_manifest.hpp
+@@ -86,6 +86,10 @@ public:
+ 	bool HasFirstRowId() const;
+ 	int64_t GetFirstRowId() const;
+ 
++	//! Igloo: whether the column, of type, may hold NaN, which its bounds leave out: unless the file records that it
++	//! holds none. Most files record nothing.
++	bool MayHoldNaN(const LogicalType &type, int32_t field_id) const;
++
+ public:
+ 	IcebergManifestEntryContentType content;
+ 	string file_path;
+diff --git a/src/include/core/metadata/manifest/iceberg_manifest_list.hpp b/src/include/core/metadata/manifest/iceberg_manifest_list.hpp
+index 54282bd..6f96890 100644
+--- a/src/include/core/metadata/manifest/iceberg_manifest_list.hpp
++++ b/src/include/core/metadata/manifest/iceberg_manifest_list.hpp
+@@ -21,7 +21,8 @@ public:
+ 	Value ToValue() const {
+ 		child_list_t<Value> children;
+ 		children.emplace_back("contains_null", Value::BOOLEAN(contains_null));
+-		children.emplace_back("contains_nan", Value::BOOLEAN(contains_nan));
++		children.emplace_back("contains_nan",
++		                      has_contains_nan ? Value::BOOLEAN(contains_nan) : Value(LogicalType::BOOLEAN));
+ 		D_ASSERT(lower_bound.type().id() == LogicalType::BLOB);
+ 		D_ASSERT(upper_bound.type().id() == LogicalType::BLOB);
+ 		children.emplace_back("lower_bound", lower_bound);
+@@ -33,6 +34,8 @@ public:
+ 	bool contains_null = false;
+ 	//! Optional
+ 	bool contains_nan = false;
++	//! Igloo: whether contains_nan is set; if not, there may be NaN
++	bool has_contains_nan = false;
+ 	//! Optional
+ 	Value lower_bound;
+ 	//! Optional
+diff --git a/src/include/execution/operator/iceberg_insert.hpp b/src/include/execution/operator/iceberg_insert.hpp
+index 85060d4..82070a9 100644
+--- a/src/include/execution/operator/iceberg_insert.hpp
++++ b/src/include/execution/operator/iceberg_insert.hpp
+@@ -72,12 +72,32 @@ public:
+ 	vector<unique_ptr<Expression>> projection_list;
+ };
+ 
++//! Igloo: writes a statement's data files, and sees which columns get a NaN. The Parquet writer's own answer (has_nan
++//! of WRITTEN_FILE_STATISTICS) is that of a file's last row group alone.
++class IcebergCopyToFile : public PhysicalCopyToFile {
++public:
++	IcebergCopyToFile(PhysicalPlan &physical_plan, vector<LogicalType> types, CopyFunction function,
++	                  unique_ptr<FunctionData> bind_data, idx_t estimated_cardinality);
++
++	//! Whether no file of the statement holds a NaN in the FLOAT or DOUBLE column name, once they are all written
++	bool WroteNoNaN(const string &name) const;
++
++public:
++	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
++	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
++
++private:
++	//! By the columns of the chunks written, names' order
++	mutable vector<unique_ptr<atomic<bool>>> wrote_nan;
++};
++
+ class IcebergInsertGlobalState : public GlobalSinkState {
+ public:
+ 	explicit IcebergInsertGlobalState(ClientContext &context);
+ 
+ public:
+-	void AddFiles(DataChunk &chunk, const string &table_name, const IcebergTableMetadata &table_metadata);
++	void AddFiles(DataChunk &chunk, const string &table_name, const IcebergTableMetadata &table_metadata,
++	              const PhysicalOperator &copy);
+ 
+ public:
+ 	ClientContext &context;
+@@ -138,7 +158,7 @@ public:
+ 	                                    IcebergTableEntry &table);
+ 	static vector<IcebergManifestEntry> GetInsertManifestEntries(IcebergInsertGlobalState &global_state);
+ 	static void AddWrittenFiles(IcebergInsertGlobalState &global_state, DataChunk &chunk,
+-	                            optional_ptr<TableCatalogEntry> table);
++	                            optional_ptr<TableCatalogEntry> table, const PhysicalOperator &copy);
+ 
+ 	//! Resolve the catalog entry this insert is targeting. For INSERT INTO this
+ 	//! is just `this->table`; for CTAS the table is created lazily by an
+diff --git a/src/planning/iceberg_multi_file_list.cpp b/src/planning/iceberg_multi_file_list.cpp
+index 00b11e4..36f3339 100644
+--- a/src/planning/iceberg_multi_file_list.cpp
++++ b/src/planning/iceberg_multi_file_list.cpp
+@@ -616,12 +616,6 @@ bool IcebergMultiFileList::FileMatchesFilter(const IcebergManifestFile &manifest
+ 					continue;
+ 				}
+ 
+-				auto nan_counts_it = data_file.nan_value_counts.find(column_id.GetPrimaryIndex());
+-				if (nan_counts_it != data_file.nan_value_counts.end()) {
+-					auto &nan_counts = nan_counts_it->second;
+-					stats.has_nan = nan_counts != 0;
+-				}
+-
+ 				// if the filter doesn't match the partition value, we don't need to scan the data file
+ 				if (!IcebergPredicate::MatchBounds(context, *table_filter, stats, field.transform)) {
+ 					auto &source_column = IcebergTableSchema::GetFromColumnIndex(schema, column_id, 0);
+@@ -663,10 +657,14 @@ bool IcebergMultiFileList::FileMatchesFilter(const IcebergManifestFile &manifest
+ 		auto upper_bound_it = data_file.upper_bounds.find(column_id);
+ 		Value lower_bound;
+ 		Value upper_bound;
+-		if (lower_bound_it != data_file.lower_bounds.end()) {
++		//! Igloo: without a NaN count, the bounds of a FLOAT or DOUBLE column may be those of some row groups alone.
++		//! Earlier releases took them from the file's footer, where DuckDB gives none for a row group with a NaN.
++		const bool trusted = !data_file.MayHoldNaN(column.type, column_id) ||
++		                     data_file.nan_value_counts.find(column_id) != data_file.nan_value_counts.end();
++		if (trusted && lower_bound_it != data_file.lower_bounds.end()) {
+ 			lower_bound = lower_bound_it->second;
+ 		}
+-		if (upper_bound_it != data_file.upper_bounds.end()) {
++		if (trusted && upper_bound_it != data_file.upper_bounds.end()) {
+ 			upper_bound = upper_bound_it->second;
+ 		}
+ 		IcebergPredicateStats stats;
+@@ -721,11 +719,7 @@ bool IcebergMultiFileList::FileMatchesFilter(const IcebergManifestFile &manifest
+ 			}
+ 		}
+ 
+-		auto nan_counts_it = data_file.nan_value_counts.find(column_id);
+-		if (nan_counts_it != data_file.nan_value_counts.end()) {
+-			auto &nan_counts = nan_counts_it->second;
+-			stats.has_nan = nan_counts != 0;
+-		}
++		stats.has_nan = data_file.MayHoldNaN(column.type, column_id);
+ 
+ 		auto &filter = *it->second;
+ 		if (!IcebergPredicate::MatchBounds(context, filter, stats, IcebergTransform::Identity())) {
+@@ -955,7 +949,9 @@ bool IcebergMultiFileList::ManifestMatchesFilter(const IcebergManifestFile &mani
+ 		auto result_type = field.transform.GetSerializedType(column.type);
+ 		auto stats = IcebergPredicateStats::DeserializeBounds(field_summary.lower_bound, field_summary.upper_bound,
+ 		                                                      column.name, result_type);
+-		stats.has_nan = field_summary.contains_nan;
++		//! Igloo: contains_nan is optional
++		stats.has_nan = (column.type.id() == LogicalTypeId::FLOAT || column.type.id() == LogicalTypeId::DOUBLE) &&
++		                (field_summary.contains_nan || !field_summary.has_contains_nan);
+ 		stats.has_null = field_summary.contains_null;
+ 		stats.has_not_null = true; // Not enough information in field_summary to determine if this should be false
+ 
+diff --git a/src/planning/iceberg_multi_file_reader.cpp b/src/planning/iceberg_multi_file_reader.cpp
+index 45223e2..047ff9e 100644
+--- a/src/planning/iceberg_multi_file_reader.cpp
++++ b/src/planning/iceberg_multi_file_reader.cpp
+@@ -22,6 +22,8 @@
+ #include "core/metadata/iceberg_table_metadata.hpp"
+ #include "duckdb/common/multi_file/multi_file_states.hpp"
+ 
++#include "parquet_reader.hpp"
++
+ namespace duckdb {
+ 
+ IcebergMultiFileReader::IcebergMultiFileReader(shared_ptr<TableFunctionInfo> function_info)
+@@ -263,6 +265,44 @@ static void ApplyPartitionConstants(const IcebergMultiFileList &multi_file_list,
+ 	}
+ }
+ 
++//! Igloo: whether data_file may hold NaN in column or a column nested in it.
++static bool MayHoldNaN(const IcebergDataFile &data_file, const MultiFileColumnDefinition &column) {
++	for (auto &child : column.children) {
++		if (MayHoldNaN(data_file, child)) {
++			return true;
++		}
++	}
++	if (column.identifier.IsNull() || column.identifier.type().id() != LogicalTypeId::INTEGER) {
++		return true;
++	}
++	return column.type.id() == LogicalTypeId::VARIANT ||
++	       data_file.MayHoldNaN(column.type, column.identifier.GetValue<int32_t>());
++}
++
++//! Igloo: DuckDB's Parquet reader skips a row group by its min and max alone, which leave NaN out as other writers
++//! write them (arrow-go, which Igloo compacts with, parquet-java), unless it is told that there can be NaN. DuckDB's own
++//! writer writes neither for a row group with a NaN, and no reader skips that one, so its files need no telling.
++static void SetCanHaveNaN(BaseFileReader &reader, const IcebergDataFile &data_file,
++                          const vector<MultiFileColumnDefinition> &global_columns,
++                          const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> table_filters) {
++	if (!table_filters || reader.GetReaderType() != "Parquet") {
++		return;
++	}
++	auto &parquet_reader = reader.Cast<ParquetReader>();
++	auto &can_have_nan = parquet_reader.parquet_options.can_have_nan;
++	can_have_nan = false;
++	if (StringUtil::StartsWith(parquet_reader.metadata->metadata->created_by, "DuckDB")) {
++		return;
++	}
++	for (auto &entry : table_filters->filters) {
++		auto column_idx = global_column_ids[entry.first].GetPrimaryIndex();
++		if (column_idx < global_columns.size() && MayHoldNaN(data_file, global_columns[column_idx])) {
++			can_have_nan = true;
++			return;
++		}
++	}
++}
++
+ ReaderInitializeType IcebergMultiFileReader::InitializeReader(MultiFileReaderData &reader_data,
+                                                               const MultiFileBindData &bind_data,
+                                                               const vector<MultiFileColumnDefinition> &global_columns,
+@@ -272,6 +312,11 @@ ReaderInitializeType IcebergMultiFileReader::InitializeReader(MultiFileReaderDat
+ 	FinalizeBind(reader_data, bind_data.file_options, bind_data.reader_bind, global_columns, global_column_ids, context,
+ 	             gstate);
+ 
++	const auto &multi_file_list = dynamic_cast<const IcebergMultiFileList &>(*gstate.multi_file_reader_state->file_list);
++	auto &reader = *reader_data.reader;
++	SetCanHaveNaN(reader, multi_file_list.GetManifestEntry(reader.file_list_idx.GetIndex()).entry.data_file,
++	              global_columns, global_column_ids, table_filters);
++
+ 	return CreateMapping(context, reader_data, global_columns, global_column_ids, table_filters, gstate.file_list,
+ 	                     bind_data.reader_bind, bind_data.virtual_columns);
+ }
+diff --git a/src/planning/metadata_io/manifest_list/iceberg_manifest_list_reader.cpp b/src/planning/metadata_io/manifest_list/iceberg_manifest_list_reader.cpp
+index 502dc3a..73bfd9b 100644
+--- a/src/planning/metadata_io/manifest_list/iceberg_manifest_list_reader.cpp
++++ b/src/planning/metadata_io/manifest_list/iceberg_manifest_list_reader.cpp
+@@ -192,6 +192,7 @@ void ManifestListReader::ReadChunk(DataChunk &chunk, idx_t iceberg_version, vect
+ 				auto contains_nan_index = contains_nan_format.sel->get_index(list_entry.offset + j);
+ 				if (contains_nan_format.validity.RowIsValid(contains_nan_index)) {
+ 					summary.contains_nan = contains_nan_data[contains_nan_index];
++					summary.has_contains_nan = true;
+ 				}
+ 				auto lower_bound_index = lower_bound_format.sel->get_index(list_entry.offset + j);
+ 				if (lower_bound_format.validity.RowIsValid(lower_bound_index)) {
+diff --git a/src/planning/pruning/iceberg_predicate.cpp b/src/planning/pruning/iceberg_predicate.cpp
+index 8eb1bea..d1e4977 100644
+--- a/src/planning/pruning/iceberg_predicate.cpp
++++ b/src/planning/pruning/iceberg_predicate.cpp
+@@ -312,8 +312,8 @@ bool MatchBoundsTemplated(ClientContext &context, const TableFilter &filter, con
+ 	}
+ }
+ 
+-bool IcebergPredicate::MatchBounds(ClientContext &context, const TableFilter &filter,
+-                                   const IcebergPredicateStats &stats, const IcebergTransform &transform) {
++static bool MatchBoundsOnce(ClientContext &context, const TableFilter &filter, const IcebergPredicateStats &stats,
++                            const IcebergTransform &transform) {
+ 	switch (transform.Type()) {
+ 	case IcebergTransformType::IDENTITY:
+ 		return MatchBoundsTemplated<IdentityTransform>(context, filter, stats, transform);
+@@ -336,4 +336,22 @@ bool IcebergPredicate::MatchBounds(ClientContext &context, const TableFilter &fi
+ 	}
+ }
+ 
++bool IcebergPredicate::MatchBounds(ClientContext &context, const TableFilter &filter,
++                                   const IcebergPredicateStats &stats, const IcebergTransform &transform) {
++	if (MatchBoundsOnce(context, filter, stats, transform)) {
++		return true;
++	}
++	if (!stats.has_nan || !stats.has_lower_bounds || !stats.has_upper_bounds || stats.BoundsAreNull()) {
++		return false;
++	}
++	//! Igloo: bounds leave NaN out, and NaN is above every other number, so the rows are those within the bounds and
++	//! maybe NaN: a filter that no value within the bounds passes may still pass NaN (d > 50, d = 'nan'). It is
++	//! checked against each of the two, as DuckDB's Parquet reader does, which still skips for d < 50 or d = 50.
++	auto nan_stats = stats;
++	auto nan = Value("nan").DefaultCastAs(stats.lower_bound.type());
++	nan_stats.SetLowerBound(nan);
++	nan_stats.SetUpperBound(nan);
++	return MatchBoundsOnce(context, filter, nan_stats, transform);
++}
++
+ } // namespace duckdb
