@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.25] - 2026-12-28
+
 ### Fixed
 
 - Filters on `REAL` and `DOUBLE` columns find the rows that hold `NaN`, which
