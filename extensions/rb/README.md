@@ -164,6 +164,22 @@ binds in 0.01 to 0.03 ms, and the statement above prepares in 1.2 to 1.6
 ms; the values of text read as text, `json_extract_string` with a wildcard
 path rather than for each value, run in half the time.
 
+## Copies of hot table files
+
+Igloo copies the Iceberg data files queries keep reading into DuckDB databases
+on local disk, one a file, with the columns they read, and scans read a file's
+copy in place of its Parquet. An Iceberg data file never changes, so a copy
+cannot go stale, and DuckDB-Iceberg still picks the snapshot's files, maps their
+columns and applies their deletes. A scan that needs what a copy does not do
+(nested columns, a column whose type has since changed) reads the Parquet.
+`src/rb_decoded.cpp` has the rest.
+
+The functions are Igloo's own, and clients may not call them:
+`igloo_decoded_cache_open(directory, warehouse, settle_ms, min_file_bytes)`,
+`igloo_decoded_cache_copy(max_bytes)`, which copies one file,
+`igloo_decoded_cache_clear()`, `igloo_decoded_cache_close()` and
+`igloo_decoded_cache_stats(room)`.
+
 ## Building and loading
 
 `extensions/rb/build.sh OUT_DIR` builds `rb.duckdb_extension` and its

@@ -27,15 +27,19 @@ package engine
 // (or IGLOO_CACHE_SIZE), and remeasures every cacheMeasureInterval as other
 // files on the disk come and go. When less than 5% of the disk would be free
 // even without the cache, Igloo empties and pauses it until there is room.
+// Copies of table files in DuckDB's own format (see decoded.go) take their part
+// of the same space.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -50,15 +54,24 @@ const (
 	// 512 KiB block is a file, and the extension's LRU index holds them
 	// all in memory once the cache is full.
 	maxAutoCacheSize = 100 << 30
-	// cacheMeasureInterval is how often Igloo measures the cache and its
-	// disk and adjusts the free space the extension leaves.
-	cacheMeasureInterval = 5 * time.Minute
+	// cacheMeasureInterval is how often, at the least, Igloo measures the
+	// cache and its disk and adjusts the free space the extension leaves.
+	// Measuring lists the cache's directory: 0.4 s for a full 100 GiB
+	// (200,000 blocks) on a Graviton4.
+	cacheMeasureInterval = time.Minute
+	// blockUnread is how long no query has read a block that makes room for
+	// copies of table files. Those read since would soon be fetched again.
+	blockUnread = 10 * time.Minute
 	// cacheSubdir is the directory, inside IGLOO_CACHE_DIR, that holds the
 	// extension's files. The extension expects nothing else in it (a
 	// volume's lost+found, for instance), and clearing the cache deletes
 	// and recreates it, which a mount point would not allow.
 	cacheSubdir = "blocks"
 )
+
+// DiskSpace returns the size of the disk dir is on, and what is free of it. A
+// variable, for tests.
+var DiskSpace = diskSpace
 
 // readCache is the state of an enabled cache.
 type readCache struct {
@@ -104,7 +117,7 @@ func (e *Engine) setupCache(exec func(string) error, cfg config.Config, log *slo
 		log.Warn("read cache off: its directory is not writable", "dir", dir, "err", err)
 		return nil
 	}
-	total, avail, err := diskSpace(dir)
+	total, avail, err := DiskSpace(dir)
 	if err != nil {
 		log.Warn("read cache off: cannot measure its disk", "dir", dir, "err", err)
 		return nil
@@ -256,16 +269,15 @@ func (e *Engine) startCache(log *slog.Logger) {
 		if err := e.cleanupCache(); err != nil {
 			log.Warn("could not remove the read cache's half-written blocks", "err", err)
 		}
-		t := time.NewTicker(cacheMeasureInterval)
-		defer t.Stop()
 		for {
+			began := time.Now()
 			if err := e.measureCache(log); err != nil {
 				log.Warn("cannot resize the read cache", "err", err)
 			}
 			select {
 			case <-c.stop:
 				return
-			case <-t.C:
+			case <-time.After(measureAgain(time.Since(began))):
 			}
 		}
 	}()
@@ -282,6 +294,15 @@ func (e *Engine) cleanupCache() error {
 	defer conn.Close() //nolint:errcheck
 	_, err = conn.(*duckdb.Conn).ExecContext(ctx, cleanupStatement, nil)
 	return err
+}
+
+// measureAgain is how long after a measurement that took so long the next one
+// is due: soon enough that a small cache, whose volume is small too, does not
+// pass its limit by much when other files leave the disk (a query's spill files,
+// another pod's volume), and seldom enough that listing a large one takes a
+// hundredth of a core.
+func measureAgain(took time.Duration) time.Duration {
+	return min(max(100*took, time.Second), cacheMeasureInterval)
 }
 
 // stopCache waits for the background measurements to end.
@@ -310,32 +331,28 @@ func (e *Engine) CacheLimit() int64 {
 // resumes once there is room again.
 func (e *Engine) measureCache(log *slog.Logger) error {
 	c := e.cache
-	used := dirBytes(c.dir)
-	total, avail, err := diskSpace(c.dir)
+	used, unread := fileBytes(c.dir, time.Now().Add(-blockUnread))
+	total, avail, err := DiskSpace(c.dir)
 	if err != nil {
 		return err
 	}
-	limit, reserve := cacheLimits(total, avail, used, c.maxSize, c.dedicated)
+	limit, reserve, give := e.decoded.divide(total, avail, used, unread, c.maxSize, c.dedicated)
 	c.size.Store(used)
 	c.limit.Store(limit)
 	log.Debug("measured the read cache", "bytes", used, "max_bytes", limit, "disk_free", avail)
 	on := limit > 0
 	stmts := c.adjustments(reserve, on, used)
-	if len(stmts) == 0 {
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	conn, err := e.connector.Connect(ctx)
-	if err != nil {
+	if err := e.runAll(stmts); err != nil {
 		return err
 	}
-	defer conn.Close() //nolint:errcheck
-	for _, stmt := range stmts {
-		if _, err := conn.(*duckdb.Conn).ExecContext(ctx, stmt, nil); err != nil {
-			return err
-		}
+	if on && give > 0 {
+		// After the extension's reserve has grown, or reads would fill the room again.
+		dropped := dropOldest(c.dir, give)
+		c.size.Store(used - dropped)
+		log.Debug("the read cache made room", "bytes", dropped)
+	}
+	if len(stmts) == 0 {
+		return nil
 	}
 	c.reserve = reserve
 	switch {
@@ -350,6 +367,67 @@ func (e *Engine) measureCache(log *slog.Logger) error {
 	c.caching.Store(on)
 	return nil
 }
+
+// runAll runs statements that change the cache's settings.
+func (e *Engine) runAll(stmts []string) error {
+	if len(stmts) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := e.connector.Connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close() //nolint:errcheck
+	for _, stmt := range stmts {
+		if _, err := conn.(*duckdb.Conn).ExecContext(ctx, stmt, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dropOldest deletes the blocks in dir read longest ago, at least bytes of them,
+// and returns how many bytes it deleted. A block's modification time is that of its
+// last read (cache_httpfs sets it), and cache_httpfs takes one that is gone for a miss.
+func dropOldest(dir string, bytes uint64) uint64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	blocks := make([]os.FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		// Not one being written, whose name says more.
+		if !entry.Type().IsRegular() || !blockName.MatchString(entry.Name()) {
+			continue
+		}
+		if info, err := entry.Info(); err == nil {
+			blocks = append(blocks, info)
+		}
+	}
+	slices.SortFunc(blocks, func(a, b os.FileInfo) int { return a.ModTime().Compare(b.ModTime()) })
+	var dropped uint64
+	for _, b := range blocks {
+		if dropped >= bytes {
+			break
+		}
+		if os.Remove(filepath.Join(dir, b.Name())) == nil {
+			dropped += uint64(b.Size())
+		}
+	}
+	return dropped
+}
+
+// removeCached deletes the blocks and the copies of table files in dir, an
+// IGLOO_CACHE_DIR.
+func removeCached(dir string) error {
+	dropOldest(filepath.Join(dir, cacheSubdir), math.MaxUint64)
+	return removeCopies(dir)
+}
+
+// blockName is a block's file name (see prefetch.BlockName).
+var blockName = regexp.MustCompile(`^[0-9a-f]{64}-.*-[0-9]+-[0-9]+$`)
 
 // room is how many more bytes the cache may take before cache_httpfs
 // evicts a block on each miss, for the prefetcher: what the last
@@ -367,7 +445,7 @@ func (c *readCache) room() int64 {
 		return 0
 	}
 	room := int64(limit - size)
-	if _, avail, err := diskSpace(c.dir); err == nil {
+	if _, avail, err := DiskSpace(c.dir); err == nil {
 		room = min(room, int64(avail)-int64(c.floor.Load()))
 	}
 	return max(room, 0)
@@ -404,6 +482,27 @@ func (e *Engine) Metrics() []prometheus.Collector {
 			return float64(v(e.cache).Load())
 		})
 	}
+	copies := func(v func(*decodedCache) uint64) func() float64 {
+		return func() float64 {
+			if e.decoded == nil {
+				return 0
+			}
+			return float64(v(e.decoded))
+		}
+	}
+	extra = append(extra,
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "igloo_cache_copies_size_bytes",
+			Help: "Bytes of the local disk cache's space that copies of table files in DuckDB's own format take."},
+			copies(func(d *decodedCache) uint64 { return d.stats.Load().Bytes })),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "igloo_cache_copies_limit_bytes",
+			Help: "Size the copies of table files may grow to, measured every 5 minutes."},
+			copies(func(d *decodedCache) uint64 { return d.share.Load() })),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "igloo_cache_copies_files_read_total",
+			Help: "Table files that scans read from a copy."},
+			copies(func(d *decodedCache) uint64 { return d.stats.Load().Hits })),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "igloo_cache_copies_files_missed_total",
+			Help: "Table files that scans read as Parquet, for want of a copy with what they asked."},
+			copies(func(d *decodedCache) uint64 { s := d.stats.Load(); return s.Misses + s.HandedOver })))
 	return append([]prometheus.Collector{
 		gauge("igloo_cache_size_bytes",
 			"Bytes of object storage data cached on local disk, measured every 5 minutes.",
@@ -430,19 +529,27 @@ func checkWritable(dir string) error {
 
 // dirBytes is the total size of the regular files in dir.
 func dirBytes(dir string) uint64 {
+	all, _ := fileBytes(dir, time.Time{})
+	return all
+}
+
+// fileBytes is dirBytes, and how much of it is in files last modified before since.
+func fileBytes(dir string, since time.Time) (all, older uint64) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
-	var n uint64
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
 		}
 		// Files the extension evicts meanwhile are skipped.
 		if info, err := entry.Info(); err == nil {
-			n += uint64(info.Size())
+			all += uint64(info.Size())
+			if info.ModTime().Before(since) {
+				older += uint64(info.Size())
+			}
 		}
 	}
-	return n
+	return all, older
 }

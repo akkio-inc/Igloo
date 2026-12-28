@@ -114,7 +114,8 @@ duckdb:
 # extended attributes, as ext4, XFS and btrfs do: a node's disk, or a block
 # storage class (gp3, pd-balanced, managed-csi), not a file share (EFS,
 # Filestore, Azure Files). Erasure requests have every running igloo pod
-# empty it (docs/privacy.md).
+# empty it (docs/privacy.md). Up to half of it may be copies of hot table
+# files in DuckDB's own format (docs/operations.md#copies-of-hot-files).
 cacheVolume:
   # emptyDir: on the node's disk, gone with the pod. ephemeral: a volume of
   # its own per pod, of storageClass, made and deleted with the pod.
