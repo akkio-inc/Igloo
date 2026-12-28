@@ -67,6 +67,9 @@ type Catalog struct {
 	// beforeCommit, if set, runs ahead of each commit request (see
 	// BeforeCommit).
 	beforeCommit func(c Commit)
+	// beforeLoad, if set, runs ahead of each load of a table (see
+	// BeforeLoad).
+	beforeLoad func(table string, h http.Header)
 }
 
 // Commit describes a commit request: the tables it changes, as
@@ -119,6 +122,15 @@ func (c *Catalog) BeforeCommit(fn func(Commit)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.beforeCommit = fn
+}
+
+// BeforeLoad has fn run ahead of each load of a table, named namespace.table,
+// with the request's headers, while the catalog answers other requests: a
+// test can count loads, or hold one while others are made.
+func (c *Catalog) BeforeLoad(fn func(table string, h http.Header)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.beforeLoad = fn
 }
 
 // Conflicts is how many commits the catalog refused because their
@@ -264,6 +276,14 @@ func (c *Catalog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key := r.Header.Get("Idempotency-Key")
 	c.announceCommit(r, parts[1:], body)
+	if p := parts[1:]; len(p) == 4 && p[0] == "namespaces" && p[2] == "tables" && r.Method == http.MethodGet {
+		c.mu.Lock()
+		fn := c.beforeLoad
+		c.mu.Unlock()
+		if fn != nil {
+			fn(strings.ReplaceAll(p[1], "\x1f", ".")+"."+p[3], r.Header)
+		}
+	}
 
 	if p := parts[1:]; len(p) == 3 && p[0] == "namespaces" && p[2] == "views" && r.Method == http.MethodGet {
 		c.listViews(w, r, p)

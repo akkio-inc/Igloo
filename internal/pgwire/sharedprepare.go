@@ -18,10 +18,13 @@ import (
 // most of it DuckDB's own prepare. IGLOO_SHARED_PREPARES=false
 // (Options.ExclusivePrepares) prepares each statement with the lock to itself.
 //
-// What DuckDB loads while a statement is prepared is recorded as before (see
-// prepareHeld), with the tables other binds load meanwhile: more tables, never
-// fewer, which the result cache reloads and AI caches are tagged by, and both
-// stay right.
+// What DuckDB loads for a statement while it is prepared is recorded as before
+// (see prepareHeld), and tells the tables it reads: the result cache reloads
+// them, and AI caches are tagged by them. Each load says which connection it
+// is made on, and those of other sessions' binds and of the schemas a replica
+// loads as it starts are not recorded (see catalogproxy.Proxy.RecordLoads).
+// They were, and a query of 4 tables prepared as a replica started was kept as
+// one of 52, each of which every answer from the cache asked the catalog about.
 
 // prepareChecked is prepareStatement without recording failures, for the
 // statements Igloo runs for a user to carry out one of its own commands

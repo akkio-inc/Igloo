@@ -473,9 +473,12 @@ func (e *Engine) TableVersion(schema, name string) uint64 { return e.proxy.Table
 // statements change (see catalogproxy.Proxy.OnTablesChanged).
 func (e *Engine) OnTablesChanged(fn func([]catalogproxy.Table)) { e.proxy.OnTablesChanged(fn) }
 
-// RecordLoads records the catalog's tables DuckDB loads until the func it
-// returns is called, which returns them (see catalogproxy's RecordLoads).
-func (e *Engine) RecordLoads() func() []catalogproxy.Load { return e.proxy.RecordLoads() }
+// RecordLoads records the catalog's tables DuckDB loads for conn's statements
+// until the func it returns is called, which returns them (see catalogproxy's
+// RecordLoads).
+func (e *Engine) RecordLoads(conn *duckdb.Conn) func() []catalogproxy.Load {
+	return e.proxy.RecordLoads(conn.ID())
+}
 
 // DistinctCounts returns the distinct counts of the catalog's tables'
 // columns, as the latest loads of the tables had them, by
@@ -569,7 +572,7 @@ func (e *Engine) LoadSchemas(ctx context.Context, conn *duckdb.Conn) error {
 	if err != nil {
 		return err
 	}
-	return e.loadSchemas(ctx, tables, nil)
+	return e.loadSchemas(ctx, tables, conn.ID(), nil)
 }
 
 // WarmSchemas loads, in the background of a replica that has just started,
@@ -594,7 +597,7 @@ func (e *Engine) WarmSchemas(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return e.loadSchemas(ctx, tables, e.CatalogShare)
+	return e.loadSchemas(ctx, tables, 0, e.CatalogShare)
 }
 
 // placeholders lists the Iceberg tables whose schemas DuckDB has not loaded
@@ -621,10 +624,11 @@ func (e *Engine) placeholders(ctx context.Context, conn *duckdb.Conn) ([][2]stri
 }
 
 // loadSchemas loads tables' schemas, on connections of its own, outside
-// any transaction. hold, if set, is taken around each load (see
-// WarmSchemas); otherwise the caller keeps the rest of Igloo off the
-// catalog meanwhile (see CatalogLock).
-func (e *Engine) loadSchemas(ctx context.Context, tables [][2]string, hold func() func()) error {
+// any transaction, for the statements of the connection numbered owner, or
+// no statement's if it is 0 (see RecordLoads). hold, if set, is taken around
+// each load (see WarmSchemas); otherwise the caller keeps the rest of Igloo
+// off the catalog meanwhile (see CatalogLock).
+func (e *Engine) loadSchemas(ctx context.Context, tables [][2]string, owner uint64, hold func() func()) error {
 	if len(tables) == 0 {
 		return nil
 	}
@@ -639,6 +643,7 @@ func (e *Engine) loadSchemas(ctx context.Context, tables [][2]string, hold func(
 		wg   sync.WaitGroup
 	)
 	load := func(c *duckdb.Conn) {
+		defer e.proxy.OwnLoads(c.ID(), owner)()
 		for t := range jobs {
 			if ctx.Err() != nil {
 				continue

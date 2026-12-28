@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,21 @@ type dataVersion struct {
 	locations map[string]string
 	// recorders take the loads made while they are set (see RecordLoads).
 	recorders []*loadRecorder
+	// owners are the DuckDB connections whose loads are one connection's
+	// statements' only, and that connection (see OwnLoads).
+	owners map[uint64]uint64
+}
+
+// connHeader names the DuckDB connection that loads a table, in the request
+// that does (see extensions/iceberg's patch 0012). The catalog is not sent it.
+const connHeader = "X-Igloo-Connection"
+
+// takeConn returns the DuckDB connection r was made on, 0 if it does not
+// say, and takes it out of r.
+func takeConn(r *http.Request) uint64 {
+	conn, _ := strconv.ParseUint(r.Header.Get(connHeader), 10, 64)
+	r.Header.Del(connHeader)
+	return conn
 }
 
 // Load is a load of a table DuckDB made, which Reload makes again.
@@ -72,22 +88,29 @@ func (l Load) Table() string {
 	return strings.ReplaceAll(ns, "\x1f", ".") + "." + name
 }
 
-// loadRecorder takes the loads made while it is set, one a table.
+// loadRecorder takes the loads made for conn's statements while it is set,
+// one a table.
 type loadRecorder struct {
+	conn  uint64
 	mu    sync.Mutex
 	loads map[string]Load
 }
 
-// RecordLoads records the loads of tables DuckDB makes from now on, until
-// the func it returns, which returns them, is called. A statement prepared
-// holding the catalog lock exclusively, which no other bind runs alongside,
-// loads every table it reads, its views' included, so the loads recorded
-// then are the tables the statement reads.
-func (p *Proxy) RecordLoads() func() []Load {
+// RecordLoads records the loads of tables DuckDB makes for the statements of
+// its connection conn from now on, until the func it returns, which returns
+// them, is called. Preparing a statement loads every table it reads, its
+// views' included, whatever other connections have loaded, so the loads
+// recorded meanwhile are the tables the statement reads.
+//
+// They are all but those known to be for another connection's statements
+// (see OwnLoads): a load on a connection nothing is known of may be for
+// conn's, as those of the connections Igloo checks a statement on are. So
+// the loads may be of more tables than the statement reads, never of fewer.
+func (p *Proxy) RecordLoads(conn uint64) func() []Load {
 	if p == nil {
 		return func() []Load { return nil }
 	}
-	r := &loadRecorder{loads: map[string]Load{}}
+	r := &loadRecorder{conn: conn, loads: map[string]Load{}}
 	d := &p.data
 	d.mu.Lock()
 	d.recorders = append(d.recorders, r)
@@ -102,12 +125,38 @@ func (p *Proxy) RecordLoads() func() []Load {
 	}
 }
 
-// record gives a load to the recorders set.
-func (d *dataVersion) record(l Load) {
+// OwnLoads says that the tables DuckDB's connection conn loads are for the
+// statements of its connection owner only, conn's own if they are the same
+// and no statement's if owner is 0, until the func it returns is called.
+func (p *Proxy) OwnLoads(conn, owner uint64) (done func()) {
+	if p == nil || conn == 0 {
+		return func() {}
+	}
+	d := &p.data
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.owners == nil {
+		d.owners = map[uint64]uint64{}
+	}
+	d.owners[conn] = owner
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		delete(d.owners, conn)
+	}
+}
+
+// record gives a load DuckDB makes on its connection conn, 0 if it did not
+// say which, to the recorders set that it may be for.
+func (d *dataVersion) record(conn uint64, l Load) {
+	d.mu.Lock()
+	owner, owned := d.owners[conn]
 	recorders := slices.Clone(d.recorders)
 	d.mu.Unlock()
 	for _, r := range recorders {
+		if owned && r.conn != owner {
+			continue
+		}
 		r.mu.Lock()
 		if _, ok := r.loads[l.path]; !ok {
 			r.loads[l.path] = Load{path: l.path, rest: l.rest, header: l.header.Clone()}

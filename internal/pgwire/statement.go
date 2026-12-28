@@ -91,6 +91,10 @@ type statement struct {
 	// loadsGen is the catalog's generation as the statement was prepared
 	// and its loads recorded (see fromCache).
 	loadsGen uint64
+	// loadsPart says the statement may read more tables than its loads: it
+	// was prepared in a transaction block, where DuckDB loads no table the
+	// block has loaded before.
+	loadsPart bool
 	// tempFill is set for CREATE [OR REPLACE] TEMP TABLE ... AS, which
 	// Igloo carries out in steps for the same reason (see runTempCreate).
 	tempFill *tempCreate

@@ -9,6 +9,23 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.26] - 2026-12-28
+
+### Fixed
+
+- An answer from the result cache asks the catalog only about the tables its
+  query reads. It also asked about those that other sessions' queries, or a
+  replica that had just started, loaded while the query was prepared: a query
+  of 4 tables asked about 52 for as long as its result was kept, and took 0.2
+  to 0.6 s where 0.03 s would do.
+- A statement that a client prepares once and runs again, as many drivers do, is
+  no longer answered with a result from before a change of a table it reads.
+  Three changes went unseen: one made through another replica or engine, until a
+  statement prepared on this replica read the table; one of a table read only by
+  a row access or masking policy that was replaced after the statement was
+  prepared; and one of a table that the statement's transaction block had read
+  before preparing it, when the statement ran again after the block.
+
 ## [1.0.0-rc.25] - 2026-12-28
 
 ### Fixed

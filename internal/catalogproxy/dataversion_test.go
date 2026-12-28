@@ -125,7 +125,7 @@ func TestTablesVersion(t *testing.T) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}
-	record := p.RecordLoads()
+	record := p.RecordLoads(1)
 	send(http.MethodGet, "namespaces/sales/tables/carts", "")
 	carts := record()
 	if len(carts) != 1 {
@@ -222,4 +222,98 @@ func TestOnTablesChanged(t *testing.T) {
 		}
 		mu.Unlock()
 	}
+}
+
+// TestRecordLoads checks whose statements a load is recorded for: its own
+// connection's, and everyone's when nothing is known of the connection, so
+// that no table a statement reads is missed; and that the catalog is not told
+// the connection, nor is a load noted only once DuckDB has its answer.
+func TestRecordLoads(t *testing.T) {
+	var p *Proxy
+	var noted func() int
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := r.Header.Get(connHeader); h != "" {
+			t.Errorf("%s reached the catalog with connection %s", r.URL.Path, h)
+		}
+		if r.Header.Get("X-Iceberg-Access-Delegation") != "vended-credentials" {
+			t.Errorf("%s reached the catalog without its other headers", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"metadata-location": "s3://w/1.json"}`))
+	}))
+	t.Cleanup(catalog.Close)
+	p, err := New(Options{Catalog: catalog.URL + "/catalog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	load := func(table, conn string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, p.URL()+"/v1/w/namespaces/sales/tables/"+table, nil)
+		req.Header.Set("X-Iceberg-Access-Delegation", "vended-credentials")
+		if conn != "" {
+			req.Header.Set(connHeader, conn)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close() //nolint:errcheck
+		// Its headers are here, and its body may still be on its way.
+		if noted != nil && noted() == 0 {
+			t.Errorf("%s was answered before it was noted", table)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}
+	tables := func(loads []Load) string {
+		var out []string
+		for _, l := range loads {
+			out = append(out, strings.TrimPrefix(l.Table(), "sales."))
+		}
+		slices.Sort(out)
+		return strings.Join(out, " ")
+	}
+
+	p.OwnLoads(1, 1)
+	second := p.OwnLoads(2, 2)
+	p.OwnLoads(3, 1)
+	p.OwnLoads(4, 0)
+	one, two := p.RecordLoads(1), p.RecordLoads(2)
+	load("own1", "1")
+	load("own2", "2")
+	load("for1", "3")
+	load("nobodys", "4")
+	load("unknown", "5")
+	load("unsaid", "")
+	load("garbled", "one")
+	loads := one()
+	if got, want := tables(loads), "for1 garbled own1 unknown unsaid"; got != want {
+		t.Errorf("the first connection's loads: %s, want %s", got, want)
+	}
+	if got, want := tables(two()), "garbled own2 unknown unsaid"; got != want {
+		t.Errorf("the second connection's loads: %s, want %s", got, want)
+	}
+	// Loaded again as they were, but for the connection.
+	if err := p.Reload(t.Context(), loads); err != nil {
+		t.Error(err)
+	}
+
+	// A connection's loads are its own only until it says otherwise.
+	second()
+	one = p.RecordLoads(1)
+	load("own2", "2")
+	if got := tables(one()); got != "own2" {
+		t.Errorf("a load on a connection no longer known: %q", got)
+	}
+
+	done := p.RecordLoads(1)
+	noted = func() int {
+		p.data.mu.Lock()
+		defer p.data.mu.Unlock()
+		r := p.data.recorders[0]
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.loads)
+	}
+	load("own1", "1")
+	done()
 }

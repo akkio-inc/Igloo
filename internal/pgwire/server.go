@@ -109,10 +109,11 @@ type Engine interface {
 	// OnEmptyCache has the engine empty what purge empties whenever it
 	// empties its read cache for erasure requests.
 	OnEmptyCache(purge func())
-	// RecordLoads records the catalog's tables DuckDB loads until the func
-	// it returns is called, and ReloadTables loads such tables again, so
-	// that DataVersion goes up if any changed meanwhile.
-	RecordLoads() func() []catalogproxy.Load
+	// RecordLoads records the catalog's tables DuckDB loads for conn's
+	// statements until the func it returns is called, and ReloadTables
+	// loads such tables again, so that DataVersion goes up if any changed
+	// meanwhile.
+	RecordLoads(conn *duckdb.Conn) func() []catalogproxy.Load
 	ReloadTables(ctx context.Context, loads []catalogproxy.Load) error
 	// DistinctCounts returns the distinct counts of the catalog's tables'
 	// columns, by catalog.schema.table as DuckDB names it, lower-cased, and
@@ -3081,17 +3082,16 @@ func (s *Server) prepareHeld(ctx context.Context, sess *session, user auth.User,
 	locked()
 	// DuckDB plans it with the tables' distinct counts as last loaded.
 	s.registerDistinctCounts(ctx, sess)
-	// The catalog's tables it reads: those DuckDB loads while this holds
-	// the lock, as no other bind runs alongside (see memoStatement), or with
-	// the tables of binds alongside when it holds it shared.
-	loads := s.engine.RecordLoads()
+	// The catalog's tables it reads: those DuckDB loads for it (see
+	// memoStatement).
+	loads := s.engine.RecordLoads(sess.conn)
 	loadsGen := s.catalogGeneration()
 	// Whether it calls AI functions: DuckDB binds them as it prepares it
 	// (see aiHook).
 	sess.aiBound.Store(false)
 	defer func() {
 		if l := loads(); st != nil {
-			st.loads, st.loadsGen = l, loadsGen
+			st.loads, st.loadsGen, st.loadsPart = l, loadsGen, sess.inTx
 			st.ai = sess.aiBound.Load()
 			// DuckDB has read the tables' snapshots for the block.
 			sess.noteTx(st)

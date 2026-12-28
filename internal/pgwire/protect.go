@@ -2083,6 +2083,17 @@ func (s *Server) recheckPolicies(ctx context.Context, sess *session, user auth.U
 	if original == "" {
 		original = st.query
 	}
+	// Prepared again, it may read other tables, as those of a policy that
+	// replaced another: without them, its result would be kept through their
+	// changes.
+	loads, loadsGen := s.engine.RecordLoads(sess.conn), s.catalogGeneration()
+	bound := false
+	defer func() {
+		if l := loads(); bound {
+			st.loads, st.loadsGen, st.loadsPart = l, loadsGen, sess.inTx
+			sess.noteTx(st)
+		}
+	}()
 	text, ng, ran, err := s.policyRewrite(ctx, sess, user, st.stmtType, original, st.clientOIDs, st.indexPins)
 	if err == nil {
 		var ranWrites bool
@@ -2100,6 +2111,7 @@ func (s *Server) recheckPolicies(ctx context.Context, sess *session, user auth.U
 			if err := st.reprepare(ctx, sess.conn); err != nil {
 				return false, pgError(err)
 			}
+			bound = true
 		}
 		st.guard = ng
 		return false, nil
@@ -2107,6 +2119,7 @@ func (s *Server) recheckPolicies(ctx context.Context, sess *session, user auth.U
 	if err := st.adopt(ctx, sess.conn, text); err != nil {
 		return false, err
 	}
+	bound = true
 	st.guard, st.original = ng, ""
 	if text != original {
 		st.original = original

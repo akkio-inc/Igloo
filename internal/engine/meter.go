@@ -44,12 +44,15 @@ var profilingStatements = []string{
 type Meter struct {
 	db   *sql.DB
 	conn *sql.Conn
+	// disown ends what ConnectMetered says of the connection's loads.
+	disown func()
 	// last is the profile Last read, of the statement it measured.
 	last *duckdb.ProfilingInfo
 }
 
 // ConnectMetered opens a connection for a client session, like Connect,
-// with a Meter for it. Closing the Meter closes the connection.
+// with a Meter for it. Closing the Meter closes the connection. The tables it
+// loads are only for its own statements (see RecordLoads).
 func (e *Engine) ConnectMetered(ctx context.Context) (*duckdb.Conn, *Meter, error) {
 	conn, err := e.Connect(ctx)
 	if err != nil {
@@ -67,7 +70,7 @@ func (e *Engine) ConnectMetered(ctx context.Context) (*duckdb.Conn, *Meter, erro
 	if err != nil {
 		return nil, nil, errors.Join(err, db.Close(), conn.Close())
 	}
-	return conn, &Meter{db: db, conn: sc}, nil
+	return conn, &Meter{db: db, conn: sc, disown: e.proxy.OwnLoads(conn.ID(), conn.ID())}, nil
 }
 
 // Last returns what the connection's last statement used, if it was query
@@ -167,6 +170,7 @@ func (m *Meter) Close() error {
 	if m == nil {
 		return nil
 	}
+	defer m.disown()
 	return errors.Join(m.conn.Close(), m.db.Close())
 }
 

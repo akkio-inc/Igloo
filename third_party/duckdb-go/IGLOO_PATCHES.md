@@ -27,6 +27,12 @@ were removed; the code is otherwise unchanged except for these patches:
   each other but never alongside such DDL or a listing, which hold it
   exclusively (see `Server.catalogRunLock` in `internal/pgwire`); upstream
   has no way to run code between binding a statement and running it.
+- `igloo_connid.go` (new): `Conn.ID`, DuckDB's number for a connection.
+  DuckDB-Iceberg says which connection it loads a table on (see
+  `extensions/iceberg`'s patch 0012), and Igloo tells by it which session's
+  statement the table is for (see `Proxy.RecordLoads` in
+  `internal/catalogproxy`); upstream gives the number only of a `*sql.Conn`,
+  and Igloo holds a session's connection directly.
 - `igloo_guard.go` (new), with a `callGuard` field on `Conn` in
   `connection.go` and calls in `Conn.prepareExtractedStmt`, `Stmt.Close`,
   `Stmt.ExecContext`, `Stmt.ExecBound`, `Stmt.executeBound`
