@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -319,8 +320,9 @@ func jsonValue(v any) any {
 }
 
 // decodeParams converts bind parameters to values DuckDB can bind. oids are
-// the parameter types Igloo described to the client.
-func decodeParams(params []wire.Parameter, oids []uint32) ([]driver.NamedValue, error) {
+// the parameter types Igloo described to the client, and conn the session's
+// connection, which reads the text pgx cannot (see readParam).
+func decodeParams(ctx context.Context, conn *duckdb.Conn, params []wire.Parameter, oids []uint32) ([]driver.NamedValue, error) {
 	args := make([]driver.NamedValue, len(params))
 	for i, p := range params {
 		args[i].Ordinal = i + 1
@@ -337,6 +339,11 @@ func decodeParams(params []wire.Parameter, oids []uint32) ([]driver.NamedValue, 
 		if errors.Is(err, wire.ErrUnknownOid) && p.Format() == wire.TextFormat {
 			v, err = string(p.Value()), nil
 		}
+		if err != nil && p.Format() == wire.TextFormat {
+			if read, ok := readParam(ctx, conn, p, oid); ok {
+				v, err = read, nil
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("parameter $%d: %w", i+1, err)
 		}
@@ -352,6 +359,68 @@ func decodeParams(params []wire.Parameter, oids []uint32) ([]driver.NamedValue, 
 		}
 	}
 	return args, nil
+}
+
+// paramCasts are the types whose text DuckDB reads when pgx cannot, and
+// what reads x, a value or an array's element: NULL if DuckDB cannot
+// either. A date is read as a timestamp, since DuckDB takes whatever follows
+// a date for part of it ('2026-12-28 x'). Times, intervals and numbers are
+// only checked: they are bound as text when pgx reads them, too.
+var paramCasts = map[uint32]string{
+	pgtype.DateOID:             "TRY_CAST(x AS TIMESTAMP)::DATE",
+	pgtype.DateArrayOID:        "TRY_CAST(x AS TIMESTAMP)::DATE",
+	pgtype.TimestampOID:        "TRY_CAST(x AS TIMESTAMP)",
+	pgtype.TimestampArrayOID:   "TRY_CAST(x AS TIMESTAMP)",
+	pgtype.TimestamptzOID:      "TRY_CAST(x AS TIMESTAMPTZ)",
+	pgtype.TimestamptzArrayOID: "TRY_CAST(x AS TIMESTAMPTZ)",
+	pgtype.TimeOID:             "CASE WHEN TRY_CAST(x AS TIME) IS NOT NULL THEN x END",
+	pgtype.IntervalOID:         "CASE WHEN TRY_CAST(x AS INTERVAL) IS NOT NULL THEN x END",
+	pgtype.NumericOID:          "CASE WHEN TRY_CAST(x AS DOUBLE) IS NOT NULL THEN x END",
+}
+
+// readParam reads a text parameter that pgx refused. pgx is a client's
+// library: of a date, time, interval or number it reads only the form a
+// server prints, where PostgreSQL takes many from a client, such as
+// 2026-12-28T21:15:33Z, a date alone for a timestamp or '5 minutes'. DuckDB
+// reads them as it reads the same text in a literal, a timestamptz without
+// an offset in the session's time zone. What it cannot read raises no error
+// in DuckDB, which would end a transaction the client can still take back
+// to a savepoint.
+func readParam(ctx context.Context, conn *duckdb.Conn, p wire.Parameter, oid uint32) (any, bool) {
+	cast, ok := paramCasts[oid]
+	if !ok {
+		return nil, false
+	}
+	array := arrayOIDs[oid] != ""
+	items := []any{strings.TrimSpace(string(p.Value()))}
+	if array {
+		v, err := p.Scan(pgtype.TextArrayOID)
+		if items, ok = v.([]any); err != nil || !ok {
+			return nil, false
+		}
+	}
+	rows, err := conn.QueryContext(ctx, "SELECT ["+cast+" FOR x IN $1::VARCHAR[]]", []driver.NamedValue{{Ordinal: 1, Value: items}})
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close() //nolint:errcheck
+	dest := make([]driver.Value, 1)
+	if err := rows.Next(dest); err != nil {
+		return nil, false
+	}
+	read, ok := dest[0].([]any)
+	if !ok || len(read) != len(items) {
+		return nil, false
+	}
+	for i := range read {
+		if read[i] == nil && items[i] != nil {
+			return nil, false
+		}
+	}
+	if array {
+		return read, true
+	}
+	return read[0], true
 }
 
 // arrayOIDs maps the PostgreSQL array types Igloo binds as DuckDB lists to
@@ -438,6 +507,8 @@ func duckdbValue(v any) (any, error) {
 	switch t := v.(type) {
 	case [16]byte:
 		return duckdb.UUID(t), nil
+	case pgtype.InfinityModifier:
+		return t.String(), nil // no time.Time is infinite
 	case map[string]any, []any:
 		b, err := json.Marshal(t)
 		return string(b), err

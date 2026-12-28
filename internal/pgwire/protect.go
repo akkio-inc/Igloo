@@ -125,7 +125,11 @@ func (g *governance) snapshot(ctx context.Context) *policy.Snapshot {
 		return snap
 	}
 	now := time.Now().UnixNano()
-	defer g.checked.Store(now)
+	defer func() {
+		if ctx.Err() == nil { // else canceled, maybe before it could ask: the next statement does
+			g.checked.Store(now)
+		}
+	}()
 	v, err := g.store.Version(ctx)
 	if err != nil {
 		g.log.Warn("could not check for policy changes", "err", err)
@@ -152,7 +156,7 @@ func (g *governance) snapshot(ctx context.Context) *policy.Snapshot {
 func (g *governance) current(ctx context.Context) (*policy.Snapshot, error) {
 	snap := g.snapshot(ctx)
 	if age := time.Since(time.Unix(0, g.confirmed.Load())); g.maxStale > 0 && age >= g.maxStale {
-		return nil, staleAccess("the policies", age)
+		return nil, staleAccess(ctx, "the policies", age)
 	}
 	return snap, nil
 }

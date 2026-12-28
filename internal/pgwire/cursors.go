@@ -132,7 +132,7 @@ func (s *Server) declareCursor(ctx context.Context, sess *session, user auth.Use
 		if _, ok := sess.cursors[name]; ok {
 			return pgerror.WithCode(fmt.Errorf("cursor %q already exists", name), codes.DuplicateCursor)
 		}
-		args, err := decodeParams(params, st.params)
+		args, err := decodeParams(ctx, sess.conn, params, st.params)
 		if err != nil {
 			return pgerror.WithCode(err, codes.InvalidTextRepresentation)
 		}

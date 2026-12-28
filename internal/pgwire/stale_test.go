@@ -247,3 +247,105 @@ func TestStaleIDDomainsFailClosed(t *testing.T) {
 	}
 	domains.down.Store(false)
 }
+
+// hangingPolicies is a policy store that answers no one while hang is set:
+// whoever asks waits until its context ends. It says so on asked.
+type hangingPolicies struct {
+	policy.Store
+	hang  atomic.Bool
+	asked chan struct{}
+}
+
+func (s *hangingPolicies) Version(ctx context.Context) (int64, error) {
+	if s.hang.Load() {
+		s.asked <- struct{}{}
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	return s.Store.Version(ctx)
+}
+
+// A statement canceled as it asks for what it is checked against was
+// canceled: it used to end with SQLSTATE 58000, as if the metadata database
+// could not be reached. Nor does it count as having asked: after a server
+// had been idle for the maximum staleness, one such statement had every
+// session's refused until the next refresh, with the database up.
+func TestCanceledWhileChecked(t *testing.T) {
+	t.Parallel()
+	var users *flakyUsers
+	var grants *flakyGrants
+	policies := &flakyPolicies{Store: policy.NewMemoryStore()}
+	domains := &flakyIDDomains{Store: iddomain.NewMemoryStore()}
+	ts := startServer(t, func(o *Options) {
+		users = &flakyUsers{testStore: o.Users.(*testStore)}
+		grants = &flakyGrants{GrantStore: auth.NewMemoryGrants(o.Users)}
+		o.Users, o.Grants, o.Policies, o.IDDomains = users, grants, policies, domains
+		o.RoleRefresh = time.Hour
+		o.AccessMaxStaleness = 2 * time.Hour
+	})
+	s := ts.srv
+	long := time.Now().Add(-3 * time.Hour)
+	s.gov.checked.Store(long.UnixNano())
+	s.gov.confirmed.Store(long.UnixNano())
+	s.members.mu.Lock()
+	s.members.checked, s.members.confirmed = long, long
+	s.members.mu.Unlock()
+	user := auth.User{Name: "igloo", Role: auth.RoleAdmin}
+	sess := &session{user: user, checked: long, privs: privilegeSnapshot{privs: &auth.Privileges{}, loaded: long}}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, c := range map[string]struct {
+		down *atomic.Bool
+		ask  func(context.Context) error
+	}{
+		"user":       {&users.down, func(ctx context.Context) error { _, err := s.refreshUser(ctx, sess); return err }},
+		"grants":     {&grants.down, func(ctx context.Context) error { _, err := s.privileges(ctx, sess, user); return err }},
+		"policies":   {&policies.down, func(ctx context.Context) error { _, err := s.gov.current(ctx); return err }},
+		"ID domains": {&domains.down, s.membersCurrent},
+	} {
+		c.down.Store(true)
+		if err := c.ask(canceled); pgerror.GetCode(pgError(err)) != codes.QueryCanceled {
+			t.Errorf("%s, asked for by a canceled statement: %v", name, err)
+		}
+		c.down.Store(false)
+		if err := c.ask(context.Background()); err != nil {
+			t.Errorf("%s, asked for by the next statement: %v", name, err)
+		}
+	}
+}
+
+func TestCancelRequestWhileChecked(t *testing.T) {
+	t.Parallel()
+	policies := &hangingPolicies{Store: policy.NewMemoryStore(), asked: make(chan struct{}, 100)}
+	ts := startServer(t, func(o *Options) {
+		o.Policies = policies
+		o.RoleRefresh = staleRefresh
+		o.AccessMaxStaleness = staleRefresh
+	})
+	ctx := context.Background()
+	conn := ts.admin(t, pgx.QueryExecModeCacheStatement)
+	if _, err := conn.Prepare(ctx, "one", "SELECT 1"); err != nil {
+		t.Fatal(err)
+	}
+	policies.hang.Store(true)
+	time.Sleep(2 * staleRefresh)
+	done := make(chan error, 1)
+	go func() { done <- conn.PgConn().ExecPrepared(ctx, "one", nil, nil, nil).Read().Err }()
+	<-policies.asked
+	if err := conn.PgConn().CancelRequest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if pgCode(err) != "57014" {
+			t.Errorf("%v; want it canceled", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the canceled statement does not end")
+	}
+	policies.hang.Store(false)
+	if err := conn.PgConn().ExecPrepared(ctx, "one", nil, nil, nil).Read().Err; err != nil {
+		t.Errorf("the next statement: %v", err)
+	}
+}

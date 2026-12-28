@@ -9,6 +9,21 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.28] - 2026-12-28
+
+### Fixed
+
+- A parameter sent as text may be a date, time, interval or number in any form
+  that works as a literal, as PostgreSQL's may. Igloo took only the form a server
+  prints and refused `2026-12-28T21:15:33Z`, a date alone for a timestamp, a
+  `TIMESTAMPTZ` without an offset (now in the session's time zone), `21:15`,
+  `5 minutes`, `1e3` and `infinity`, and any list with a `NULL` in it.
+- A statement canceled while Igloo reads its user, grants or policies again ends
+  as canceled (SQLSTATE `57014`), not with `cannot check this statement`
+  (`58000`). It also counted as having read them: on a server idle for longer
+  than `IGLOO_ACCESS_MAX_STALENESS`, one canceled statement had those of every
+  session refused until the next refresh, up to 30 seconds later.
+
 ## [1.0.0-rc.27] - 2026-12-28
 
 ### Fixed

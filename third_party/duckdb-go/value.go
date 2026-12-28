@@ -89,6 +89,9 @@ func getValue(v mapping.Value) (any, error) {
 }
 
 func createValue(lt mapping.LogicalType, val any) (mapping.Value, error) {
+	if val == nil {
+		return mapping.CreateNullValue(), nil // Igloo: a NULL inside a list, struct or map
+	}
 	t := mapping.GetTypeId(lt)
 	if isPrimitiveType(t) {
 		return createPrimitiveValue(t, val)
@@ -436,7 +439,11 @@ func inferSliceLogicalTypeAndValue[T any](val T, array bool, length int) (mappin
 		logicalTypes = append(logicalTypes, et)
 
 		if et.Ptr != nil {
-			if elemLogicalType.Ptr == nil {
+			// Igloo: NULL goes with elements of any type.
+			if elemLogicalType.Ptr != nil && mapping.GetTypeId(et) == TYPE_SQLNULL {
+				continue
+			}
+			if elemLogicalType.Ptr == nil || mapping.GetTypeId(elemLogicalType) == TYPE_SQLNULL {
 				elemLogicalType = et
 				expectedIndex = i
 				expectedTypeStr = logicalTypeString(et)

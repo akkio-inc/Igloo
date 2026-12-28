@@ -260,7 +260,7 @@ func (s *Server) privileges(ctx context.Context, sess *session, user auth.User) 
 		if snap.privs != nil {
 			s.log.Warn("could not refresh grants", "user", user.Name, "err", err)
 			if age := time.Since(snap.loaded); age >= s.maxStale {
-				return nil, staleAccess("the session's grants", age)
+				return nil, staleAccess(ctx, "the session's grants", age)
 			}
 			return snap.privs, nil
 		}
