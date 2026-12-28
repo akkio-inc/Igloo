@@ -9,6 +9,12 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- A query canceled at the moment DuckDB starts it stops. It ran on unseen, on a
+  core or more, and until it was done its session could not close, nor the
+  server finish shutting down.
+
 ## [1.0.0-rc.26] - 2026-12-28
 
 ### Fixed

@@ -103,6 +103,10 @@ were removed; the code is otherwise unchanged except for these patches:
   `duckdb_execute_pending`, which then only fetches the result. On its own
   that call asks for a task again and again without a pause, a core for
   every statement waiting on DuckDB's workers.
+  `endCanceled`, called just before it, takes the place of upstream's return
+  when the context is canceled by then: DuckDB's threads already have the
+  statement, and that return left them to run it with nothing to interrupt
+  it, and the connection's close to wait for it.
 - `igloo_chunk.go` (new): `DataChunk.ChunkColumn`, for a table function's
   `FillChunk` to write a column at a time: the vector's memory, for values
   of a fixed size copied in bulk, NULLs set in the validity mask, strings of
