@@ -400,7 +400,21 @@ class WorkerSampler(threading.Thread):
 # --- Running ----------------------------------------------------------------
 
 
-def dashboard_user(uid: int, args, conns: list, rec: Recorder, until: float, seed: int):
+def reopened(conn, cls: str, connect, until: float):
+    """conn, or a new connection of class cls once its server went away,
+    tried again every second. Statements on a closed connection fail at once:
+    a session without think time recorded so many that it took 7 GB of memory
+    a minute. If the window ends first, the closed connection comes back."""
+    while conn.closed and (left := until - time.time()) > 0:
+        try:
+            # Logins under load have taken 43 s.
+            return connect(cls, min(left, 60))
+        except Exception:  # not back yet
+            time.sleep(min(1, max(until - time.time(), 0)))
+    return conn
+
+
+def dashboard_user(uid: int, args, conns: list, connect, rec: Recorder, until: float, seed: int):
     """One BI user, on its own connections (opened before the window
     starts): opens dashboards with think time between, each dashboard's
     tiles at once."""
@@ -415,6 +429,9 @@ def dashboard_user(uid: int, args, conns: list, rec: Recorder, until: float, see
             # The tiles run at once, a connection each, tile_concurrency at
             # a time.
             for k in range(0, len(tiles), len(conns)):
+                conns[:] = [reopened(c, "dashboard", connect, until) for c in conns]
+                if any(c.closed for c in conns):
+                    return
                 batch = tiles[k:k + len(conns)]
                 threads = []
                 for conn, (tile, sql) in zip(conns, batch):
@@ -453,6 +470,9 @@ def heavy_session(k: int, args, connect, rec: Recorder, until: float):
         while time.time() < until:
             name = names[i % len(names)]
             i += 1
+            conn = reopened(conn, "heavy", connect, until)
+            if conn.closed:
+                return
             text = f"/* mixed {args.run_id} heavy {name} */ " + HEAVY[name].format(s=args.schema)
             run_one(conn, text, rec, "heavy", name)
     finally:
@@ -465,6 +485,9 @@ def probe_session(name: str, args, connect, rec: Recorder, until: float):
     conn = connect("probe")
     try:
         while time.time() < until:
+            conn = reopened(conn, "probe", connect, until)
+            if conn.closed:
+                return
             start = time.time()
             text = f"/* mixed {args.run_id} probe {name} */ " + PROBES[name].format(s=args.schema)
             run_one(conn, text, rec, "probe", name)
@@ -484,6 +507,9 @@ def listing_session(k: int, args, connect, rec: Recorder, until: float):
         while time.time() < until:
             name = names[i % len(names)]
             i += 1
+            conn = reopened(conn, "listing", connect, until)
+            if conn.closed:
+                return
             text = f"/* mixed {args.run_id} listing {name} */ " + LISTINGS[name].format(s=args.schema, schema=schema)
             run_one(conn, text, rec, "listing", name)
             time.sleep(1)
@@ -540,6 +566,9 @@ class ELT:
                     return
                 at, job = nxt
                 time.sleep(max(at - time.time(), 0))
+                conn = reopened(conn, "elt", self.connect, self.until)
+                if conn.closed:
+                    return
                 batch = self.begin(job)
                 if batch is None:
                     continue
@@ -571,7 +600,7 @@ def run(args, connect, sampler: WorkerSampler | None = None) -> dict:
     start = time.time()
     t0, until = start + args.warmup, start + args.warmup + args.duration
     k = args.tile_concurrency
-    threads = [threading.Thread(target=dashboard_user, args=(u, args, conns[u * k:(u + 1) * k], rec, until, args.seed), daemon=True)
+    threads = [threading.Thread(target=dashboard_user, args=(u, args, conns[u * k:(u + 1) * k], connect, rec, until, args.seed), daemon=True)
                for u in range(args.dashboard_users)]
     elt = ELT(args, connect, rec, until, first_batch) if args.elt_streams else None
     if elt:
@@ -765,8 +794,8 @@ def main(argv=None) -> None:
                 print(f"{time.time() - t:7.1f}s  {sql[:100]}", flush=True)
         return
 
-    def connect(cls: str):
-        conn = psycopg.connect(dsn, autocommit=True)
+    def connect(cls: str, timeout: float | None = None):
+        conn = psycopg.connect(dsn, autocommit=True, connect_timeout=timeout and math.ceil(timeout))
         with conn.cursor() as cur:
             cur.execute(f"SET query_tag = 'mixed:{args.run_id}:{cls}'")
             if args.result_cache == "off" or cls in ("heavy", "probe"):
