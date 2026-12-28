@@ -233,6 +233,20 @@ compact large tables within `IGLOO_MAINTENANCE_MEMORY`:
   clustered or erased from. `createIterator` releases the batches it skips,
   those left with no rows, as upstream does too, so that a rewrite's budget
   does not count them. `internal/filerewrite/batches_test.go` checks both.
+- `table/arrow_scanner.go`, `createIterator`: a read whose context is done ends
+  with the context's error, as upstream's does. Its readers stop between files
+  without one, and the iterator, if busy then, could end as at the last row, so
+  a rewrite stopped partway returned the files written until then as if they held
+  every row. `internal/filerewrite/batches_test.go` checks it.
+
+- `io/gocloud/blob.go`, `CreateContext` (new): `Create` under a context of the
+  file's own, as upstream's `Create` now takes one. Closing a file saves it, and
+  ending its context first is the only way not to, which Delta Sharing's copies of
+  data files need when they fail partway (`internal/sharing/materialize.go`).
+- `io/gocloud/s3.go`, `abortPastCancel`: the request that aborts a multipart
+  upload is sent though the upload's context is done. The SDK sends it by that
+  context unless `FailTimeout` is set, which gocloud does not do, so the parts of
+  every write given up stayed in the bucket.
 
 - `internal/avro_schemas.go`, `manifest.go`, `data_file_codec.go` and
   `literals.go` use the declared precision and scale for every decimal

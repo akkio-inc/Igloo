@@ -2,10 +2,12 @@ package filerewrite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -152,6 +154,45 @@ func TestDeletesPastAFilesFirstBatch(t *testing.T) {
 		})
 		check(t, out, lay, odd, err)
 	})
+}
+
+// TestAStoppedRewriteFails stops rewrites while the first of their files is
+// written, as one over its memory is. The reader gave up between files and
+// ended as at the last row, so that some rewrites returned what they had
+// written until then as if it were every row.
+func TestAStoppedRewriteFails(t *testing.T) {
+	cat := clonetest.New(t.TempDir())
+	tbl, err := cat.Create(table.Identifier{"test", "events"}, clonetest.Schema, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for f := range int64(4) {
+		tbl = clonetest.Append(t, tbl, 2*f, 2*f+1)
+	}
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	if err != nil || len(tasks) != 4 {
+		t.Fatalf("%d files, %v", len(tasks), err)
+	}
+	// Which it does is up to the scheduler: about one in fifteen did.
+	const tries = 300
+	short := 0
+	for range tries {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		_, _, err := Rewrite(ctx, tbl, iceio.LocalFS{}, tasks, 64<<20, func(rec arrow.RecordBatch) (arrow.RecordBatch, error) {
+			cancel(ErrOverBudget)
+			time.Sleep(time.Millisecond)
+			return rec, nil
+		})
+		cancel(nil)
+		if err == nil {
+			short++
+		} else if !errors.Is(err, ErrOverBudget) {
+			t.Fatal(err)
+		}
+	}
+	if short > 0 {
+		t.Errorf("%d of %d stopped rewrites said they were done", short, tries)
+	}
 }
 
 // fileIDs are the ids a data file of clonetest.Schema holds, whatever is

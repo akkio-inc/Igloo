@@ -772,6 +772,11 @@ func createIterator(ctx context.Context, numWorkers uint, records <-chan enumera
 				return
 			case enum, ok := <-sequenced:
 				if !ok {
+					// The readers also stop once ctx is done, with rows left.
+					if err := context.Cause(ctx); err != nil {
+						yield(nil, err)
+					}
+
 					return
 				}
 
