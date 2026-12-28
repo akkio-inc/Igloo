@@ -22,6 +22,10 @@ The release workflow publishes the section whose heading matches the tag
   cannot tell for files written by earlier releases: a filter on a `REAL` or
   `DOUBLE` column opens each of them, and one such as `d > 50` can read the
   column whole, until compaction rewrites them.
+- Tables with a column named `file_row_number` get local copies of their hot
+  files too. DuckDB calls a row's place in its file by that name, and a copy took
+  the table's column for it, so each try failed with "rows came out of the file's
+  order" and queries kept reading Parquet. Their answers were right.
 
 ## [1.0.0-rc.24] - 2026-12-28
 

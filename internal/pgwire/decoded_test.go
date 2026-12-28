@@ -123,21 +123,23 @@ func TestDecodedCopiesAnswerAsParquetDoes(t *testing.T) {
 
 	mustExec(t, plain, "CREATE TABLE lake.public.visits (id BIGINT, small INTEGER, day DATE, seen TIMESTAMPTZ, moment TIMESTAMP, "+
 		"price DECIMAL(18,4), score DOUBLE, ratio REAL, ok BOOLEAN, code VARCHAR, note VARCHAR, raw BLOB, person UUID, "+
-		"tags VARCHAR[], place STRUCT(city VARCHAR, zip INTEGER))")
+		"tags VARCHAR[], place STRUCT(city VARCHAR, zip INTEGER), "+
+		// What DuckDB calls a row's place in its file, which is what a copy keeps the rows by.
+		"file_row_number BIGINT)")
 	insert := func(from, to int) string {
 		return fmt.Sprintf("INSERT INTO lake.public.visits SELECT i, (i %% 1000)::INTEGER, DATE '2026-01-01' + (i // 5000)::INTEGER, "+
 			"TIMESTAMPTZ '2026-01-01 00:00:00+00' + INTERVAL (i) SECOND, TIMESTAMP '2026-01-01' + INTERVAL (i) MINUTE, "+
 			"(i * 1.2345)::DECIMAL(18,4), CASE WHEN i %% 97 = 0 THEN 'nan'::DOUBLE WHEN i %% 89 = 0 THEN NULL ELSE i / 7.0 END, (i / 3.0)::REAL, "+
 			"CASE WHEN i %% 11 = 0 THEN NULL ELSE i %% 2 = 0 END, CASE WHEN i %% 13 = 0 THEN NULL ELSE 'c' || (i %% 20) END, "+
 			"repeat('é' || i, (i %% 5)::INTEGER), encode('b' || i), md5(i::VARCHAR)::UUID, ['t' || (i %% 3), NULL], "+
-			"{'city': 'town ' || (i %% 9), 'zip': (i %% 700)::INTEGER} FROM range(%d, %d) r(i)", from, to)
+			"{'city': 'town ' || (i %% 9), 'zip': (i %% 700)::INTEGER}, -i FROM range(%d, %d) r(i)", from, to)
 	}
 	mustExec(t, plain, insert(0, 260000))
 	mustExec(t, plain, insert(260000, 300000))
 	queries := []string{
 		"SELECT count(*) FROM lake.public.visits",
-		"SELECT count(*), count(ok), count(code), sum(small), min(day), max(seen), sum(price), count(DISTINCT code), bit_xor(hash(id, small, day, seen, moment, price, score, ratio, ok, code, note, raw, person)) FROM lake.public.visits",
-		"SELECT id, small, day, seen, moment, price, score, ratio, ok, code, note, raw, person FROM lake.public.visits WHERE id BETWEEN 122870 AND 122890 ORDER BY id",
+		"SELECT count(*), count(ok), count(code), sum(small), min(day), max(seen), sum(price), count(DISTINCT code), bit_xor(hash(id, small, day, seen, moment, price, score, ratio, ok, code, note, raw, person, file_row_number)) FROM lake.public.visits",
+		"SELECT id, small, day, seen, moment, price, score, ratio, ok, code, note, raw, person, file_row_number FROM lake.public.visits WHERE id BETWEEN 122870 AND 122890 ORDER BY id",
 		"SELECT id, tags, place FROM lake.public.visits WHERE id % 50000 = 3 ORDER BY id",
 		"SELECT place.city, count(*) FROM lake.public.visits GROUP BY 1 ORDER BY 1",
 		"SELECT count(*) FROM (SELECT id FROM lake.public.visits LIMIT 5000)",
