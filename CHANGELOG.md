@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.24] - 2026-12-28
+
 ### Fixed
 
 - Repeated queries of a client that runs `SET` between them, as one that tags
