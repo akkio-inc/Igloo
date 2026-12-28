@@ -9,6 +9,20 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- Filters on `REAL` and `DOUBLE` columns find the rows that hold `NaN`, which
+  sorts above every other number: `d > 50` and `d = 'nan'` left them out when
+  Igloo skipped a file, or a part of one, by its greatest value, which does not
+  count `NaN`. Joins, `ORDER BY ... LIMIT` and `HAVING` could lose them the same
+  way. A filter could lose ordinary rows too: a table that workers wrote was
+  read by the least and greatest value of the parts of its files without `NaN`,
+  so `d < 1` did not find a 0 that lay in the same part as a `NaN`.
+- Igloo now records which files hold no `NaN`, and skips those as before. It
+  cannot tell for files written by earlier releases: a filter on a `REAL` or
+  `DOUBLE` column opens each of them, and one such as `d > 50` can read the
+  column whole, until compaction rewrites them.
+
 ## [1.0.0-rc.24] - 2026-12-28
 
 ### Fixed

@@ -147,6 +147,8 @@ type viewDef struct {
 	// Deletes are the delete files of those of Files that have any, which
 	// the worker applies.
 	Deletes []fileDeletes `json:"deletes,omitempty"`
+	// NaN says one of the files may hold NaN (see File.NaN).
+	NaN bool `json:"nan,omitempty"`
 	// Prefetch, for a view of a catalog table's or an exchange's files when
 	// the coordinator has prefetching on (Options.Prefetch), is what a
 	// worker's prefetcher needs to read them ahead of DuckDB
@@ -190,6 +192,11 @@ func deletesOf(files []File) []fileDeletes {
 		}
 	}
 	return out
+}
+
+// anyNaN reports whether one of files may hold NaN, for a view over them.
+func anyNaN(files []File) bool {
+	return slices.ContainsFunc(files, func(f File) bool { return f.NaN })
 }
 
 // taskResult heads a task's response.

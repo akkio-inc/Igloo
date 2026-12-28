@@ -50,6 +50,9 @@ type File struct {
 	// Buckets are its bucket of each of its table's Buckets, -1 for the
 	// rows whose column is NULL.
 	Buckets []int `json:"-"`
+	// NaN says that a float or double column of the file, or a field of a
+	// struct, may hold NaN: its manifest entry does not count none.
+	NaN bool `json:"-"`
 }
 
 // Deletes are the delete files that apply to a data file, as the scan's
@@ -409,6 +412,7 @@ func (s *Iceberg) Files(ctx context.Context, t *Table) ([]File, error) {
 	files = make([]File, 0, len(tasks))
 	bucketed := len(t.Buckets) > 0
 	bounding := newBounder(t.Columns)
+	floats := floatFields(h.tbl.Schema().Fields())
 	for _, task := range tasks {
 		bounding.add(task.File.LowerBoundValues(), task.File.UpperBoundValues(), task.File.Count())
 		bounding.size(task.File.ColumnSizes())
@@ -416,6 +420,8 @@ func (s *Iceberg) Files(ctx context.Context, t *Table) ([]File, error) {
 			return nil, unsupported("%s has %s files", t, f)
 		}
 		f := File{Path: task.File.FilePath(), Size: task.File.FileSizeBytes(), Rows: task.File.Count()}
+		nans := task.File.NaNValueCounts()
+		f.NaN = slices.ContainsFunc(floats, func(id int) bool { n, ok := nans[id]; return !ok || n > 0 })
 		if bucketed {
 			// A file whose bucket cannot be told leaves every file without
 			// one: a stage reading the table by bucket then fails, and the
@@ -508,6 +514,20 @@ type fileStats struct {
 
 func (f fileStats) set(t *Table) {
 	t.Bounds, t.ColumnBytes, t.TopRows, t.latestRows = f.bounds, f.sizes, f.top, f.latest
+}
+
+// floatFields are the IDs of the float and double fields among fields and
+// those of their structs: DuckDB takes no filter into a list or map.
+func floatFields(fields []iceberg.NestedField) (ids []int) {
+	for _, f := range fields {
+		switch t := f.Type.(type) {
+		case iceberg.Float32Type, iceberg.Float64Type:
+			ids = append(ids, f.ID)
+		case *iceberg.StructType:
+			ids = append(ids, floatFields(t.FieldList)...)
+		}
+	}
+	return ids
 }
 
 // bounder gathers the bounds of a table's columns of integer types, dates

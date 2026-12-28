@@ -261,6 +261,15 @@ compact large tables within `IGLOO_MAINTENANCE_MEMORY`:
   if either reader constructor fails. `table/internal/parquet_files_test.go`
   counts closes for malformed footers and invalid Arrow schemas.
 
+- `table/internal/parquet_files.go` and `utils.go` record the NaN counts that
+  let a scan skip a file for a filter NaN passes, such as `d > 50`; without
+  one, Igloo's scans take the file to hold NaN. `ParquetFileWriter` counts
+  them for float and double columns and fields of structs. For a file DuckDB
+  wrote, `DataFileStatsFromMeta` gives 0 where every row group has a min and
+  max, which DuckDB leaves out of a row group with a NaN. A column with values
+  in a row group without a min and max gets no bounds: they came from the
+  other row groups alone. `table/internal/parquet_files_test.go` checks both.
+
 Drop this copy and the `replace` directive once an iceberg-go release reads
 DuckDB-written tables, lets callers choose these Parquet writer defaults,
 no longer needs an MPL-licensed dependency and can rewrite manifests.

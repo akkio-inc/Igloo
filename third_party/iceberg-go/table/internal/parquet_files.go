@@ -360,6 +360,11 @@ type ParquetFileWriter struct {
 	sampleRows  int64
 	pending     []arrow.RecordBatch
 	pendingRows int64
+
+	// nans counts the NaN written to each float and double column, and field
+	// of a struct, by field ID. The Parquet footer does not say: its min and
+	// max leave NaN out. (Patched in Igloo's copy; see IGLOO_PATCHES.md.)
+	nans map[int]int64
 }
 
 // NewFileWriter creates a ParquetFileWriter that writes batches to a single
@@ -398,6 +403,7 @@ func (p parquetFormat) NewFileWriter(ctx context.Context, fs iceio.WriteFileIO,
 	}
 
 	return &ParquetFileWriter{
+		nans:        map[int]int64{},
 		counter:     counter,
 		fileCloser:  fw,
 		format:      p,
@@ -413,6 +419,9 @@ func (p parquetFormat) NewFileWriter(ctx context.Context, fs iceio.WriteFileIO,
 
 // Write appends a record batch to the Parquet file.
 func (w *ParquetFileWriter) Write(batch arrow.RecordBatch) error {
+	for i, col := range batch.Columns() {
+		w.countNaN(batch.ColumnName(i), col)
+	}
 	if w.pqWriter != nil {
 		return w.pqWriter.WriteBuffered(batch)
 	}
@@ -424,6 +433,30 @@ func (w *ParquetFileWriter) Write(batch arrow.RecordBatch) error {
 	}
 
 	return w.open()
+}
+
+// countNaN adds the NaN of the column at path, or of its fields, to w.nans.
+func (w *ParquetFileWriter) countNaN(path string, col arrow.Array) {
+	switch col := col.(type) {
+	case *array.Float32:
+		w.nans[w.colMapping[path]] += nansOf(col, col.Values())
+	case *array.Float64:
+		w.nans[w.colMapping[path]] += nansOf(col, col.Values())
+	case *array.Struct:
+		for i, f := range col.DataType().(*arrow.StructType).Fields() {
+			w.countNaN(path+"."+f.Name, col.Field(i))
+		}
+	}
+}
+
+func nansOf[T float32 | float64](col arrow.Array, vals []T) (n int64) {
+	for i, v := range vals {
+		if v != v && col.IsValid(i) {
+			n++
+		}
+	}
+
+	return n
 }
 
 // open creates the Parquet writer, turning dictionary encoding off for the
@@ -559,6 +592,11 @@ func (w *ParquetFileWriter) Close() (_ iceberg.DataFile, err error) {
 
 	stats := w.format.DataFileStatsFromMeta(filemeta, w.info.StatsCols, w.colMapping, VariantFieldIDsFromSchema(w.info.FileSchema))
 	stats.EqualityFieldIDs = w.info.EqualityFieldIDs
+	for id, n := range w.nans {
+		if _, ok := stats.ValueCounts[id]; ok { // a column whose metrics are kept
+			stats.NanValueCounts[id] = n
+		}
+	}
 
 	return stats.ToDataFile(DataFileOpts{
 		Schema:          w.info.FileSchema,
@@ -736,6 +774,7 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		nanValueCounts  = make(map[int]int64)
 		invalidateCol   = make(map[int]struct{})
 		colAggs         = make(map[int]StatsAgg)
+		unbounded       = make(map[int]struct{})
 	)
 
 	for rg := range pqmeta.NumRowGroups() {
@@ -811,6 +850,10 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 				nullValueCounts[fieldID] += stats.NullCount()
 			}
 
+			if !stats.HasMinMax() && (!stats.HasNullCount() || stats.NullCount() < colChunk.NumValues()) {
+				unbounded[fieldID] = struct{}{}
+			}
+
 			if statsCol.Mode.Typ == MetricModeCounts || !stats.HasMinMax() {
 				continue
 			}
@@ -863,6 +906,21 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 		return ok
 	})
+	// Other writers leave NaN out of a min and max and do not say so; DuckDB's
+	// writes neither, so a column with both everywhere holds none.
+	if strings.HasPrefix(pqmeta.GetCreatedBy(), "DuckDB") {
+		for fieldID := range valueCounts {
+			switch statsCols[fieldID].IcebergTyp.(type) {
+			case iceberg.Float32Type, iceberg.Float64Type:
+			default:
+				continue
+			}
+			_, invalid := invalidateCol[fieldID]
+			if _, ok := unbounded[fieldID]; !ok && !invalid {
+				nanValueCounts[fieldID] = 0
+			}
+		}
+	}
 
 	return &DataFileStatistics{
 		RecordCount:     pqmeta.GetNumRows(),
@@ -872,6 +930,7 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		NanValueCounts:  nanValueCounts,
 		SplitOffsets:    splitOffsets,
 		ColAggs:         colAggs,
+		Unbounded:       unbounded,
 	}
 }
 

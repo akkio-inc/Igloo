@@ -206,6 +206,12 @@ type DataFileStatistics struct {
 	ColAggs          map[int]StatsAgg
 	SplitOffsets     []int64
 	EqualityFieldIDs []int
+	// Unbounded are the columns with values in a row group that has no min
+	// and max for them, as DuckDB writes one with a NaN. ColAggs then holds
+	// the other row groups', which are not the file's: with them as its
+	// bounds, scans skipped files with rows that match. Igloo's addition;
+	// see IGLOO_PATCHES.md.
+	Unbounded map[int]struct{}
 }
 
 func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *iceberg.Schema) any {
@@ -311,6 +317,9 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 	upperBounds := make(map[int][]byte)
 
 	for fieldID, agg := range d.ColAggs {
+		if _, ok := d.Unbounded[fieldID]; ok {
+			continue
+		}
 		min := must(agg.MinAsBytes())
 		max := must(agg.MaxAsBytes())
 		if len(min) > 0 {

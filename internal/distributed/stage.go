@@ -660,7 +660,7 @@ func (e *execution) stage(ctx context.Context, s *Stage) error {
 			case in.Table != nil && !in.Split:
 				def := viewDef{Name: in.View, Columns: in.Table.Columns, Rows: rowCount(e.files[in.Table.key()])}
 				def.Files, def.Deletes = paths(e.files[in.Table.key()]), deletesOf(e.files[in.Table.key()])
-				def.Prefetch = prefetchOf(used, in.View, e.files[in.Table.key()])
+				def.NaN, def.Prefetch = anyNaN(e.files[in.Table.key()]), prefetchOf(used, in.View, e.files[in.Table.key()])
 				whole[in.View] = def
 				for _, f := range e.files[in.Table.key()] {
 					wholeBytes += f.Size
@@ -731,7 +731,7 @@ func (e *execution) stage(ctx context.Context, s *Stage) error {
 					bytes += f.Size
 				}
 				task.Views = append(task.Views, viewDef{Name: in.View, Columns: in.Table.Columns, Files: paths(share), Rows: rowCount(share),
-					Deletes: deletesOf(share), Prefetch: prefetchOf(used, in.View, share)})
+					Deletes: deletesOf(share), NaN: anyNaN(share), Prefetch: prefetchOf(used, in.View, share)})
 			case in.Table != nil && in.Bucketed:
 				var share []File
 				for _, b := range pieceOf(buckets[i], p) {
@@ -741,7 +741,7 @@ func (e *execution) stage(ctx context.Context, s *Stage) error {
 					bytes += f.Size
 				}
 				task.Views = append(task.Views, viewDef{Name: in.View, Columns: in.Table.Columns, Files: paths(share), Rows: rowCount(share),
-					Deletes: deletesOf(share), Prefetch: prefetchOf(used, in.View, share)})
+					Deletes: deletesOf(share), NaN: anyNaN(share), Prefetch: prefetchOf(used, in.View, share)})
 			case in.Exchange != nil && in.Partitioned:
 				x := e.exchanges[in.Exchange.ID]
 				x.mu.Lock()

@@ -34,6 +34,10 @@ func TestMergeOrdered(t *testing.T) {
 			[]string{"SET default_order = 'desc'", "SET default_null_order = 'nulls_first_on_asc_last_on_desc'"}, true},
 		{`SELECT day, bvalue, sum(CAST(amount AS DECIMAL(18, 2))) AS d, min(amount) AS least FROM behaviors GROUP BY 1, 2 ORDER BY d DESC, least, day, bvalue`, nil, true},
 		{`SELECT person, day, bvalue FROM behaviors4 QUALIFY row_number() OVER (PARTITION BY person ORDER BY day DESC, bvalue) = 1 ORDER BY person DESC`, nil, true},
+		// The coordinator applies a HAVING with a subquery to the merged file,
+		// whose max leaves out the NaN it keeps.
+		{`SELECT bvalue, count(DISTINCT person) AS people FROM behaviors GROUP BY 1
+			HAVING max(CASE WHEN length(bvalue) > 10 THEN 'nan'::DOUBLE ELSE 1 END) > 50 AND count(*) > (SELECT min(length(bvalue)) - 100 FROM behaviors) ORDER BY 1`, nil, true},
 		// The coordinator sorts.
 		{`SELECT bvalue, count(*) AS n FROM behaviors GROUP BY 1 ORDER BY n * 2 DESC, bvalue`, nil, false},
 		{`SELECT bvalue, count(*) AS n FROM behaviors GROUP BY 1 ORDER BY n DESC, bvalue`, []string{"SET preserve_insertion_order = false"}, false},

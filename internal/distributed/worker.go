@@ -1836,6 +1836,11 @@ func (w *Worker) viewStatement(v viewDef, deleted string) (string, error) {
 		if rows > 0 {
 			options += ", explicit_cardinality = " + strconv.FormatInt(rows, 10)
 		}
+		if v.NaN {
+			// A row group's max leaves NaN out, and DuckDB otherwise skips one
+			// for d > 50 by it, though NaN is greater than any number.
+			options += ", can_have_nan = true"
+		}
 		if !v.ByName {
 			options = "schema = MAP {" + strings.Join(schema, ", ") + "}, " + options
 		}
