@@ -111,7 +111,7 @@ mkdir -p "$obj"
 src="$here/src"
 croaring="$root/third_party/croaring"
 gcc -std=c11 -O3 -fPIC -fvisibility=hidden -I"$croaring" -c "$croaring/roaring.c" -o "$obj/roaring.o"
-units=(rb_extension rb_aggregate rb_scalar rb_memory rb_rewrite rb_stats rb_fold rb_strings rb_divide rb_flatten rb_filecache rb_json)
+units=(rb_extension rb_aggregate rb_scalar rb_memory rb_rewrite rb_stats rb_fold rb_strings rb_divide rb_flatten rb_filecache rb_decoded rb_json)
 
 # Each unit's compile peaks at 0.8 GB: 1 GiB each.
 # shellcheck source=extensions/jobs.sh

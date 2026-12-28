@@ -235,11 +235,12 @@ disk, so that queries after a restart read them from there; see
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `IGLOO_CACHE_SIZE` | automatic | Largest size of the cache, e.g. `50GB` or `40GiB`, in place of the automatic 100 GiB; unless `IGLOO_CACHE_DEDICATED`, the cache never takes more than half of the disk space other files leave free, whatever it says. `0` turns the cache off. |
+| `IGLOO_CACHE_SIZE` | automatic | Largest size of the cache, e.g. `50GB` or `40GiB`, in place of the automatic 100 GiB; unless `IGLOO_CACHE_DEDICATED`, the cache never takes more than half of the disk space other files leave free, whatever it says. `0` turns the cache off, and the next start deletes what it held. |
 | `IGLOO_CACHE_DEDICATED` | `false` | The cache has its volume to itself, as the Helm chart's ephemeral volume or claim: it fills to `IGLOO_CACHE_SIZE` (or 100 GiB), keeping 5% of the volume free, rather than half of the free space. |
 | `IGLOO_CACHE_DIR` | `/var/lib/igloo/cache` in the image | Where the cache lives. Mount a volume here to keep it across restarts. |
 | `IGLOO_CACHE_EPHEMERAL` | `false` | The cache's volume goes with the pod or machine, as a Kubernetes `emptyDir` or ephemeral volume does (the Helm chart sets it): [erasure requests](privacy.md) then count a replica that is gone as holding nothing, rather than its cache as pending. |
 | `IGLOO_CACHE_READ_THREADS` | `0`, `8` on workers | Threads a read of the read cache may start for its blocks, up to 1024; `0` starts none, and reads them as DuckDB's tasks. See [read cache](operations.md#read-cache). |
+| `IGLOO_DECODED_CACHE_SIZE` | half of the cache | Most of the cache that [copies of hot table files](operations.md#copies-of-hot-files) in DuckDB's own format may take, e.g. `20GB`; never more than half of it. `0` makes no copies. Workers make none. |
 | `IGLOO_PREFETCH` | `true`, `false` on workers | Read ahead, into the read cache, the blocks scans are about to read, with requests of its own; see [prefetch](operations.md#prefetch). |
 | `IGLOO_PREFETCH_CONCURRENCY` | `256` | Requests the prefetcher keeps in flight, for all statements together. |
 | `IGLOO_HEAVY_IN_BACKGROUND` | `false` | Runs clients' heavy statements in a second DuckDB of the process, on Linux, whose threads give way to the first's, so that statements beside them keep the cores; tasks' heavy statements run there either way, and `false` keeps clients' in the first, where a dashboard's own heavy statements run fastest ([heavy statements beside short ones](workload-management.md#heavy-statements-beside-short-ones)). |

@@ -157,10 +157,19 @@ func (e *Engine) CacheIdentity() (id, token string, save func(id, token string) 
 		return "", "", nil, err
 	}
 	random := hex.EncodeToString(b[:])
-	if e.cache == nil {
+	// Blocks and copies of table files are beside each other, and either may be
+	// alone.
+	var dir string
+	var ephemeral bool
+	switch {
+	case e.cache != nil:
+		dir, ephemeral = filepath.Dir(e.cache.dir), e.cache.ephemeral
+	case e.decoded != nil:
+		dir, ephemeral = filepath.Dir(e.decoded.dir), e.cfg.Cache.Ephemeral
+	default:
 		return erasure.MemoryCache + random, "", nil, nil
 	}
-	file := filepath.Join(filepath.Dir(e.cache.dir), cacheIDFile)
+	file := filepath.Join(dir, cacheIDFile)
 	save = func(id, token string) error {
 		tmp := file + ".new"
 		if err := os.WriteFile(tmp, []byte(id+" "+token+"\n"), 0o640); err != nil {
@@ -173,7 +182,7 @@ func (e *Engine) CacheIdentity() (id, token string, save func(id, token string) 
 		return "", "", nil, err
 	}
 	kind := "disk:"
-	if e.cache.ephemeral {
+	if ephemeral {
 		kind = erasure.PodCache
 	}
 	fields := strings.Fields(string(saved))
@@ -268,6 +277,9 @@ func (e *Engine) EmptyCache(ctx context.Context) error {
 	e.purgeMu.Unlock()
 	for _, purge := range purges {
 		purge()
+	}
+	if err := e.clearDecodedCache(ctx); err != nil {
+		return err
 	}
 	c, err := e.connector.Connect(ctx)
 	if err != nil {

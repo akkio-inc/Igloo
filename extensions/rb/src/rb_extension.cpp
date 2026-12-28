@@ -46,6 +46,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	rb::RegisterFlatten(loader);
 	rb::RegisterJSON(loader);
 	rb::RegisterFileCache(loader);
+	rb::RegisterDecoded(loader, config);
 	config.AddExtensionOption("rb_memory_budget",
 	                          "The most memory one COUNT(DISTINCT)'s bitmaps may take (e.g. '2GB'; empty: whatever "
 	                          "DuckDB's memory_limit leaves)",

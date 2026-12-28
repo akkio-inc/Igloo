@@ -263,9 +263,14 @@ using all of its cores.
 - **Running out of memory.** DuckDB keeps to its limit only for the memory
   its buffer manager tracks; some of its work does not (a reservoir sample,
   `USING SAMPLE 1000000 ROWS`, of a wide table can take many times the
-  limit). So Igloo watches what it can still allocate, five times a
-  second: what the container's memory limit leaves of its working set, and
-  the machine's available memory. When that falls below an eighth of
+  limit). So Igloo watches what it can still allocate, 50 times a second:
+  what the container's memory limit leaves of what the container holds, and
+  the machine's available memory. Files' pages in memory count as free where
+  the kernel can take them back at once, as it can most of the
+  [read cache](#read-cache)'s: not those still to be written to disk, nor
+  those of running programs. (`docker stats` and Kubernetes count files'
+  pages read more than once as used, so either can show a container as
+  nearly full that has room.) When what is left falls below an eighth of
   Igloo's memory (at least 512 MiB), Igloo first lowers DuckDB's memory
   limit, down to half of `IGLOO_DUCKDB_MEMORY_LIMIT` at most, and on a replica
   below what DuckDB holds where that is less than its limit, so that DuckDB
@@ -283,6 +288,10 @@ using all of its cores.
   `memory is running out; canceled the statement that had run longest`
   with the user and session, and cancels another only if memory has not
   come back within 15 seconds, or keeps running out meanwhile.
+  The kernel can still act first, if a canceled statement takes all that
+  is left before it stops: samples that held 9 GiB of a container of 10 went
+  on for up to 0.3 seconds, and took up to 0.8 GiB more. More memory for the
+  container leaves more for that, too.
   A statement in a step of DuckDB that does not check for interruptions
   goes on after it is canceled, holding and taking memory, and the machine
   can run out of memory so slowly, paging, that the kernel never kills
@@ -639,10 +648,11 @@ memory, in front of the disk cache.
   raise that cap but never the half: a cache on a small disk it shares
   cannot fill it. On a volume of its own (`IGLOO_CACHE_DEDICATED=true`, as
   the Helm chart sets for an ephemeral volume or a claim), it fills to
-  `IGLOO_CACHE_SIZE` instead. It never fills the disk past 95%. Igloo remeasures every 5 minutes, so the
-  cache gives way when other files (spill files, logs, a local object store)
-  grow: it stops adding blocks, and drops the least recently used block each
-  time a read misses. If less than 5% of the disk would be free even without
+  `IGLOO_CACHE_SIZE` instead. It never fills the disk past 95%. Igloo
+  remeasures a small cache every second and a large one at least every
+  minute, so the cache gives way when other files (spill files, logs, a local
+  object store) grow: it stops adding blocks, and drops the least recently
+  used block each time a read misses. If less than 5% of the disk would be free even without
   the cache, Igloo empties it and pauses it until there is room.
 - **Where it lives.** `/var/lib/igloo/cache` in the container
   (`IGLOO_CACHE_DIR`), on a filesystem with extended attributes, such as
@@ -663,7 +673,8 @@ memory, in front of the disk cache.
   the machine stops. A file share, such as EFS, Filestore or Azure Files,
   keeps no extended attributes, so the cache cannot use it.
 - **Watching it.** `igloo_cache_size_bytes` and `igloo_cache_limit_bytes`
-  ([metrics](#monitoring)) show its size and how large it may grow. The log
+  ([metrics](#monitoring)) show the size of its blocks and how large they may
+  grow. The log
   says `read cache on` at startup, or why it is off. An admin can count an
   own session's hits and misses:
 
@@ -817,6 +828,36 @@ them back from there when it starts:
 - It runs on the server, with `IGLOO_PREFETCH` on, as it is by default; the
   log says `restored what DuckDB held in memory from object storage`, with
   how much and how long it took.
+
+### Copies of hot files
+
+Reading Parquet costs CPU even when the file is in memory, since every scan
+decodes it again. So an igloo pod copies the table files queries keep reading
+into DuckDB's own format, beside the read cache, and scans read the copies:
+TPC-H's 22 queries over 10 GB took 4.7 seconds in place of 7.4 on 8 threads of
+a Graviton4 with everything in memory, and 38% less CPU. Answers are the same.
+
+- **What is copied.** Files of the warehouse's Iceberg tables that two or more
+  queries have read, and of each the columns that two or more have read. Igloo
+  makes the copies in the background, the most read files first, from half a
+  minute after the second read. Files read once, as by a load, are not copied,
+  nor are files under 1 MiB, which [maintenance](#table-maintenance) merges
+  into larger ones, nor nested columns.
+- **Always current.** A data file never changes, so a copy cannot go stale.
+  Which files a query reads, the rows deleted from them, and row and column
+  policies come from the table, as they do without copies.
+- **Size.** Copies share the read cache's disk and its limit. They take at most
+  half of it, or `IGLOO_DECODED_CACHE_SIZE` if that is less, and nothing until
+  there is something to copy. In a full cache they take only the room of blocks
+  no query has read for ten minutes, so a cache too small for what queries read
+  makes few or none. The least read copies give way to those of files read twice
+  as often. If other files fill the disk, Igloo deletes the copies first.
+- **How long they last.** Until the process ends: a replica that starts deletes
+  what an earlier one left and makes its own. [Erasure
+  requests](privacy.md) delete them with the rest of the cache.
+- **Turning them off.** Set `IGLOO_DECODED_CACHE_SIZE=0`. Without a read cache
+  (`IGLOO_CACHE_SIZE=0`) there are none either. With tables on Azure Storage,
+  which the read cache does not cover, copies are made all the same.
 
 ## Result cache
 
@@ -1068,8 +1109,10 @@ Igloo's metrics, besides the standard Go and process metrics:
 | `igloo_maintenance_compacted_files_total`, `igloo_maintenance_compaction_output_files_total` | | Data files replaced and written by compaction |
 | `igloo_maintenance_expired_snapshots_total` | | Snapshots expired |
 | `igloo_maintenance_orphan_files_deleted_total` | | Unreferenced files deleted |
-| `igloo_cache_size_bytes` | | Bytes in the [read cache](#read-cache), measured every 5 minutes |
+| `igloo_cache_size_bytes` | | Bytes in the [read cache](#read-cache), measured every minute |
 | `igloo_cache_limit_bytes` | | Size the read cache may grow to, given the disk's free space; 0 while it is off or paused |
+| `igloo_cache_copies_size_bytes`, `igloo_cache_copies_limit_bytes` | | Bytes that [copies of hot table files](#copies-of-hot-files) take of the cache's disk, and the most they may |
+| `igloo_cache_copies_files_read_total`, `igloo_cache_copies_files_missed_total` | | Table files that scans read from a copy, and as Parquet for want of one |
 | `igloo_prefetch_bytes_total`, `igloo_prefetch_blocks_total` | | Bytes and blocks the [prefetcher](#prefetch) read ahead into the read cache |
 | `igloo_prefetch_unread_bytes_total` | | Bytes it read ahead that the scans did not read (overfetch); not counted where it cannot tell which blocks DuckDB read |
 | `igloo_prefetch_present_blocks_total`, `igloo_prefetch_errors_total` | | Blocks it found cached already, and reads ahead that failed (the scans then read the block themselves) |

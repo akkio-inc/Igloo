@@ -9,6 +9,39 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.23] - 2026-12-27
+
+### Added
+
+- Table files that queries keep reading are copied to local disk in DuckDB's own
+  format, and scans read the copies. TPC-H's 22 queries over 10 GB in memory ran
+  1.6 times as fast on a Graviton4, with 38% less CPU. The copies share the read
+  cache's disk and its limit, and take at most half of it;
+  `IGLOO_DECODED_CACHE_SIZE` lowers that, and `0` turns them off. See [copies of
+  hot files](docs/operations.md#copies-of-hot-files).
+
+### Fixed
+
+- Igloo in a container with a memory limit no longer cancels statements for
+  memory it still has. It counted the pages of files read more than once, most
+  of them its own read cache's, as memory in use, though the kernel gives them
+  up as soon as something needs the room: a container of 10 GiB with 4.5 GiB of
+  such pages canceled 13 of 66 queries sent one at a time, some 0.3 s after they
+  started, and lowered DuckDB's memory limit so that others spilled.
+- When memory does run out, Igloo cancels the statement that takes it sooner: it
+  checks what is left every 20 ms rather than every 200, and no longer counts as
+  free the memory its allocator gave back to the kernel and then used again. In
+  a container of 3.4 GB, the kernel had killed Igloo in 6 of 32 large samples
+  that did not fit; now it did in none of 43.
+- The read cache could pass `IGLOO_CACHE_SIZE` for up to five minutes after
+  other files left its disk, as when a query's spill files or another pod's
+  volume went, and Kubernetes evicts a pod whose cache volume passes its
+  `sizeLimit`. Igloo now measures a small cache every second, and a large one at
+  least every minute, and deletes the blocks read longest ago when it is over.
+- A replica restarted with `IGLOO_CACHE_SIZE=0` left what it had cached on a
+  volume that outlives it, where erasure requests no longer reached it. It now
+  deletes that when it starts.
+
 ## [1.0.0-rc.22] - 2026-12-24
 
 ### Changed

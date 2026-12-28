@@ -188,9 +188,17 @@ type OpenLineage struct {
 type Cache struct {
 	// Dir holds the cached files. Empty turns the cache off.
 	Dir string
+	// Leftover is the directory of a cache that IGLOO_CACHE_SIZE=0 turned off:
+	// Open deletes what an earlier process cached there, which no erasure
+	// request would reach.
+	Leftover string
 	// MaxSize caps the cache in bytes. Zero sizes it from the free space on
 	// Dir's disk.
 	MaxSize int64
+	// DecodedSize is IGLOO_DECODED_CACHE_SIZE: how much of the cache may be
+	// copies of hot table files in DuckDB's own format. Zero is half of it, and
+	// less than zero none.
+	DecodedSize int64
 	// ReadThreads is IGLOO_CACHE_READ_THREADS: the threads a read of the cache may
 	// start for its blocks. Zero reads them as DuckDB's tasks, starting none.
 	ReadThreads int
@@ -540,7 +548,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	switch v := get("IGLOO_CACHE_SIZE", ""); v {
 	case "":
 	case "0":
-		cfg.Cache.Dir = ""
+		cfg.Cache.Leftover, cfg.Cache.Dir = cfg.Cache.Dir, ""
 	default:
 		n, err := ParseSize(v)
 		if err != nil || n <= 0 {
@@ -550,6 +558,17 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if d := cfg.Cache.Dir; d != "" && !strings.HasPrefix(d, "/") {
 		addErr("IGLOO_CACHE_DIR must be an absolute path, got %q", d)
+	}
+	switch v := get("IGLOO_DECODED_CACHE_SIZE", ""); v {
+	case "":
+	case "0":
+		cfg.Cache.DecodedSize = -1
+	default:
+		n, err := ParseSize(v)
+		if err != nil || n <= 0 {
+			addErr("IGLOO_DECODED_CACHE_SIZE must be a size such as 20GB or 20GiB, or 0 for none, got %q", v)
+		}
+		cfg.Cache.DecodedSize = n
 	}
 	if v := get("IGLOO_CACHE_READ_THREADS", ""); v != "" {
 		n, err := strconv.Atoi(v)
