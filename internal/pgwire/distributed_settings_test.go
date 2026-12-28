@@ -84,3 +84,44 @@ func TestDistributedSettingsCachesBaselineAndAllowsMemoryLimit(t *testing.T) {
 		t.Error("expected distributedSettings to reject pivot_limit change")
 	}
 }
+
+// TestDistributedSettingsIgnoresOwnSettings checks that the settings Igloo
+// moves itself as it runs do not keep statements from the workers: the
+// baseline is read once, and the read cache's reserve moves with its disk.
+func TestDistributedSettingsIgnoresOwnSettings(t *testing.T) {
+	ctx := context.Background()
+	cfg := newViewCatalog(t).cfg
+	cfg.Cache.Dir, cfg.DuckDB.TempDir = t.TempDir(), t.TempDir()
+	eng, err := engine.Open(ctx, cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close() //nolint:errcheck
+	conn, err := eng.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() //nolint:errcheck
+	srv, sess := &Server{engine: eng}, &session{conn: conn}
+	if _, err := srv.distributedSettings(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	have, err := settingValues(ctx, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"cache_httpfs_min_disk_bytes_for_cache": "123456789", "cache_httpfs_type": "noop", "memory_limit": "1234MiB",
+	} {
+		if _, ok := have[name]; !ok {
+			t.Logf("no setting %s: the cache_httpfs extension is not installed", name)
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, "SET GLOBAL "+name+" = '"+value+"'", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.distributedSettings(ctx, sess); err != nil {
+			t.Errorf("after a change to %s: %v", name, err)
+		}
+	}
+}

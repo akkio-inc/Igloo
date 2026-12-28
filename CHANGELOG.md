@@ -11,6 +11,14 @@ The release workflow publishes the section whose heading matches the tag
 
 ### Fixed
 
+- Repeated queries of a client that runs `SET` between them, as one that tags
+  each query does, are answered from the result cache again. A result was kept
+  under all of DuckDB's settings, among them the free space the read cache
+  leaves on its disk, which Igloo has adjusted as often as every second since
+  1.0.0-rc.23: each `SET` then hid the results kept before.
+- Statements keep running on the workers while the read cache's disk fills. The
+  same setting, once it had moved since the replica started, counted as one the
+  session had changed, and the replica ran every statement by itself.
 - `ERASE SUBJECT` completes on tables whose large files have deleted rows. A
   file is rewritten a batch of rows at a time, 30,720 of them or more for most
   tables, and where it had position deletes, as `DELETE`, `UPDATE` and `MERGE`
