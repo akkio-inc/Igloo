@@ -22,6 +22,7 @@ package gocloud
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -132,6 +134,82 @@ func TestWalkDirStops(t *testing.T) {
 		return fs.SkipAll
 	}); err != nil || n != 1 {
 		t.Errorf("%d calls, %v", n, err)
+	}
+}
+
+// TestCreateContext checks that a file whose context is canceled before it is closed
+// leaves the one that was there, and that one closed first takes its place.
+func TestCreateContext(t *testing.T) {
+	b := memblob.OpenBucket(nil)
+	defer b.Close() //nolint:errcheck
+	bfs := &blobFileIO{Bucket: b, keyExtractor: defaultKeyExtractor("b"), ctx: context.Background()}
+	for _, write := range []struct {
+		data, want string
+		cancel     bool
+	}{{"whole", "whole", false}, {"part", "whole", true}, {"next", "next", false}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		w, err := bfs.CreateContext(ctx, "s3://b/w/file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(write.data)); err != nil {
+			t.Fatal(err)
+		}
+		if write.cancel {
+			cancel()
+		}
+		if err := w.Close(); (err != nil) != write.cancel {
+			t.Errorf("close of %q: %v", write.data, err)
+		}
+		cancel()
+		if got, err := b.ReadAll(context.Background(), "w/file"); err != nil || string(got) != write.want {
+			t.Errorf("after %q the file holds %q, %v; want %q", write.data, got, err, write.want)
+		}
+	}
+}
+
+// TestCanceledUploadIsAborted checks that a file large enough to upload in parts, given
+// up by its context, has its upload aborted: the request went by the same context, so
+// the store never got it and kept the parts.
+func TestCanceledUploadIsAborted(t *testing.T) {
+	var parts, aborts, completes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch q := r.URL.Query(); {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>")
+		case r.Method == http.MethodPut && q.Has("partNumber"):
+			parts.Add(1)
+			w.Header().Set("ETag", `"part"`)
+		case r.Method == http.MethodDelete && q.Get("uploadId") == "id":
+			aborts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			completes.Add(1)
+		}
+	}))
+	defer srv.Close()
+	bfs, err := icebergio.LoadFS(context.Background(), map[string]string{
+		icebergio.S3EndpointURL: srv.URL, icebergio.S3Region: "us-east-1", icebergio.S3AccessKeyID: "k", icebergio.S3SecretAccessKey: "s",
+	}, "s3://b/w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := bfs.(*blobFileIO).CreateContext(ctx, "s3://b/w/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 40<<20)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := w.Close(); err == nil {
+		t.Error("a canceled file closed without an error")
+	}
+	if parts.Load() == 0 || aborts.Load() != 1 || completes.Load() != 0 {
+		t.Errorf("%d parts, %d aborts, %d other requests; want parts and one abort", parts.Load(), aborts.Load(), completes.Load())
 	}
 }
 

@@ -163,6 +163,12 @@ func (bfs *blobFileIO) Create(name string) (icebergio.FileWriter, error) {
 	return bfs.NewWriter(bfs.ctx, name, true, nil)
 }
 
+// CreateContext is Create under ctx: a file whose ctx is done before it is closed is
+// not written, and leaves what was at name as it was.
+func (bfs *blobFileIO) CreateContext(ctx context.Context, name string) (icebergio.FileWriter, error) {
+	return bfs.NewWriter(ctx, name, true, nil)
+}
+
 func (bfs *blobFileIO) WriteFile(name string, content []byte) error {
 	var err error
 	name, err = bfs.preprocess(name)

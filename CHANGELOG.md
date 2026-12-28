@@ -17,6 +17,15 @@ The release workflow publishes the section whose heading matches the tag
   leave, the second batch failed with "index error: N out of bounds". The
   request was then retried without end. Compaction and clustering failed on the
   same files and left them as they were. No table was written wrongly.
+- Delta Sharing no longer serves recipients a data file with rows missing and no
+  error. A file with deleted rows is served as a copy without them, written when
+  a recipient first asks for it. When that stopped partway, because a read failed
+  or the recipient's connection closed, the rows copied so far were kept and
+  served from then on as the whole file. A copy is now kept only once it is
+  whole. Every copy is written again the first time it is asked for after the
+  upgrade, in place of those that may be short, so a recipient's first query of a
+  table with deleted rows takes longer; one that read such a table before should
+  read it again.
 
 ## [1.0.0-rc.23] - 2026-12-27
 
