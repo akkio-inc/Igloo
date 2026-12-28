@@ -381,8 +381,10 @@ func TestDecodedCopiesWaitForRoom(t *testing.T) {
 	mustExec(t, admin, "CREATE TABLE lake.public.waits AS SELECT (hash(i) >> 1)::BIGINT AS h FROM range(1000000) r(i)")
 	const query = "SELECT bit_xor(h) FROM lake.public.waits"
 	free := func(room uint64) {
-		// The caches leave half of the 50 GiB that were free at the start.
-		freeDisk.Store(filepath.Dir(decodedDirOf(vc)), 25<<30+room)
+		// The caches always leave 5% of the 100 GiB. Until the disk is measured again,
+		// they leave half of the 50 GiB that were free at the start, so have no room at
+		// all; from then on copies may take half of room.
+		freeDisk.Store(filepath.Dir(decodedDirOf(vc)), 5<<30+room)
 	}
 	until := func(what string, done func() bool) {
 		t.Helper()
@@ -396,13 +398,22 @@ func TestDecodedCopiesWaitForRoom(t *testing.T) {
 	mustExec(t, admin, query)
 	mustExec(t, admin, query)
 	until("it was not found too large", func() bool { return wantedOf(t, r.eng, 1<<40) > 0 })
+	until("the full disk was not measured", func() bool { return decodedStats(t, r.eng).Wanted == 0 })
 	if s := decodedStats(t, r.eng); s.Files != 0 {
 		t.Fatalf("copied without room: %+v", s)
 	}
-	free(12 << 20)
-	time.Sleep(1500 * time.Millisecond) // the disk is measured every second
-	mustExec(t, admin, query)
-	until("it was not copied once there was room", func() bool { return decodedStats(t, r.eng).Files == 1 })
+	free(24 << 20)
+	until("the room was not measured", func() bool { return decodedStats(t, r.eng).Wanted > 0 })
+	// The first read after the next look for files to copy, 50 ms later or so, has it
+	// copied. A fourth would for the number of reads alone, so there are three at most.
+	measured, reads := time.Now(), []time.Duration{200 * time.Millisecond, 2 * time.Second, 8 * time.Second}
+	until("it was not copied once there was room", func() bool {
+		if len(reads) > 0 && time.Since(measured) >= reads[0] {
+			reads = reads[1:]
+			mustExec(t, admin, query)
+		}
+		return decodedStats(t, r.eng).Files == 1
+	})
 }
 
 // TestDecodedCopiesStay checks that a copy does not give way to a file read only
