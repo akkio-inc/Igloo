@@ -1439,7 +1439,7 @@ func (s *Server) refreshUser(ctx context.Context, sess *session) (auth.User, err
 		// not for longer than maxStale (see refreshAccess).
 		s.log.Warn("could not refresh user", "user", user.Name, "err", err)
 		if age := time.Since(checked); age >= s.maxStale {
-			return user, staleAccess("the session's user", age)
+			return user, staleAccess(ctx, "the session's user", age)
 		}
 		return user, nil
 	}
@@ -1479,8 +1479,13 @@ func (s *Server) refreshAccess(ctx context.Context, sess *session, user auth.Use
 }
 
 // staleAccess refuses a statement because what, which it would be checked
-// against, has not been read from the metadata database for age.
-func staleAccess(what string, age time.Duration) error {
+// against, has not been read from the metadata database for age. If the
+// statement was canceled as it asked, that is the error: the database may
+// well answer.
+func staleAccess(ctx context.Context, what string, age time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return pgerror.WithCode(fmt.Errorf("cannot check this statement: %s could not be read from the metadata database "+
 		"for %s, and may have changed since (IGLOO_ACCESS_MAX_STALENESS); try again once it can be reached",
 		what, age.Round(time.Second)), codes.System)

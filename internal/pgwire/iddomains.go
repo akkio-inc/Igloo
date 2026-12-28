@@ -625,6 +625,11 @@ func (s *Server) memberTables(ctx context.Context) (tables, names map[string]boo
 		return c.tables, c.names
 	}
 	c.checked = time.Now()
+	defer func() {
+		if ctx.Err() != nil { // canceled, maybe before it could ask: the next statement does
+			c.checked = time.Time{}
+		}
+	}()
 	v, err := s.idDomains.Version(ctx)
 	if err != nil {
 		s.log.Warn("could not check ID domains' members", "err", err)
@@ -676,7 +681,7 @@ func (s *Server) membersCurrent(ctx context.Context) error {
 	}
 	s.memberTables(ctx)
 	if age = s.membersAge(); age >= s.maxStale {
-		return staleAccess("ID domains' members", age)
+		return staleAccess(ctx, "ID domains' members", age)
 	}
 	return nil
 }
