@@ -283,6 +283,64 @@ func TestResultCacheBeforePreparing(t *testing.T) {
 	})
 }
 
+// TestResultCacheOwnSettings checks that the settings Igloo itself moves as
+// it runs, as the disk fills or memory is balanced, do not hide results kept
+// before from sessions that run SET, as those of a client that tags its
+// queries, and that a setting that can change a result still does.
+func TestResultCacheOwnSettings(t *testing.T) {
+	t.Parallel()
+	vc := newViewCatalog(t)
+	vc.cfg.Cache.Dir = t.TempDir()
+	metrics := NewMetrics(prometheus.NewRegistry())
+	r := vc.replica(t, func(o *Options) {
+		o.ResultCacheSize = 64 << 20
+		o.Metrics = metrics
+	})
+	admin := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "CREATE SCHEMA IF NOT EXISTS lake.public")
+	mustExec(t, admin, "CREATE TABLE lake.public.own AS SELECT i % 5 AS k, i AS v FROM range(500) r(i)")
+	const q = "SELECT k, sum(v)::BIGINT FROM lake.public.own GROUP BY k ORDER BY k"
+	hits := func() float64 { return testutil.ToFloat64(metrics.resultCache.WithLabelValues("hit")) }
+	// ask runs q as a client that tags each query does.
+	n := 0
+	ask := func() float64 {
+		n++
+		mustExec(t, admin, fmt.Sprintf("SET query_tag = 'run %d'", n))
+		before := hits()
+		texts(t, admin, q)
+		return hits() - before
+	}
+	ask()
+	ask()
+	if ask() != 1 {
+		t.Fatal("a repeated query was not answered from the cache")
+	}
+	names := texts(t, admin, "SELECT name FROM duckdb_settings()")
+	moved := 0
+	for name, value := range map[string]string{
+		"memory_limit":                          "'1234MiB'",
+		"cache_httpfs_min_disk_bytes_for_cache": "123456789",
+		"cache_httpfs_type":                     "'noop'",
+	} {
+		if !slices.Contains(names, name) {
+			t.Logf("no setting %s here", name)
+			continue
+		}
+		moved++
+		mustExec(t, admin, "SET GLOBAL "+name+" = "+value)
+		if ask() != 1 {
+			t.Errorf("a change to %s hid a kept result", name)
+		}
+	}
+	if moved == 0 {
+		t.Error("none of the settings exist")
+	}
+	mustExec(t, admin, "SET default_null_order = 'nulls_first'")
+	if ask() != 0 {
+		t.Error("a result kept under another null order was used")
+	}
+}
+
 // TestResultCacheDashboard measures how often a dashboard's queries are
 // answered from the cache: three users open a dashboard of five charts
 // three times each, its BI tool puts the run's ID in a comment, a pipe

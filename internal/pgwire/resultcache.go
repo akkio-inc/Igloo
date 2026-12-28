@@ -676,7 +676,7 @@ func (s *Server) resultSettings(ctx context.Context, sess *session) ([sha256.Siz
 	}
 	h := sha256.New()
 	for _, r := range rows {
-		if name, _, _ := strings.Cut(r, "\t"); !resultIgnoredSettings[name] {
+		if name, _, _ := strings.Cut(r, "\t"); !resultIgnoredSettings[name] && !slices.Contains(ownSettings, name) {
 			writeField(h, r)
 		}
 	}
@@ -694,7 +694,7 @@ type settingsDigest struct {
 }
 
 // resultIgnoredSettings cannot change a statement's result, and sessions
-// may set them differently.
+// may set them differently. Nor can ownSettings.
 var resultIgnoredSettings = map[string]bool{
 	"custom_profiling_settings": true, "enable_profiling": true, "profiling_output": true, "profile_output": true,
 	"profiling_mode": true, "profiling_coverage": true, "enable_progress_bar": true, "enable_progress_bar_print": true,
