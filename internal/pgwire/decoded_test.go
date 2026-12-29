@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -495,12 +494,6 @@ func TestDecodedCopiesUnderLoad(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
-	// Emptying the cache fails a Parquet read under way now and then, a query's
-	// or a write's, with copies or without. Nothing of a write is applied then.
-	emptied := func(err error) bool {
-		return err != nil && slices.ContainsFunc([]string{"file size: 0", "requested for bytes outside file", "too small to be a Parquet file", "from a FIFO stream", "bytes from memory buffer"},
-			func(said string) bool { return strings.Contains(err.Error(), said) })
-	}
 	reads := make([]int, 6)
 	for i := range reads {
 		conn := r.admin(t, pgx.QueryExecModeSimpleProtocol)
@@ -508,9 +501,6 @@ func TestDecodedCopiesUnderLoad(t *testing.T) {
 			for ctx.Err() == nil {
 				var sum, noise, rows int64
 				err := conn.QueryRow(context.Background(), "SELECT sum(amount)::BIGINT, count(DISTINCT noise), count(*) FROM lake.public.ledger").Scan(&sum, &noise, &rows)
-				if emptied(err) {
-					continue
-				}
 				if err != nil {
 					t.Errorf("read %d: %v", i, err)
 					return
@@ -529,7 +519,7 @@ func TestDecodedCopiesUnderLoad(t *testing.T) {
 				fmt.Sprintf("INSERT INTO lake.public.ledger SELECT i, s * (i %% 1000), (hash(i) >> 1)::BIGINT FROM range(%d, %d) r(i), (VALUES (1), (-1)) v(s)", n, n+50000),
 				fmt.Sprintf("DELETE FROM lake.public.ledger WHERE id BETWEEN %d AND %d", n-300000, n-290000),
 			} {
-				if _, err := admin.Exec(context.Background(), q); err != nil && !emptied(err) {
+				if _, err := admin.Exec(context.Background(), q); err != nil {
 					t.Errorf("%s: %v", q, err)
 					return
 				}
