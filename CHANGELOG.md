@@ -9,6 +9,8 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+## [1.0.0-rc.29] - 2026-12-29
+
 ### Fixed
 
 - A list parameter whose type comes from a cast, `x = ANY($1::TEXT[])`, or from
