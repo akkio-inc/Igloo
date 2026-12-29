@@ -908,6 +908,22 @@ static Room MakeRoom(DatabaseInstance &db, DecodedCache &cache, idx_t need, cons
 	return cache.Bytes() + need <= cache.max_bytes ? Room::ENOUGH : Room::SOON;
 }
 
+//! A connection to stream a file's rows from. When an exception destroys a connection, DuckDB leaves its statement's
+//! tasks to run without the state they use, on its threads and in later statements, which take over their queue. This
+//! ends the statement first.
+struct StreamConnection : public Connection {
+	explicit StreamConnection(DatabaseInstance &db) : Connection(db) {
+	}
+	~StreamConnection() {
+		try {
+			// So that a task that is running does not read on.
+			context->Interrupt();
+			context->Destroy();
+		} catch (std::exception &) { // NOLINT: it writes DuckDB's log once the statement has ended
+		}
+	}
+};
+
 //! While it lives, what stops the cache can interrupt con.
 struct Working {
 	Working(DecodedCache &cache_p, Connection &con) : cache(cache_p), context(con.context.get()) {
@@ -1094,7 +1110,7 @@ static bool Copy(ClientContext &caller, DatabaseInstance &db, DecodedCache &cach
 		// read_parquet would look for files like it.
 		return refuse();
 	}
-	Connection reader(db);
+	StreamConnection reader(db);
 	Working reading(cache, reader);
 	// In the file's order, whatever the server's default is: deletes go by the row's place.
 	Run(reader, "SET SESSION preserve_insertion_order = true");

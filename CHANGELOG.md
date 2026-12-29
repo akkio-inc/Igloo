@@ -17,6 +17,12 @@ The release workflow publishes the section whose heading matches the tag
   though never with wrong rows, and a write that failed changed nothing. With six
   connections reading without pause, about one read failed for every ten times
   the caches were emptied, from an S3 server as from local files; now none does.
+- An erasure request that arrives while Igloo makes a [copy of a hot
+  file](docs/operations.md#copies-of-hot-files) no longer breaks the statements
+  running beside it. Stopping the copy could leave a piece of its work behind,
+  which a later statement took over. That statement failed with `mutex lock
+  failed: Invalid argument` or never ended, or DuckDB refused every statement
+  after it, or the process died.
 
 ## [1.0.0-rc.29] - 2026-12-29
 

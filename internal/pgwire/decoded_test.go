@@ -694,6 +694,77 @@ func TestDecodedCopiesStop(t *testing.T) {
 	stopped(t, "closing")
 }
 
+// TestDecodedCopiesStopTheirReads checks that emptying the cache while a file is
+// copied leaves nothing of the copy's read of the file to run: once the file is
+// read, while its last rows are written, a task that ends the read waits for a
+// thread. Left to run, it broke whatever statement took it over.
+func TestDecodedCopiesStopTheirReads(t *testing.T) {
+	// Only the test makes copies.
+	every := engine.DecodedLookEvery
+	t.Cleanup(func() { engine.DecodedLookEvery = every })
+	engine.DecodedLookEvery = time.Hour
+	ctx := context.Background()
+	vc := newViewCatalog(t)
+	r := decodedReplica(t, vc, 1<<30)
+	admin := r.admin(t, pgx.QueryExecModeSimpleProtocol)
+	mustExec(t, admin, "SET GLOBAL threads = 4")
+	// DuckDB writes a copy's rows once it has five row groups, 614,400 of them.
+	// By then it has read the few that this file has after those.
+	mustExec(t, admin, "CREATE TABLE lake.public.texts AS SELECT md5(i::VARCHAR) AS text FROM range(620000) r(i)")
+
+	// A statement that keeps all of DuckDB's threads.
+	busy, err := r.eng.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close() //nolint:errcheck
+	if _, err := busy.ExecContext(ctx, "CREATE TEMP TABLE many AS SELECT i FROM range(1000000) r(i)", nil); err != nil {
+		t.Fatal(err)
+	}
+	working, rest := context.WithCancel(ctx)
+	ended := make(chan error, 1)
+	go func() {
+		_, err := busy.ExecContext(working, "SELECT max(hash(x.i, y.i)) FROM many x, many y", nil)
+		ended <- err
+	}()
+	defer func() {
+		rest()
+		if err := <-ended; !errors.Is(err, context.Canceled) {
+			t.Errorf("the statement that keeps DuckDB busy: %v", err)
+		}
+	}()
+
+	// The cache is emptied later in each copy than in the one before, until it is
+	// too late: not every copy takes as long.
+	tries := 0
+	for made := uint64(0); made < 5; tries++ {
+		for range 2 {
+			mustExec(t, admin, "SELECT sum(length(text)) FROM lake.public.texts")
+		}
+		emptied := make(chan error, 1)
+		go func() {
+			for start := time.Now(); ; {
+				if bytes, making := copyDisk(vc); making || bytes > 0 {
+					break
+				}
+				if time.Since(start) > 10*time.Second {
+					emptied <- errors.New("no copy was begun")
+					return
+				}
+			}
+			time.Sleep(time.Duration(tries) * 2 * time.Millisecond)
+			emptied <- r.eng.EmptyCache(ctx)
+		}()
+		made += engineValue(t, r.eng, "SELECT count(result)::UBIGINT FROM system.main.igloo_decoded_cache_copy(1 << 30)")
+		if err := <-emptied; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tries == 5 {
+		t.Error("no copy was stopped")
+	}
+}
+
 // TestDecodedCopiesErased checks that emptying the cache says so when copies are
 // left on disk, as erasure requests need, and that they are gone once it does not.
 func TestDecodedCopiesErased(t *testing.T) {
