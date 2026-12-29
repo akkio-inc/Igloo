@@ -23,6 +23,9 @@ The release workflow publishes the section whose heading matches the tag
   which a later statement took over. That statement failed with `mutex lock
   failed: Invalid argument` or never ended, or DuckDB refused every statement
   after it, or the process died.
+- A write whose session's search path cannot be read fails with the reason, such
+  as that it was canceled. It failed with `permission denied: the schemas
+  igloo_domains, ... are Igloo's own`, whatever it wrote to.
 
 ## [1.0.0-rc.29] - 2026-12-29
 

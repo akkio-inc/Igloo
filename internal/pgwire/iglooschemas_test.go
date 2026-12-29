@@ -3,10 +3,17 @@ package pgwire
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/duckdb/duckdb-go/v2"
 	"github.com/jackc/pgx/v5"
+	"github.com/jeroenrinzema/psql-wire/codes"
+	pgerror "github.com/jeroenrinzema/psql-wire/errors"
+
+	"github.com/akkio-inc/igloo/internal/config"
+	"github.com/akkio-inc/igloo/internal/engine"
 )
 
 // TestIglooSchemasOffSearchPath checks that no one, admins included, puts
@@ -61,6 +68,36 @@ func TestIglooSchemasOffSearchPath(t *testing.T) {
 	other := connect(t, it.r.url("rita", "rita-password"), pgx.QueryExecModeSimpleProtocol)
 	if got := strings.ToLower(strings.Join(texts(t, other, "SELECT current_setting('search_path')"), ",")); strings.Contains(got, "igloo_bitmaps") {
 		t.Errorf("a new session's path: %s", got)
+	}
+}
+
+// TestWriteWithoutASearchPathFailsWithTheReason checks that a write whose search
+// path cannot be looked at is refused with the reason, not as one to Igloo's own
+// schemas.
+func TestWriteWithoutASearchPathFailsWithTheReason(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng, err := engine.Open(ctx, config.Config{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close() //nolint:errcheck
+	conn, err := eng.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() //nolint:errcheck
+	s := &Server{catalog: "lake"}
+	write := func() error {
+		return s.iglooSchemaWrites(ctx, &session{conn: conn}, duckdb.STATEMENT_TYPE_INSERT, "INSERT INTO visits VALUES (1)")
+	}
+	if err := write(); err != nil {
+		t.Errorf("a write: %v", err)
+	}
+	cancel()
+	if err := write(); pgerror.GetCode(err) != codes.QueryCanceled {
+		t.Errorf("a canceled write: %v, want that it was canceled", err)
 	}
 }
 

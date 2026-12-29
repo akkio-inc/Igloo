@@ -550,7 +550,8 @@ func iglooDenied() error {
 // that names one counts. A name that does not, a table's alone, resolves
 // as DuckDB resolves it on the session's search path and current schema,
 // which reach none of Igloo's schemas (see iglooOnPath); were they to,
-// every write is refused.
+// every write is refused. If that cannot be checked, the statement fails
+// with the reason.
 func (s *Server) iglooSchemaWrites(ctx context.Context, sess *session, t duckdb.StmtType, query string) error {
 	if !slices.Contains(tableWrites, t) {
 		return nil
@@ -563,7 +564,11 @@ func (s *Server) iglooSchemaWrites(ctx context.Context, sess *session, t duckdb.
 		return iglooDenied()
 	}
 	if s.catalogName() != "" {
-		if on, err := s.iglooOnPath(ctx, sess); err != nil || on {
+		on, err := s.iglooOnPath(ctx, sess)
+		if err != nil {
+			return pgError(err)
+		}
+		if on {
 			return iglooDenied()
 		}
 	}
