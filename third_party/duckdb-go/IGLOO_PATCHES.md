@@ -132,6 +132,18 @@ were removed; the code is otherwise unchanged except for these patches:
 - `value.go`: a list, struct or map to bind may hold NULL (`nil`).
   `createValue` panicked on one, and the type inferred for a list from its
   elements counted NULL as a type unlike the others'.
+- `statement.go`: `Stmt.ParamTypeInfo`, a parameter's type with its details,
+  as `ColumnTypeInfo` is for a column. `ParamType` does not say what a list
+  is of.
+- `igloo_list.go` (new), with `createSliceValue` and `bindCompositeValue`:
+  a list to bind may hold strings, numbers and booleans of another type than
+  its own, which DuckDB casts, as it does a single value.
+  `createPrimitiveValue` panicked on one. It may also hold `[]byte` for a
+  `BLOB`.
+- `value.go`, `bindUUID` in `statement.go`: a `UUID` in a list, or bound
+  where DuckDB could not infer the parameter's type, had its first bit
+  flipped, so it matched no row; one bound to a `UUID` parameter was refused,
+  and only a `*UUID` taken.
 
 Drop this copy and the `replace` directive once a duckdb-go release can
 describe and run a prepared statement as Arrow and DuckDB-Iceberg's set of

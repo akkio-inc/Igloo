@@ -135,6 +135,17 @@ func (s *Stmt) paramLogicalType(n int) (mapping.LogicalType, error) {
 	return mapping.ParamLogicalType(*s.preparedStmt, mapping.IdxT(n)), nil
 }
 
+// ParamTypeInfo (Igloo) is the type of the parameter at the given index
+// (1-based) with its details, such as a list's element type.
+func (s *Stmt) ParamTypeInfo(n int) (TypeInfo, error) {
+	lt, err := s.paramLogicalType(n)
+	if err != nil {
+		return nil, err
+	}
+	defer mapping.DestroyLogicalType(&lt)
+	return newTypeInfoFromLogicalType(lt)
+}
+
 // StatementType returns the type of the statement.
 func (s *Stmt) StatementType() (StmtType, error) {
 	if err := s.checkState(); err != nil {
@@ -291,6 +302,9 @@ func (s *Stmt) bindUUID(val driver.NamedValue, n int) (mapping.State, error) {
 		str := ss.String()
 		return mapping.BindVarcharLength(*s.preparedStmt, mapping.IdxT(n+1), str, mapping.IdxT(len(str))), nil
 	}
+	if id, ok := val.Value.(UUID); ok { // Igloo: only *UUID is a Stringer
+		return s.tryBindComplexValue(driver.NamedValue{Value: id}, n)
+	}
 	return mapping.StateError, addIndexToError(unsupportedTypeError(unknownTypeErrMsg), n+1)
 }
 
@@ -316,6 +330,9 @@ func (s *Stmt) bindCompositeValue(val driver.NamedValue, n int) (mapping.State, 
 
 	mappedVal, err := createValue(lt, val.Value)
 	defer mapping.DestroyValue(&mappedVal)
+	if errors.Is(err, errListElement) { // Igloo: for DuckDB's error as it runs
+		return s.tryBindComplexValue(val, n)
+	}
 	if err != nil {
 		return mapping.StateError, addIndexToError(err, n+1)
 	}

@@ -144,7 +144,7 @@ func (s *Server) declareCursor(ctx context.Context, sess *session, user auth.Use
 			relist := s.shareCatalog(sess)
 			err := s.recheck(ctx, sess, st)
 			if err == nil {
-				own, err = prepare(ctx, sess.conn, st.query, st.params)
+				own, err = prepare(ctx, sess.conn, st.query, st.clientOIDs)
 			}
 			relist()
 			if err != nil {

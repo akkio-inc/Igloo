@@ -352,11 +352,11 @@ func (st *statement) describe(clientOIDs []uint32) error {
 			st.params = append(st.params, clientOIDs[i-1])
 			continue
 		}
-		t, err := st.stmt.ParamType(i)
+		oid, err := paramOID(st.stmt, i)
 		if err != nil {
 			return err
 		}
-		st.params = append(st.params, paramOID(t))
+		st.params = append(st.params, oid)
 	}
 
 	return nil

@@ -1268,6 +1268,12 @@ func TestTypeArrayParams(t *testing.T) {
 	if got != want || !reflect.DeepEqual(oids, []uint32{0, 1009}) {
 		t.Errorf("inferred:\n got  %s %v\nwant %s", got, oids, want)
 	}
+	// A numeric[] is a list of doubles only where the query does not cast it.
+	got, _ = typeArrayParams("SELECT $1, $2::BIGINT[], $1 ::HUGEINT[], try_cast($1 AS BIGINT[]), $1", []uint32{1231, 1231})
+	want = "SELECT ($1::DOUBLE[]), $2::BIGINT[], $1 ::HUGEINT[], try_cast($1 AS BIGINT[]), ($1::DOUBLE[])"
+	if got != want {
+		t.Errorf("numeric lists:\n got  %s\nwant %s", got, want)
+	}
 	if q, oids := typeArrayParams("SELECT $1", []uint32{25}); q != "SELECT $1" || !reflect.DeepEqual(oids, []uint32{25}) {
 		t.Errorf("query without array parameters changed: %s %v", q, oids)
 	}

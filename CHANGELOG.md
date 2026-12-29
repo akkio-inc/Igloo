@@ -9,6 +9,22 @@ The release workflow publishes the section whose heading matches the tag
 
 ## [Unreleased]
 
+### Fixed
+
+- A list parameter whose type comes from a cast, `x = ANY($1::TEXT[])`, or from
+  the column it is inserted into is a PostgreSQL array, as in PostgreSQL. Igloo
+  told clients to send it as JSON, so it refused a list from a client that does
+  not ask, such as psycopg (`invalid character 'a' looking for beginning of
+  object key string`). A list sent as JSON still works.
+- A list parameter no longer matches the wrong rows. An integer past 2^53 was
+  rounded in a list sent as JSON, or declared `numeric[]` and cast in the query
+  (`id = ANY($1::BIGINT[])`), so an ID found nothing or another ID's row. A
+  declared `uuid[]` had the first bit of each UUID flipped, and `<`, `>`, `&` and
+  line breaks were changed in a list of text sent as JSON.
+- A UUID parameter the client declares as one (`id = $1`) works, as do lists of
+  `TIME`, `INTERVAL` and `BLOB`. Igloo answered `could not bind parameter` for the
+  first, a conversion error for times and intervals, and no rows for `BLOB`.
+
 ## [1.0.0-rc.28] - 2026-12-28
 
 ### Fixed
