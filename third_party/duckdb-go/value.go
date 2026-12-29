@@ -140,6 +140,8 @@ func createPrimitiveValue(t mapping.Type, v any) (mapping.Value, error) {
 		return mapping.CreateDouble(v.(float64)), nil
 	case TYPE_VARCHAR:
 		return createVarchar(v.(string)), nil
+	case TYPE_BLOB: // Igloo
+		return mapping.CreateBlob(v.([]byte)), nil
 	case TYPE_TIMESTAMP:
 		vv, err := inferTimestamp(t, v)
 		if err != nil {
@@ -218,8 +220,10 @@ func createPrimitiveValue(t mapping.Type, v any) (mapping.Value, error) {
 		if err != nil {
 			return mapping.Value{}, err
 		}
+		// Igloo: DuckDB stores a UUID with its first bit flipped, as inferUUID
+		// gives it, and CreateUUID takes one as it is written.
 		lower, upper := mapping.HugeIntMembers(&vv)
-		uHugeInt := mapping.NewUHugeInt(lower, uint64(upper))
+		uHugeInt := mapping.NewUHugeInt(lower, uint64(upper)^1<<63)
 		return mapping.CreateUUID(uHugeInt), nil
 	case TYPE_BIT:
 		vv := v.(Bit)
@@ -483,7 +487,14 @@ func createSliceValue[T any](lt mapping.LogicalType, t Type, val T) (mapping.Val
 	defer func() { destroyValueSlice(values) }()
 
 	for _, v := range slice {
-		vv, err := createValue(childType, v)
+		var vv mapping.Value
+		if ofOtherType(mapping.GetTypeId(childType), v) { // Igloo
+			var own mapping.LogicalType
+			own, vv, err = inferLogicalTypeAndValue(v)
+			mapping.DestroyLogicalType(&own)
+		} else {
+			vv, err = createValue(childType, v)
+		}
 		if err != nil {
 			return mapping.Value{}, err
 		}
@@ -496,6 +507,9 @@ func createSliceValue[T any](lt mapping.LogicalType, t Type, val T) (mapping.Val
 		v = mapping.CreateArrayValue(childType, values)
 	case TYPE_LIST:
 		v = mapping.CreateListValue(childType, values)
+	}
+	if v.Ptr == nil { // Igloo
+		return v, errListElement
 	}
 
 	return v, nil

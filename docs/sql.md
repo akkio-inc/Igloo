@@ -1369,6 +1369,7 @@ the same users and grants; see [other engines](external-engines.md).
   | NEXT] [n | ALL]` and `CLOSE`; they read forward only, and `MOVE` and
   scrollable cursors are not supported. A cursor's whole result is computed
   when it is declared.
-- Array parameters (`= ANY($1)` with a list) work when the client declares
-  the array type or the parameter is the operand of `ANY` or `ALL`, in which
-  case it is a list of text.
+- Array parameters (`= ANY($1)` with a list) take their type from the client,
+  from a cast (`= ANY($1::BIGINT[])`) or from where they are used, such as a
+  list column they are inserted into. One that is only the operand of `ANY` or
+  `ALL` is a list of text. A list of lists, structs or JSON is sent as JSON.

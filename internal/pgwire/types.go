@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
@@ -146,6 +147,31 @@ func newTypeMap() *pgtype.Map {
 // extendTypes registers Igloo's changes to pgx's types in m.
 func extendTypes(m *pgtype.Map) {
 	m.RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &timestamptzCodec{}})
+	// pgx reads a number in JSON as a float64, which rounds an integer past
+	// 2^53: an ID in a JSON parameter became another's.
+	for _, t := range []struct {
+		name       string
+		oid, array uint32
+		codec      pgtype.Codec
+	}{
+		{"json", pgtype.JSONOID, pgtype.JSONArrayOID, &pgtype.JSONCodec{Marshal: json.Marshal, Unmarshal: unmarshalExact}},
+		{"jsonb", pgtype.JSONBOID, pgtype.JSONBArrayOID, &pgtype.JSONBCodec{Marshal: json.Marshal, Unmarshal: unmarshalExact}},
+	} {
+		elem := &pgtype.Type{Name: t.name, OID: t.oid, Codec: t.codec}
+		m.RegisterType(elem)
+		m.RegisterType(&pgtype.Type{Name: "_" + t.name, OID: t.array, Codec: &pgtype.ArrayCodec{ElementType: elem}})
+	}
+}
+
+// unmarshalExact is json.Unmarshal, but keeps a number read into an any as
+// its text (json.Number).
+func unmarshalExact(b []byte, v any) error {
+	if !json.Valid(b) {
+		return json.Unmarshal(b, v) // for its error; a Decoder takes text after the value
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	return d.Decode(v)
 }
 
 // timestamptzCodec is pgx's timestamptz codec, except that in text it ends
@@ -173,15 +199,39 @@ func (p utcOffsetPlan) Encode(value any, buf []byte) ([]byte, error) {
 	return buf, err
 }
 
-// paramOID is the type Igloo asks clients to send a parameter as. When
-// DuckDB cannot infer one, text lets DuckDB cast the value itself.
-func paramOID(t duckdb.Type) uint32 {
+// paramOID is the type Igloo asks clients to send stmt's parameter n as.
+// When DuckDB cannot infer one, text lets DuckDB cast the value itself. A
+// list is an array, as in PostgreSQL, if its elements have a PostgreSQL
+// type of their own, and JSON otherwise.
+func paramOID(stmt *duckdb.Stmt, n int) (uint32, error) {
+	t, err := stmt.ParamType(n)
+	if err != nil {
+		return 0, err
+	}
 	switch t {
 	case duckdb.TYPE_INVALID, duckdb.TYPE_ANY, duckdb.TYPE_SQLNULL:
-		return pgtype.TextOID
+		return pgtype.TextOID, nil
+	case duckdb.TYPE_LIST, duckdb.TYPE_ARRAY:
+		info, err := stmt.ParamTypeInfo(n)
+		if err != nil {
+			break // a list of a type yet unknown
+		}
+		var elem duckdb.TypeInfo
+		switch d := info.Details().(type) {
+		case *duckdb.ListDetails:
+			elem = d.Child
+		case *duckdb.ArrayDetails:
+			elem = d.Child
+		default:
+			return pgtype.JSONOID, nil
+		}
+		oid, _ := wireType(elem.InternalType(), elem.Alias())
+		if array, ok := arrayOf[oid]; ok {
+			return array, nil
+		}
 	}
 	oid, _ := wireType(t, "")
-	return oid
+	return oid, nil
 }
 
 func same(v any) (any, error) { return v, nil }
@@ -376,6 +426,9 @@ var paramCasts = map[uint32]string{
 	pgtype.TimeOID:             "CASE WHEN TRY_CAST(x AS TIME) IS NOT NULL THEN x END",
 	pgtype.IntervalOID:         "CASE WHEN TRY_CAST(x AS INTERVAL) IS NOT NULL THEN x END",
 	pgtype.NumericOID:          "CASE WHEN TRY_CAST(x AS DOUBLE) IS NOT NULL THEN x END",
+	pgtype.TimeArrayOID:        "CASE WHEN TRY_CAST(x AS TIME) IS NOT NULL THEN x END",
+	pgtype.IntervalArrayOID:    "CASE WHEN TRY_CAST(x AS INTERVAL) IS NOT NULL THEN x END",
+	pgtype.NumericArrayOID:     "CASE WHEN TRY_CAST(x AS DOUBLE) IS NOT NULL THEN x END",
 }
 
 // readParam reads a text parameter that pgx refused. pgx is a client's
@@ -387,17 +440,21 @@ var paramCasts = map[uint32]string{
 // in DuckDB, which would end a transaction the client can still take back
 // to a savepoint.
 func readParam(ctx context.Context, conn *duckdb.Conn, p wire.Parameter, oid uint32) (any, bool) {
-	cast, ok := paramCasts[oid]
-	if !ok {
-		return nil, false
-	}
-	array := arrayOIDs[oid] != ""
+	array, isJSON := arrayOIDs[oid] != "", false
 	items := []any{strings.TrimSpace(string(p.Value()))}
 	if array {
 		v, err := p.Scan(pgtype.TextArrayOID)
-		if items, ok = v.([]any); err != nil || !ok {
+		if isJSON = err != nil; isJSON {
+			v = jsonList(p)
+		}
+		var ok bool
+		if items, ok = v.([]any); !ok {
 			return nil, false
 		}
+	}
+	cast, ok := paramCasts[oid]
+	if !ok {
+		return items, isJSON // the driver has DuckDB cast a list's elements
 	}
 	rows, err := conn.QueryContext(ctx, "SELECT ["+cast+" FOR x IN $1::VARCHAR[]]", []driver.NamedValue{{Ordinal: 1, Value: items}})
 	if err != nil {
@@ -423,6 +480,43 @@ func readParam(ctx context.Context, conn *duckdb.Conn, p wire.Parameter, oid uin
 	return read[0], true
 }
 
+// jsonList reads a list sent as JSON, ["a","b"], rather than in PostgreSQL's
+// form, {a,b}. Until 1.0.0-rc.28 Igloo described a parameter such as
+// $1::TEXT[] as JSON, so there are clients that send it. The elements are
+// text, for DuckDB to cast to the list's type. It returns nil if p is no list.
+func jsonList(p wire.Parameter) any {
+	v, err := p.Scan(pgtype.JSONOID)
+	items, ok := v.([]any)
+	if err != nil || !ok {
+		return nil
+	}
+	for i, item := range items {
+		switch item := item.(type) {
+		case nil, string:
+		case json.Number:
+			items[i] = string(item)
+		case bool:
+			items[i] = strconv.FormatBool(item)
+		default:
+			if items[i], err = duckdbJSON(item); err != nil {
+				return nil
+			}
+		}
+	}
+	return items
+}
+
+// duckdbJSON is v as JSON, with the characters json.Marshal escapes for HTML
+// as they are: DuckDB reads a struct or a nested list from this text, and
+// took the escape \u003c for the letters u003c.
+func duckdbJSON(v any) (string, error) {
+	var b strings.Builder
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	err := e.Encode(v)
+	return strings.TrimSuffix(b.String(), "\n"), err
+}
+
 // arrayOIDs maps the PostgreSQL array types Igloo binds as DuckDB lists to
 // those lists' DuckDB types.
 var arrayOIDs = map[uint32]string{
@@ -430,8 +524,19 @@ var arrayOIDs = map[uint32]string{
 	pgtype.Int8ArrayOID: "BIGINT[]", pgtype.Float4ArrayOID: "FLOAT[]", pgtype.Float8ArrayOID: "DOUBLE[]",
 	pgtype.TextArrayOID: "VARCHAR[]", pgtype.VarcharArrayOID: "VARCHAR[]", pgtype.BPCharArrayOID: "VARCHAR[]",
 	pgtype.NumericArrayOID: "DOUBLE[]", pgtype.DateArrayOID: "DATE[]", pgtype.TimestampArrayOID: "TIMESTAMP[]",
-	pgtype.TimestamptzArrayOID: "TIMESTAMPTZ[]", pgtype.UUIDArrayOID: "UUID[]",
+	pgtype.TimestamptzArrayOID: "TIMESTAMPTZ[]", pgtype.UUIDArrayOID: "UUID[]", pgtype.TimeArrayOID: "TIME[]",
+	pgtype.IntervalArrayOID: "INTERVAL[]", pgtype.ByteaArrayOID: "BLOB[]",
 }
+
+// arrayOf maps the PostgreSQL types with an array type in arrayOIDs to it.
+var arrayOf = func() map[uint32]uint32 {
+	types, of := pgtype.NewMap(), map[uint32]uint32{}
+	for array := range arrayOIDs {
+		t, _ := types.TypeForOID(array)
+		of[t.Codec.(*pgtype.ArrayCodec).ElementType.OID] = array
+	}
+	return of
+}()
 
 // placeholder matches a $n parameter in SQL code.
 var placeholder = regexp.MustCompile(`\$(\d+)\b`)
@@ -439,12 +544,17 @@ var placeholder = regexp.MustCompile(`\$(\d+)\b`)
 // anyPlaceholder matches a parameter that is the whole operand of ANY or ALL.
 var anyPlaceholder = regexp.MustCompile(`(?i)\b(?:ANY|ALL)\s*\(\s*\$(\d+)\s*\)`)
 
+// castPlaceholder matches a parameter the query casts, up to the type.
+var castPlaceholder = regexp.MustCompile(`(?i)\$\d+\s*::|CAST\s*\(\s*\$\d+\s+AS\b`)
+
 // typeArrayParams casts list parameters to DuckDB list types, because
 // DuckDB cannot infer them, as in = ANY($1), and then cannot describe the
 // statement's result. A parameter is a list if the client declared an array
 // type, or, like PostgreSQL infers, if it is the operand of ANY or ALL;
 // those get text[]. It returns the query and the parameter types, the
-// client's plus the inferred ones.
+// client's plus the inferred ones. A numeric[] the query itself casts keeps
+// that cast alone: DOUBLE[] on the way to BIGINT[] rounds an integer past
+// 2^53.
 func typeArrayParams(query string, clientOIDs []uint32) (string, []uint32) {
 	oids := append([]uint32(nil), clientOIDs...)
 	declared := func(n int) uint32 {
@@ -471,7 +581,7 @@ func typeArrayParams(query string, clientOIDs []uint32) (string, []uint32) {
 	if !typed {
 		return query, clientOIDs
 	}
-	return sqllex.MapCode(query, func(code string) string {
+	cast := func(code string) string {
 		return placeholder.ReplaceAllStringFunc(code, func(m string) string {
 			n, err := strconv.Atoi(m[1:])
 			if err != nil || n < 1 || arrayOIDs[declared(n)] == "" {
@@ -479,6 +589,18 @@ func typeArrayParams(query string, clientOIDs []uint32) (string, []uint32) {
 			}
 			return "(" + m + "::" + arrayOIDs[declared(n)] + ")"
 		})
+	}
+	return sqllex.MapCode(query, func(code string) string {
+		var out strings.Builder
+		done := 0
+		for _, at := range castPlaceholder.FindAllStringIndex(code, -1) {
+			m := placeholder.FindString(code[at[0]:at[1]])
+			if n, err := strconv.Atoi(m[1:]); err == nil && declared(n) == pgtype.NumericArrayOID {
+				out.WriteString(cast(code[done:at[0]]) + code[at[0]:at[1]])
+				done = at[1]
+			}
+		}
+		return out.String() + cast(code[done:])
 	}), oids
 }
 
@@ -509,9 +631,10 @@ func duckdbValue(v any) (any, error) {
 		return duckdb.UUID(t), nil
 	case pgtype.InfinityModifier:
 		return t.String(), nil // no time.Time is infinite
+	case json.Number:
+		return t.Float64()
 	case map[string]any, []any:
-		b, err := json.Marshal(t)
-		return string(b), err
+		return duckdbJSON(t)
 	case driver.Valuer:
 		return t.Value()
 	}

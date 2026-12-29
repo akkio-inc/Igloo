@@ -931,6 +931,48 @@ func TestAtomicPreparedWrites(t *testing.T) {
 	checkEmpty()
 }
 
+// A list a client binds is the same list to the statement.
+func TestPreparedList(t *testing.T) {
+	ts := startServer(t, Options{})
+	cl, ctx := ts.signIn(t, "igloo")
+	texts := func(values []string, valid []bool) arrow.Array {
+		b := array.NewListBuilder(memory.DefaultAllocator, arrow.BinaryTypes.String)
+		defer b.Release()
+		b.Append(true)
+		b.ValueBuilder().(*array.StringBuilder).AppendValues(values, valid)
+		return b.NewArray()
+	}
+	ids := array.NewListBuilder(memory.DefaultAllocator, arrow.PrimitiveTypes.Int64)
+	defer ids.Release()
+	ids.Append(true)
+	ids.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{9007199254740993, 2}, nil)
+	for _, c := range []struct {
+		query string
+		list  arrow.Array
+		want  string
+	}{
+		{"SELECT ($1::TEXT[]) IS NOT DISTINCT FROM ['a<b', 'x, y', NULL]", texts([]string{"a<b", "x, y", ""}, []bool{true, true, false}), "true"},
+		{"SELECT string_agg(x, ' ') FROM (VALUES ('a<b'), ('c')) v(x) WHERE x = ANY($1::TEXT[])", texts([]string{"a<b"}, nil), "a<b"},
+		{"SELECT string_agg(x, ' ') FROM (VALUES (9007199254740993), (9007199254740992)) v(x) WHERE x = ANY($1::BIGINT[])", ids.NewArray(), "9007199254740993"},
+	} {
+		ps, err := cl.Prepare(ctx, c.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "list", Type: c.list.DataType()}}, nil), []arrow.Array{c.list}, 1)
+		ps.SetParameters(rec)
+		info, err := ps.Execute(ctx)
+		if err != nil {
+			t.Errorf("%s: %v", c.query, err)
+			continue
+		}
+		if _, rows, err := fetch(ctx, cl, info); err != nil || len(rows) != 1 || rows[0][0] != c.want {
+			t.Errorf("%s: %v, %v; want %s", c.query, rows, err, c.want)
+		}
+		ps.Close(ctx) //nolint:errcheck
+	}
+}
+
 func TestPreparedExecutionTickets(t *testing.T) {
 	ts := startServer(t, Options{})
 	cl, ctx := ts.signIn(t, "igloo")
