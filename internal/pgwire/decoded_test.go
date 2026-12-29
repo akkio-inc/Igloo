@@ -498,7 +498,7 @@ func TestDecodedCopiesUnderLoad(t *testing.T) {
 	// Emptying the cache fails a Parquet read under way now and then, a query's
 	// or a write's, with copies or without. Nothing of a write is applied then.
 	emptied := func(err error) bool {
-		return err != nil && slices.ContainsFunc([]string{"file size: 0", "too small to be a Parquet file", "from a FIFO stream", "bytes from memory buffer"},
+		return err != nil && slices.ContainsFunc([]string{"file size: 0", "requested for bytes outside file", "too small to be a Parquet file", "from a FIFO stream", "bytes from memory buffer"},
 			func(said string) bool { return strings.Contains(err.Error(), said) })
 	}
 	reads := make([]int, 6)
