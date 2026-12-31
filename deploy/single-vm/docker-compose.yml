@@ -370,3 +370,4 @@ networks:
   # machine.
   metadata:
     internal: true
+# A comment, to show what CI runs for a Compose change.
