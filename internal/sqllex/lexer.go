@@ -395,3 +395,5 @@ func QuotedIdentifiers(query string) []string {
 	}
 	return out
 }
+
+// A comment, to show what CI runs for a Go change.
