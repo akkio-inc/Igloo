@@ -318,8 +318,8 @@ the official TPC-H answers.
   query results as DuckDB's Arrow record batches for ADBC (pandas, polars),
   pyarrow and the Flight SQL JDBC driver, with the same users, grants,
   timeouts and history as SQL clients.
-- **[Your tools, unchanged](docs/integrations.md).** On every pull request
-  and release, continuous integration tests dbt with dbt-postgres,
+- **[Your tools, unchanged](docs/integrations.md).** On every change to `main`
+  and every release, continuous integration tests dbt with dbt-postgres,
   PostgreSQL and Flight SQL drivers, and notebooks with SQLAlchemy,
   pandas and polars. It also replays the metadata calls and SQL that
   BI tools such as Tableau and Looker issue.

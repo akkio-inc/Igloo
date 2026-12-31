@@ -1,10 +1,13 @@
 name: CI
 
-# On pull requests, not on pushes to main: the checks take half an hour. The
-# release workflow runs them before publishing anything, and they can be run
-# by hand on any branch.
+# Everything runs on pushes to main, before the release workflow publishes
+# anything, and by hand on any branch. A pull request runs the slow jobs only
+# when it changes what they test (scripts/ci-plan.sh): the end-to-end test
+# took 19 minutes in each of 68 runs and never failed.
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_call:
   workflow_dispatch:
 
@@ -12,9 +15,10 @@ permissions:
   contents: read
 
 concurrency:
-  # One run per PR (a new push cancels the old run); every other commit and
-  # every tag gets its own run.
-  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  # One run per PR (a new push cancels the old run), and one at a time on
+  # main, where commits pushed during a run share the next one. Every tag, and
+  # every commit run by hand, gets its own run.
+  group: ci-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -29,6 +33,38 @@ env:
   SHELLCHECK_IMAGE: koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
 
 jobs:
+  # Which of the slow jobs below this run needs.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.plan.outputs.go }}
+      image: ${{ steps.plan.outputs.image }}
+      e2e: ${{ steps.plan.outputs.e2e }}
+      distributed: ${{ steps.plan.outputs.distributed }}
+      helm: ${{ steps.plan.outputs.helm }}
+      race: ${{ steps.plan.outputs.race }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The pull request merged into main, and main.
+          fetch-depth: 2
+
+      - name: Test the plan
+        run: python3 -m unittest discover -s scripts -p test_ci_plan.py
+
+      - name: Plan
+        id: plan
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames HEAD^1 HEAD
+          else
+            echo .github/workflows/ci.yml # runs everything
+          fi >"$RUNNER_TEMP/changed"
+          scripts/ci-plan.sh <"$RUNNER_TEMP/changed" | tee -a "$GITHUB_OUTPUT"
+
   # Igloo's build of DuckDB's Iceberg extension (extensions/iceberg), which
   # the tests and the image use: the Dockerfile's iceberg stage, built once
   # for each architecture, 10 to 15 minutes cold, over half of them vcpkg's
@@ -37,6 +73,8 @@ jobs:
   # its SHA-256 beside it, as an artifact.
   iceberg:
     name: Iceberg extension (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.image == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -83,6 +121,8 @@ jobs:
   # take the file it built, with its SHA-256 beside it, as an artifact.
   postgres:
     name: Postgres extension (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.image == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -125,6 +165,8 @@ jobs:
   # by XGBoost's release, which third_party/xgboost/build.sh pins.
   xgboost:
     name: XGBoost (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.image == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -167,7 +209,8 @@ jobs:
 
   go:
     name: Go (${{ matrix.part }})
-    needs: [iceberg, postgres, xgboost]
+    needs: [plan, iceberg, postgres, xgboost]
+    if: needs.plan.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -281,18 +324,28 @@ jobs:
 
       - name: Test
         if: matrix.part == 'packages'
+        env:
+          DISTRIBUTED: ${{ needs.plan.outputs.distributed }}
         run: |
           mapfile -t packages < <(go list -tags duckdb_arrow,minicore_disabled ./... | grep -v '/internal/pgwire$')
+          # These wait out lost and stuck workers' timeouts, 80 seconds of it,
+          # and have never failed here: they run when the code they test
+          # changes, and on main.
+          skip=()
+          if [ "$DISTRIBUTED" != true ]; then
+            skip=(-skip '^(TestWorkerShedsMemory|TestLongPlanningKeepsGoing|TestUnresponsiveWorkerWithExchanges|TestHeavyStatementKeepsPlanning)$')
+          fi
           # internal/distributed alone takes over 10 minutes on these runners,
           # go test's default limit for a package.
-          go test -tags duckdb_arrow,minicore_disabled -timeout 25m "${packages[@]}"
+          go test -tags duckdb_arrow,minicore_disabled -timeout 25m "${skip[@]}" "${packages[@]}"
 
       - name: Test third_party/iceberg-go
         if: matrix.part == 'packages'
         run: go -C third_party/iceberg-go test ./io/gocloud/...
 
+      # On main: it has found no race here in about 100 runs.
       - name: Test (race detector)
-        if: matrix.part == 'packages'
+        if: matrix.part == 'packages' && needs.plan.outputs.race == 'true'
         run: |
           go test -race -tags duckdb_arrow,minicore_disabled -timeout 10m \
             ./internal/auth/... ./internal/workload/... ./internal/catalogproxy/... \
@@ -343,7 +396,8 @@ jobs:
 
   image:
     name: Image (${{ matrix.arch }})
-    needs: [iceberg, postgres, xgboost]
+    needs: [plan, iceberg, postgres, xgboost]
+    if: needs.plan.outputs.image == 'true'
     # Each architecture builds on its own native runner: cross-compiling cgo
     # and DuckDB under QEMU is slow and fragile.
     runs-on: ${{ matrix.runner }}
@@ -444,7 +498,8 @@ jobs:
 
   e2e:
     name: End-to-end
-    needs: [go, image]
+    needs: [plan, image]
+    if: needs.plan.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Includes dbt and the notebook libraries, a few minutes of installs.
     timeout-minutes: 40
@@ -472,7 +527,8 @@ jobs:
 
   e2e-distributed:
     name: End-to-end (distributed execution)
-    needs: [go, image]
+    needs: [plan, image]
+    if: needs.plan.outputs.distributed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -497,7 +553,8 @@ jobs:
 
   helm-e2e:
     name: Helm chart on kind
-    needs: [helm, image]
+    needs: [plan, helm, image]
+    if: needs.plan.outputs.helm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

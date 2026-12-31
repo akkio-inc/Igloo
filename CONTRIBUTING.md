@@ -93,12 +93,25 @@ two build the same extension at once, the second waits for the first.
 
 ### What CI checks
 
-The [continuous integration (CI) workflow](.github/workflows/ci.yml) runs on
-every pull request and must pass before a release can publish. To run it on
-any branch, choose **Actions → CI → Run workflow** or use
-`gh workflow run ci.yml --ref BRANCH`. For pushes to `main`, run the checks
-your change touches locally, including `make e2e` for changes that cross
-the stack. The workflow runs these checks.
+The [continuous integration (CI) workflow](.github/workflows/ci.yml) runs
+every check below on `main` and before a release can publish. A pull request
+runs the slow ones only when it changes what they test, by the rules in
+[`scripts/ci-plan.sh`](scripts/ci-plan.sh):
+
+| Check | A pull request runs it when it changes |
+|---|---|
+| Go tests | anything but the website, the docs, `migrate/`, `scripts/` or `deploy/` |
+| Container image | what the Go tests or a test below runs for |
+| `make e2e` | `deploy/single-vm` or `scripts/` |
+| `make e2e-distributed` | `deploy/single-vm`, `scripts/` or `internal/distributed` |
+| `make helm-e2e` | `deploy/helm` |
+| Race detector | `ci.yml` itself |
+
+A change to `ci.yml`, the `Makefile` or `ci-plan.sh` runs everything, and the
+quick checks always run. To run everything on any branch, choose **Actions →
+CI → Run workflow** or use `gh workflow run ci.yml --ref BRANCH`: do so for a
+change that crosses the stack. When a run on `main` fails, fix it or revert
+the commit before anything else merges.
 
 - gofmt, `go vet` and `go test`, plus `go test -race` on the 16 internal
   package trees listed in the workflow

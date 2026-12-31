@@ -8,7 +8,7 @@ tested driver, and [what differs from PostgreSQL](sql.md#differences-from-postgr
 
 | Tool | Connects with | Tested by |
 |---|---|---|
-| dbt Core 1.12 | dbt-postgres 1.11 | `scripts/e2e.sh`, every pull request |
+| dbt Core 1.12 | dbt-postgres 1.11 | `scripts/e2e.sh`, every change to `main` |
 | Jupyter, scripts | SQLAlchemy 2.1 with psycopg 3, pandas 3, polars 2 (SQLAlchemy, connectorx, ADBC) | `scripts/e2e.sh` |
 | Tableau, Looker, DBeaver | PostgreSQL JDBC 42.7 | `scripts/e2e.sh` (the metadata calls and SQL they issue) |
 | Metabase 0.64 | its PostgreSQL driver | `scripts/bi-e2e.sh`, weekly |
@@ -69,7 +69,7 @@ agency:
 `IGLOO_CATALOG_NAME` says otherwise: dbt-postgres qualifies every relation
 with it, as in `"lake"."analytics"."fct_spend"`.
 
-What works, as `scripts/clients/dbt` exercises it on every pull request:
+What works, as `scripts/clients/dbt` exercises it on every change to `main`:
 
 - `dbt seed`, `run`, `test`, `build`, `snapshot`, `show`, `docs generate`
   and `source freshness`.
